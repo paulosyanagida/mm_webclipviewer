@@ -1,0 +1,16 @@
+[package]
+name = "mm-webclipviewer-desktop"
+version = "0.1.0"
+edition = "2024"
+description = "Tauri 2 desktop shell for mm_webclipviewer"
+
+[lib]
+name = "mm_webclipviewer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+webclip-core = { path = "crates/webclip-core" }

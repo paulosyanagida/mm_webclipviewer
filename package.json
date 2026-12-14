@@ -1,0 +1,47 @@
+{
+  "name": "mm-webclipviewer",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "dev": "vite",
+    "dev:singlehtml": "vite --mode singlehtml",
+    "build": "vite build",
+    "build:singlehtml": "vite build --mode singlehtml && node scripts/rename-singlehtml.mjs",
+    "preview": "vite preview --host 127.0.0.1 --port 4173",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "typecheck": "tsc --noEmit",
+    "check:arch": "node scripts/check-architecture.mjs",
+    "check:singlehtml": "node scripts/verify-singlehtml.mjs",
+    "check:rust": "cargo fmt --manifest-path src-tauri/crates/webclip-core/Cargo.toml --check && cargo clippy --manifest-path src-tauri/crates/webclip-core/Cargo.toml --all-targets -- -D warnings && cargo test --manifest-path src-tauri/crates/webclip-core/Cargo.toml",
+    "check:fast": "pnpm lint && pnpm typecheck && pnpm check:arch",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:e2e": "playwright test",
+    "check": "pnpm check:fast && pnpm test && pnpm build && pnpm build:singlehtml && pnpm check:singlehtml && pnpm check:rust",
+    "check:all": "pnpm check && pnpm test:e2e"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "@playwright/test": "^1.66.0",
+    "@tauri-apps/cli": "^2.13.1",
+    "@testing-library/jest-dom": "^8.0.0",
+    "@testing-library/react": "^16.3.3",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "jsdom": "^31.3.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.3",
+    "vite-plugin-singlefile": "^2.3.4",
+    "vitest": "^5.1.2"
+  }
+}

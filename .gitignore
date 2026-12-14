@@ -1,0 +1,28 @@
+# Dependencies & Build Outputs
+node_modules/
+dist/
+dist-singlehtml/
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# Test & Verification Artifacts
+coverage/
+playwright-report/
+test-results/
+
+# Secrets & Local Overrides
+.env
+.env.*
+!.env.example
+secrets/
+*.pem
+*.key
+CLAUDE.local.md
+.claude/settings.local.json
+
+# OS & Editor Noise
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

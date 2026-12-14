@@ -1,0 +1,210 @@
+import type { BackendPort } from '../../core/ports/backend';
+import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
+import type {
+  ClipItem,
+  CollectionNode,
+  ListEntry,
+  ListQuery,
+  Marker,
+  MarkerColor,
+  NavCounts,
+  PortableSnapshot,
+  RuntimeCapabilities,
+} from '../../core/types/clip';
+import { FIXTURE_COLLECTIONS, FIXTURE_ITEMS, FIXTURE_MARKERS, FIXTURE_NOTES } from './fixtureData';
+
+const ALL_COLORS: readonly MarkerColor[] = ['amber', 'teal', 'violet', 'blue'];
+
+function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
+  const out: CollectionNode[] = [];
+  for (const n of nodes) {
+    out.push(n);
+    if (n.children.length > 0) out.push(...flattenCollections(n.children));
+  }
+  return out;
+}
+
+/**
+ * Self-contained in-memory / snapshot adapter used by Single-HTML builds and tests.
+ * Supports pre-embedded window.__WEBCLIP_SNAPSHOT__ for zero-server portable archives.
+ */
+export class MemoryBackend implements BackendPort {
+  private readonly collections: CollectionNode[];
+  private readonly items: ClipItem[];
+  private readonly markers: Marker[];
+  private readonly notes: Map<string, string>;
+
+  constructor(snapshot?: PortableSnapshot) {
+    this.collections = [...(snapshot?.collections ?? FIXTURE_COLLECTIONS)];
+    this.items = [...(snapshot?.items ?? FIXTURE_ITEMS)];
+    this.markers = [...(snapshot?.markers ?? FIXTURE_MARKERS)];
+    this.notes = new Map(Object.entries(snapshot?.notes ?? FIXTURE_NOTES));
+  }
+
+  capabilities(): RuntimeCapabilities {
+    const canOpenLocalFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+    return {
+      runtime: 'singlehtml-memory',
+      canRevealInFileManager: false,
+      canOpenExternalEditor: false,
+      canWatchFilesystem: false,
+      canSyncRaindrop: false,
+      canExportSingleHtml: false,
+      canOpenLocalFolder,
+      canImportSnapshot: true,
+    };
+  }
+
+  async listCollections(): Promise<readonly CollectionNode[]> {
+    return this.collections;
+  }
+
+  async listKnownTags(): Promise<readonly string[]> {
+    const set = new Set<string>();
+    for (const item of this.activeItems()) {
+      for (const tag of item.tags) set.add(tag);
+    }
+    return [...set].sort((a, b) => a.localeCompare(b, 'ja'));
+  }
+
+  async getNavCounts(): Promise<NavCounts> {
+    const active = this.activeItems();
+    const collections: Record<string, number> = {};
+    for (const c of flattenCollections(this.collections)) {
+      collections[c.id] = active.filter((i) => i.collection === c.name).length;
+    }
+
+    const tags: Record<string, number> = {};
+    for (const t of await this.listKnownTags()) {
+      tags[t] = active.filter((i) => i.tags.includes(t)).length;
+    }
+
+    const colors: Record<MarkerColor, number> = {
+      amber: 0,
+      teal: 0,
+      violet: 0,
+      blue: 0,
+    };
+    for (const color of ALL_COLORS) {
+      colors[color] = active.filter((i) =>
+        this.markers.some((m) => m.itemId === i.id && m.color === color),
+      ).length;
+    }
+
+    return {
+      all: active.length,
+      unread: active.filter((i) => i.unread).length,
+      fav: active.filter((i) => i.fav).length,
+      noted: active.filter((i) => this.hasNote(i.id)).length,
+      trash: this.items.filter((i) => i.trashed).length,
+      collections,
+      tags,
+      colors,
+    };
+  }
+
+  async queryItems(query: ListQuery): Promise<readonly ListEntry[]> {
+    let list = this.activeItems();
+
+    if (query.nav === 'unread') {
+      list = list.filter((i) => i.unread);
+    } else if (query.nav === 'fav') {
+      list = list.filter((i) => i.fav);
+    } else if (query.nav === 'noted') {
+      list = list.filter((i) => this.hasNote(i.id));
+    } else if (query.nav.startsWith('col-')) {
+      const colId = query.nav.slice(4);
+      const col = flattenCollections(this.collections).find((c) => c.id === colId);
+      const targetName = col?.name ?? colId;
+      list = list.filter((i) => i.collection === targetName);
+    } else if (query.nav.startsWith('tag-')) {
+      const tag = query.nav.slice(4);
+      list = list.filter((i) => i.tags.includes(tag));
+    } else if (query.nav.startsWith('color-')) {
+      const color = query.nav.slice(6) as MarkerColor;
+      list = list.filter((i) => this.markers.some((m) => m.itemId === i.id && m.color === color));
+    }
+
+    if (query.formats && query.formats.length > 0) {
+      const allowed = new Set(query.formats);
+      list = list.filter((i) => allowed.has(i.format));
+    }
+    if (query.tags && query.tags.length > 0) {
+      const allowed = new Set(query.tags);
+      list = list.filter((i) => i.tags.some((t) => allowed.has(t)));
+    }
+    if (query.colors && query.colors.length > 0) {
+      const allowed = new Set(query.colors);
+      list = list.filter((i) =>
+        this.markers.some((m) => m.itemId === i.id && allowed.has(m.color)),
+      );
+    }
+
+    const parsed = parseSearchQuery(query.search);
+    const entries: ListEntry[] = [];
+    for (const item of list) {
+      const itemMarkers = this.markers.filter((m) => m.itemId === item.id);
+      const note = this.notes.get(item.id) ?? '';
+      const outcome = query.search.trim()
+        ? matchClipItem(item, parsed, itemMarkers, note)
+        : { ok: true, reason: '' as const, snippet: '' };
+      if (outcome.ok) {
+        entries.push({
+          item,
+          quoteCount: itemMarkers.length,
+          hasNote: note.trim().length > 0,
+          matchReason: outcome.reason,
+          matchSnippet: outcome.snippet,
+        });
+      }
+    }
+
+    return sortClipItems(entries, query.sort);
+  }
+
+  async getItem(id: string): Promise<ClipItem | null> {
+    return this.items.find((i) => i.id === id && !i.trashed) ?? null;
+  }
+
+  async getMarkers(itemId: string): Promise<readonly Marker[]> {
+    return this.markers.filter((m) => m.itemId === itemId).sort((a, b) => a.order - b.order);
+  }
+
+  async getNote(itemId: string): Promise<string> {
+    return this.notes.get(itemId) ?? '';
+  }
+
+  async toggleFav(id: string): Promise<ClipItem | null> {
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx < 0) return null;
+    const prev = this.items[idx];
+    if (!prev) return null;
+    const next: ClipItem = { ...prev, fav: !prev.fav };
+    this.items[idx] = next;
+    return next;
+  }
+
+  async toggleRead(id: string): Promise<ClipItem | null> {
+    const idx = this.items.findIndex((i) => i.id === id);
+    if (idx < 0) return null;
+    const prev = this.items[idx];
+    if (!prev) return null;
+    const next: ClipItem = { ...prev, unread: !prev.unread };
+    this.items[idx] = next;
+    return next;
+  }
+
+  async saveNote(itemId: string, markdown: string): Promise<void> {
+    const trimmed = markdown.trim();
+    if (trimmed) this.notes.set(itemId, trimmed);
+    else this.notes.delete(itemId);
+  }
+
+  private activeItems(): ClipItem[] {
+    return this.items.filter((i) => !i.trashed);
+  }
+
+  private hasNote(id: string): boolean {
+    return (this.notes.get(id) ?? '').trim().length > 0;
+  }
+}

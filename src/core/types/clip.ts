@@ -1,0 +1,110 @@
+export type ClipFormat = 'html' | 'pdf' | 'image' | 'video' | 'epub' | 'bundle';
+
+export type MarkerColor = 'amber' | 'teal' | 'violet' | 'blue';
+
+export type ThemeMode = 'Dark' | 'Light';
+
+export type SortOption = 'saved-desc' | 'saved-asc' | 'title-asc' | 'title-desc';
+
+export type NavFilter =
+  'all' | 'unread' | 'fav' | 'noted' | `col-${string}` | `tag-${string}` | `color-${MarkerColor}`;
+
+export type MatchReason = '' | 'タイトル' | 'URL' | '引用' | 'メモ' | '本文' | 'タグ' | '抜粋';
+
+export interface CollectionNode {
+  readonly id: string;
+  readonly name: string;
+  readonly children: readonly CollectionNode[];
+}
+
+export interface ClipItem {
+  readonly id: string;
+  readonly title: string;
+  readonly host: string;
+  readonly url: string;
+  readonly format: ClipFormat;
+  readonly saved: string;
+  readonly updated: string;
+  readonly collection: string;
+  readonly tags: readonly string[];
+  readonly unread: boolean;
+  readonly fav: boolean;
+  readonly path: string;
+  readonly excerpt: string;
+  readonly size: string;
+  readonly body: string;
+  readonly pages?: number;
+  readonly duration?: string;
+  readonly dimensions?: string;
+  readonly linkOnly?: boolean;
+  readonly trashed?: boolean;
+}
+
+export interface Marker {
+  readonly id: string;
+  readonly itemId: string;
+  readonly order: number;
+  readonly color: MarkerColor;
+  readonly quote: string;
+  readonly anchor: string;
+  readonly created: string;
+  readonly manual?: boolean;
+}
+
+export interface ListEntry {
+  readonly item: ClipItem;
+  readonly quoteCount: number;
+  readonly hasNote: boolean;
+  readonly matchReason: MatchReason;
+  readonly matchSnippet: string;
+}
+
+export interface ParsedSearchQuery {
+  readonly types: readonly string[];
+  readonly cols: readonly string[];
+  readonly tags: readonly string[];
+  readonly flags: readonly ('unread' | 'fav' | 'local' | 'link')[];
+  readonly savedDays: number | null;
+  readonly text: readonly string[];
+  readonly unknown: readonly string[];
+}
+
+export interface ListQuery {
+  readonly nav: NavFilter;
+  readonly search: string;
+  readonly sort: SortOption;
+  readonly formats?: readonly ClipFormat[];
+  readonly tags?: readonly string[];
+  readonly colors?: readonly MarkerColor[];
+}
+
+export interface NavCounts {
+  readonly all: number;
+  readonly unread: number;
+  readonly fav: number;
+  readonly noted: number;
+  readonly trash: number;
+  readonly collections: Readonly<Record<string, number>>;
+  readonly tags: Readonly<Record<string, number>>;
+  readonly colors: Readonly<Record<MarkerColor, number>>;
+}
+
+export interface RuntimeCapabilities {
+  readonly runtime: 'tauri' | 'singlehtml-fs' | 'singlehtml-memory';
+  readonly canRevealInFileManager: boolean;
+  readonly canOpenExternalEditor: boolean;
+  readonly canWatchFilesystem: boolean;
+  readonly canSyncRaindrop: boolean;
+  readonly canExportSingleHtml: boolean;
+  readonly canOpenLocalFolder: boolean;
+  readonly canImportSnapshot: boolean;
+}
+
+export interface PortableSnapshot {
+  readonly schema: 1;
+  readonly exportedAt: string;
+  readonly collections: readonly CollectionNode[];
+  readonly items: readonly ClipItem[];
+  readonly markers: readonly Marker[];
+  readonly notes: Readonly<Record<string, string>>;
+}

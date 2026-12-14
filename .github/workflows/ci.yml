@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-and-dual-build:
+    name: Lint, Typecheck, Arch, Unit, Dual-Build & E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Fast gate (Biome + TypeScript + Architecture/DS/Docs)
+        run: pnpm check:fast
+
+      - name: Unit & Component tests (Vitest)
+        run: pnpm test
+
+      - name: Build Desktop frontend bundle (dist/)
+        run: pnpm build
+
+      - name: Build Standalone Single-HTML (dist-singlehtml/mm-webclipviewer.html)
+        run: pnpm build:singlehtml
+
+      - name: Verify Single-HTML self-containment
+        run: pnpm check:singlehtml
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E (Vite preview + Single-HTML file://)
+        run: pnpm test:e2e
+
+      - name: Upload Single-HTML artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mm-webclipviewer-singlehtml
+          path: dist-singlehtml/mm-webclipviewer.html
+
+  rust-core:
+    name: Rust Core (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri/crates/webclip-core -> target
+
+      - name: Format check
+        working-directory: src-tauri/crates/webclip-core
+        run: cargo fmt --check
+
+      - name: Clippy (-D warnings)
+        working-directory: src-tauri/crates/webclip-core
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Cargo test
+        working-directory: src-tauri/crates/webclip-core
+        run: cargo test
