@@ -1,6 +1,6 @@
-# 追加要件定義書（v1.0-rc — ADR-01〜10 ＆ Phase 0.5 スパイク実測反映版）
+# 追加要件定義書（v1.0 — ADR-01〜10 ＆ Phase 0.5 スパイク実測反映版）
 
-- **ステータス**：`v1.0-rc`（Phase 0.5 技術スパイク 4 本完了・オーナー承認待ち：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
+- **ステータス**：`Approved (v1.0)`（承認者：Product Owner / 承認日：2026-12-15 / 根拠：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **参照**：決定事項正本 [05-decisions-adr.md](../design-docs/05-decisions-adr.md)
 
 ---

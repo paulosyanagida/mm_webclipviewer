@@ -1,6 +1,6 @@
 {
-  "schema": 1,
-  "description": "Shared TS & Rust/SQLite search conformance fixture (docs/design-docs/06-search-contract.md)",
+  "schema": 2,
+  "description": "Shared TS & Rust/SQLite search + operator + deterministic sort conformance fixture (docs/design-docs/06-search-contract.md)",
   "referenceDate": "2026-11-03T00:00:00Z",
   "documents": [
     {
@@ -40,6 +40,24 @@
       "quotes": ["Every badge is a promise that something needs you."],
       "quoteNotes": [],
       "note": "バッジは要確認件数のみに絞る"
+    },
+    {
+      "id": "wc-20261029-1530",
+      "title": "和文組版の行間と字間の基準",
+      "url": "https://type.example.jp/linespacing",
+      "host": "type.example.jp",
+      "format": "bundle",
+      "collection": "デザイン",
+      "tags": ["typography"],
+      "unread": false,
+      "fav": false,
+      "linkOnly": false,
+      "saved": "2026-10-29",
+      "excerpt": "3つの記事をまとめたバンドル。行送り・字送り・約物の扱い。",
+      "body": "和文本文の行送りは文字サイズの1.7倍を基準にし、見出しは引き締めて組む。",
+      "quotes": [],
+      "quoteNotes": [],
+      "note": ""
     },
     {
       "id": "wc-20261027-2110",
@@ -115,6 +133,16 @@
       "expectedIds": ["wc-20261031-0142"]
     },
     {
+      "name": "Multiple is: flags are AND",
+      "query": "is:unread is:fav",
+      "expectedIds": ["wc-20261031-0142"]
+    },
+    {
+      "name": "Combined operators + 2-char free text",
+      "query": "type:html tag:rust 索引",
+      "expectedIds": ["wc-20261031-0142"]
+    },
+    {
       "name": "saved:3d inclusive boundary from 2026-11-03",
       "query": "saved:3d",
       "expectedIds": ["wc-20261031-0142"]
@@ -129,6 +157,48 @@
       "query": "type:pdf bogus:123",
       "expectedIds": ["wc-20261029-2204"],
       "expectedUnknown": ["bogus:123"]
+    }
+  ],
+  "sortCases": [
+    {
+      "name": "saved-desc with deterministic same-day id DESC tie-break",
+      "sort": "saved-desc",
+      "expectedIds": [
+        "wc-20261031-0142",
+        "wc-20261029-2204",
+        "wc-20261029-1530",
+        "wc-20261027-2110"
+      ]
+    },
+    {
+      "name": "saved-asc with deterministic same-day id DESC tie-break",
+      "sort": "saved-asc",
+      "expectedIds": [
+        "wc-20261027-2110",
+        "wc-20261029-2204",
+        "wc-20261029-1530",
+        "wc-20261031-0142"
+      ]
+    },
+    {
+      "name": "title-asc Japanese natural order",
+      "sort": "title-asc",
+      "expectedIds": [
+        "wc-20261029-2204",
+        "wc-20261027-2110",
+        "wc-20261031-0142",
+        "wc-20261029-1530"
+      ]
+    },
+    {
+      "name": "title-desc Japanese natural order",
+      "sort": "title-desc",
+      "expectedIds": [
+        "wc-20261029-1530",
+        "wc-20261031-0142",
+        "wc-20261027-2110",
+        "wc-20261029-2204"
+      ]
     }
   ]
 }

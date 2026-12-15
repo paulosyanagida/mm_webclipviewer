@@ -78,3 +78,41 @@ jobs:
       - name: Cargo test
         working-directory: src-tauri/crates/webclip-core
         run: cargo test
+
+  tauri-desktop-check:
+    name: Tauri 2 Desktop Shell Check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install Linux WebKitGTK dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+
+      - name: Build frontend dist for Tauri asset context
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Check Tauri desktop shell (clippy -D warnings)
+        working-directory: src-tauri
+        run: cargo clippy --all-targets -- -D warnings

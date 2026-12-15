@@ -1,6 +1,9 @@
 pub mod catalog;
 pub mod index;
 pub mod model;
+pub mod query;
+pub mod state;
+pub mod workspace;
 
 use thiserror::Error;
 
@@ -14,6 +17,12 @@ pub enum CoreError {
     Sqlite(#[from] rusqlite::Error),
     #[error("Invalid catalog record at line {line}: {message}")]
     InvalidCatalogLine { line: usize, message: String },
+    #[error("Database migration failed: {message}")]
+    Migration { message: String },
+    #[error("System collection 'unsorted' cannot be modified or deleted")]
+    ProtectedSystemCollection,
+    #[error("Rejected unsafe path outside workspace root: {path}")]
+    PathTraversal { path: String },
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

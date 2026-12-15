@@ -1,0 +1,1227 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::model::{
+    BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, Marker, MarkerColor,
+    NavCounts, format_duration_sec, format_size_bytes,
+};
+use crate::{CoreError, CoreResult};
+
+pub const LATEST_SCHEMA_VERSION: i32 = 1;
+pub const UNSORTED_COLLECTION_ID: &str = "unsorted";
+
+const MIGRATION_V1_SQL: &str = "
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version INTEGER PRIMARY KEY,
+    applied_at TEXT NOT NULL,
+    description TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS collections (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
+    raindrop_id INTEGER UNIQUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
+    updated_at TEXT NOT NULL
+);
+
+INSERT OR IGNORE INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+VALUES ('unsorted', '未分類', NULL, -1, 0, 1, '1970-01-01T00:00:00Z');
+
+CREATE TABLE IF NOT EXISTS items (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    canonical_url TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT '',
+    format TEXT NOT NULL CHECK (format IN ('html','pdf','image','video','epub','bundle')),
+    path TEXT NOT NULL DEFAULT '',
+    file_stem TEXT NOT NULL DEFAULT '',
+    excerpt TEXT NOT NULL DEFAULT '',
+    cover_url TEXT,
+    cover_path TEXT,
+    thumb_path TEXT,
+    media_meta_status TEXT NOT NULL DEFAULT 'ready' CHECK (media_meta_status IN ('pending','ready','failed')),
+    saved_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    pages INTEGER,
+    duration_sec INTEGER,
+    dimensions TEXT,
+    link_only INTEGER NOT NULL DEFAULT 0,
+    collection_id TEXT NOT NULL DEFAULT 'unsorted' REFERENCES collections(id) ON DELETE SET DEFAULT,
+    unread INTEGER NOT NULL DEFAULT 1,
+    fav INTEGER NOT NULL DEFAULT 0,
+    has_note INTEGER NOT NULL DEFAULT 0,
+    quote_count INTEGER NOT NULL DEFAULT 0,
+    trashed_at TEXT,
+    trashed_by TEXT,
+    raindrop_id INTEGER UNIQUE,
+    sync_base_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_active_saved ON items(trashed_at, saved_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_collection ON items(collection_id) WHERE trashed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_flags ON items(unread, fav, has_note) WHERE trashed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url) WHERE trashed_at IS NULL AND canonical_url <> '';
+
+CREATE TABLE IF NOT EXISTS bundle_children (
+    id TEXT PRIMARY KEY,
+    bundle_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    sort_order INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    host TEXT NOT NULL DEFAULT '',
+    file_rel_path TEXT NOT NULL,
+    excerpt TEXT NOT NULL DEFAULT '',
+    headings_json TEXT NOT NULL DEFAULT '[]',
+    saved_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    unread INTEGER NOT NULL DEFAULT 1,
+    fav INTEGER NOT NULL DEFAULT 0,
+    trashed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundle_children_order ON bundle_children(bundle_id, sort_order) WHERE trashed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS tags (
+    name TEXT PRIMARY KEY COLLATE NOCASE
+);
+
+CREATE TABLE IF NOT EXISTS item_tags (
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    tag_name TEXT NOT NULL REFERENCES tags(name) ON DELETE CASCADE,
+    PRIMARY KEY (item_id, tag_name)
+);
+
+CREATE TABLE IF NOT EXISTS markers (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    child_id TEXT REFERENCES bundle_children(id) ON DELETE CASCADE,
+    sort_order REAL NOT NULL,
+    color TEXT NOT NULL CHECK (color IN (
+        'yellow','orange','red','pink','purple','indigo',
+        'blue','cyan','teal','green','brown','gray'
+    )),
+    quote TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('text_quote','pdf_rect','epub_cfi','image_region','manual')),
+    anchor_json TEXT NOT NULL,
+    anchor_label TEXT NOT NULL DEFAULT '',
+    manual INTEGER NOT NULL DEFAULT 0,
+    anchor_linked INTEGER NOT NULL DEFAULT 1,
+    raindrop_highlight_id TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_markers_item_order ON markers(item_id, sort_order);
+CREATE INDEX IF NOT EXISTS idx_markers_color ON markers(color, item_id);
+
+CREATE TABLE IF NOT EXISTS item_links (
+    source_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    target_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (source_id, target_id),
+    CHECK (source_id <> target_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_links_target ON item_links(target_id);
+
+CREATE TABLE IF NOT EXISTS sync_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL CHECK (entity_type IN ('collection','item','marker','note')),
+    entity_id TEXT NOT NULL,
+    op TEXT NOT NULL CHECK (op IN ('upsert','trash','restore','purge')),
+    payload_json TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at TEXT,
+    last_error TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_due ON sync_outbox(next_retry_at, id);
+
+CREATE TABLE IF NOT EXISTS sync_conflicts (
+    id TEXT PRIMARY KEY,
+    item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
+    raindrop_id INTEGER,
+    kind TEXT NOT NULL CHECK (kind IN ('field_conflict','remote_deleted','note_truncated')),
+    field_name TEXT,
+    local_value TEXT,
+    remote_value TEXT,
+    local_updated_at TEXT,
+    remote_updated_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sync_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ran_at TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('ok','partial','error')),
+    summary TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
+";
+
+/// Normalizes a URL for duplicate detection (ADR-07):
+/// lowercases scheme+host, strips fragment, trims trailing slash on non-root paths.
+pub fn normalize_canonical_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_frag = trimmed.split('#').next().unwrap_or(trimmed);
+    let Some((scheme, rest)) = without_frag.split_once("://") else {
+        return without_frag.to_string();
+    };
+    let scheme_l = scheme.to_ascii_lowercase();
+    let (authority, path_and_query) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    let mut auth_l = authority.to_ascii_lowercase();
+    let has_default_port = (scheme_l == "https" && auth_l.ends_with(":443"))
+        || (scheme_l == "http" && auth_l.ends_with(":80"));
+    if has_default_port && let Some((host, _)) = auth_l.rsplit_once(':') {
+        auth_l = host.to_string();
+    }
+    let (path, query) = match path_and_query.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path_and_query, None),
+    };
+    let norm_path = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    match query {
+        Some(q) if !q.is_empty() => format!("{scheme_l}://{auth_l}{norm_path}?{q}"),
+        _ => format!("{scheme_l}://{auth_l}{norm_path}"),
+    }
+}
+
+/// SQLite WAL local state SSOT + catalog projection cache (`state.db`, Schema v1.1).
+pub struct StateStore {
+    conn: Connection,
+    db_path: Option<PathBuf>,
+}
+
+impl StateStore {
+    pub fn open_file(path: &Path) -> CoreResult<Self> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(path)?;
+        let mut store = Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let mut store = Self {
+            conn,
+            db_path: None,
+        };
+        store.configure_and_migrate()?;
+        Ok(store)
+    }
+
+    pub fn schema_version(&self) -> CoreResult<i32> {
+        let ver: i32 = self
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        Ok(ver)
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Creates a consistent SQLite snapshot using `VACUUM INTO` (REQ-NFR-02).
+    pub fn backup_to(&self, dest: &Path) -> CoreResult<()> {
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if dest.exists() {
+            std::fs::remove_file(dest)?;
+        }
+        let dest_str = dest.to_string_lossy();
+        self.conn
+            .execute("VACUUM INTO ?1", params![dest_str.as_ref()])?;
+        Ok(())
+    }
+
+    fn configure_and_migrate(&mut self) -> CoreResult<()> {
+        self.conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            ",
+        )?;
+
+        let current_ver = self.schema_version()?;
+        if current_ver > LATEST_SCHEMA_VERSION {
+            return Err(CoreError::Migration {
+                message: format!(
+                    "Database schema version {current_ver} is newer than supported version {LATEST_SCHEMA_VERSION}"
+                ),
+            });
+        }
+
+        if current_ver < LATEST_SCHEMA_VERSION {
+            // Auto-backup existing on-disk database prior to forward schema migration (02-data-schema.md §4.1)
+            if current_ver > 0
+                && let Some(path) = &self.db_path
+            {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let bak_name = format!(
+                    "{}.bak-v{}-{}",
+                    path.file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("state.db"),
+                    current_ver,
+                    ts
+                );
+                let bak_path = path.with_file_name(bak_name);
+                self.backup_to(&bak_path)?;
+            }
+
+            let tx = self.conn.transaction()?;
+            if current_ver < 1 {
+                tx.execute_batch(MIGRATION_V1_SQL)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) VALUES (1, datetime('now'), ?1)",
+                    params!["Schema v1.1 initial DDL (collections/unsorted, items, bundle_children, 12-color markers, links, sync_outbox)"],
+                )?;
+                tx.pragma_update(None, "user_version", 1)?;
+            }
+            tx.commit()?;
+        }
+
+        Ok(())
+    }
+
+    /// Projects `catalog.jsonl` content SSOT records into `state.db.items` and `bundle_children`
+    /// without overwriting user-owned state columns (`collection_id`, `unread`, `fav`, `trashed_at`).
+    pub fn project_catalog(&mut self, records: &[CatalogRecord]) -> CoreResult<usize> {
+        let tx = self.conn.transaction()?;
+        let mut projected = 0usize;
+        {
+            let mut item_stmt = tx.prepare_cached(
+                "
+                INSERT INTO items (
+                    id, title, url, canonical_url, host, format, path, file_stem, excerpt,
+                    cover_url, cover_path, saved_at, updated_at, size_bytes,
+                    pages, duration_sec, dimensions, link_only
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    url = excluded.url,
+                    canonical_url = excluded.canonical_url,
+                    host = excluded.host,
+                    format = excluded.format,
+                    path = excluded.path,
+                    file_stem = excluded.file_stem,
+                    excerpt = excluded.excerpt,
+                    cover_url = excluded.cover_url,
+                    cover_path = excluded.cover_path,
+                    saved_at = excluded.saved_at,
+                    updated_at = excluded.updated_at,
+                    size_bytes = excluded.size_bytes,
+                    pages = excluded.pages,
+                    duration_sec = excluded.duration_sec,
+                    dimensions = excluded.dimensions,
+                    link_only = excluded.link_only
+                ",
+            )?;
+
+            let mut child_stmt = tx.prepare_cached(
+                "
+                INSERT INTO bundle_children (
+                    id, bundle_id, sort_order, title, url, host, file_rel_path,
+                    excerpt, headings_json, saved_at, updated_at, size_bytes
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(id) DO UPDATE SET
+                    bundle_id = excluded.bundle_id,
+                    sort_order = excluded.sort_order,
+                    title = excluded.title,
+                    url = excluded.url,
+                    host = excluded.host,
+                    file_rel_path = excluded.file_rel_path,
+                    excerpt = excluded.excerpt,
+                    headings_json = excluded.headings_json,
+                    saved_at = excluded.saved_at,
+                    updated_at = excluded.updated_at,
+                    size_bytes = excluded.size_bytes
+                ",
+            )?;
+
+            for rec in records {
+                let canonical_url = normalize_canonical_url(&rec.url);
+                item_stmt.execute(params![
+                    rec.id,
+                    rec.title,
+                    rec.url,
+                    canonical_url,
+                    rec.host,
+                    rec.format.as_str(),
+                    rec.path,
+                    rec.file_stem,
+                    rec.excerpt,
+                    rec.cover_url,
+                    rec.cover_path,
+                    rec.saved_at,
+                    rec.updated_at,
+                    i64::try_from(rec.size_bytes).unwrap_or(0),
+                    rec.pages.map(i64::from),
+                    rec.duration_sec.map(i64::from),
+                    rec.dimensions,
+                    i32::from(rec.link_only),
+                ])?;
+
+                for (idx, child) in rec.children.iter().enumerate() {
+                    let headings_json = serde_json::to_string(&child.headings)?;
+                    child_stmt.execute(params![
+                        child.id,
+                        rec.id,
+                        i64::try_from((idx + 1) * 10).unwrap_or(10),
+                        child.title,
+                        child.url,
+                        child.host,
+                        child.file_rel_path,
+                        child.excerpt,
+                        headings_json,
+                        child.saved_at,
+                        child.updated_at,
+                        i64::try_from(child.size_bytes).unwrap_or(0),
+                    ])?;
+                }
+                projected += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(projected)
+    }
+
+    pub fn upsert_collection(
+        &mut self,
+        id: &str,
+        name: &str,
+        parent_id: Option<&str>,
+        raindrop_id: Option<i64>,
+        sort_order: i64,
+    ) -> CoreResult<()> {
+        if id == UNSORTED_COLLECTION_ID {
+            return Err(CoreError::ProtectedSystemCollection);
+        }
+        self.conn.execute(
+            "
+            INSERT INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, 0, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                parent_id = excluded.parent_id,
+                raindrop_id = excluded.raindrop_id,
+                sort_order = excluded.sort_order,
+                updated_at = excluded.updated_at
+            WHERE collections.is_system = 0
+            ",
+            params![id, name, parent_id, raindrop_id, sort_order],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_collection(&mut self, id: &str) -> CoreResult<()> {
+        let is_system: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT is_system FROM collections WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_system == Some(1) || id == UNSORTED_COLLECTION_ID {
+            return Err(CoreError::ProtectedSystemCollection);
+        }
+        self.conn
+            .execute("DELETE FROM collections WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_item_collection(&mut self, item_id: &str, collection_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET collection_id = ?2 WHERE id = ?1",
+            params![item_id, collection_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_item_flags(
+        &mut self,
+        item_id: &str,
+        unread: bool,
+        fav: bool,
+        has_note: bool,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET unread = ?2, fav = ?3, has_note = ?4 WHERE id = ?1",
+            params![
+                item_id,
+                i32::from(unread),
+                i32::from(fav),
+                i32::from(has_note)
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_item_tags(&mut self, item_id: &str, tags: &[String]) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])?;
+        {
+            let mut ins_tag = tx.prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES (?1)")?;
+            let mut ins_rel = tx.prepare_cached(
+                "INSERT OR IGNORE INTO item_tags (item_id, tag_name) VALUES (?1, ?2)",
+            )?;
+            for t in tags {
+                let cleaned = t.trim();
+                if cleaned.is_empty() {
+                    continue;
+                }
+                ins_tag.execute(params![cleaned])?;
+                ins_rel.execute(params![item_id, cleaned])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn upsert_marker(&mut self, marker: &Marker) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "
+            INSERT INTO markers (
+                id, item_id, child_id, sort_order, color, quote, note,
+                anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
+                created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
+            ON CONFLICT(id) DO UPDATE SET
+                child_id = excluded.child_id,
+                sort_order = excluded.sort_order,
+                color = excluded.color,
+                quote = excluded.quote,
+                note = excluded.note,
+                anchor_label = excluded.anchor_label,
+                manual = excluded.manual,
+                updated_at = excluded.updated_at
+            ",
+            params![
+                marker.id,
+                marker.item_id,
+                marker.child_id,
+                marker.order,
+                marker.color.as_str(),
+                marker.quote,
+                marker.note.as_deref().unwrap_or(""),
+                if marker.manual.unwrap_or(false) {
+                    "manual"
+                } else {
+                    "text_quote"
+                },
+                marker.anchor,
+                i32::from(marker.manual.unwrap_or(false)),
+                if marker.created.is_empty() {
+                    "1970-01-01T00:00:00Z"
+                } else {
+                    marker.created.as_str()
+                },
+            ],
+        )?;
+        tx.execute(
+            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+            params![marker.item_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn soft_delete_item(
+        &mut self,
+        item_id: &str,
+        trashed_at: &str,
+        trashed_by: &str,
+    ) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET trashed_at = ?2, trashed_by = ?3 WHERE id = ?1",
+            params![item_id, trashed_at, trashed_by],
+        )?;
+        Ok(())
+    }
+
+    pub fn restore_item(&mut self, item_id: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET trashed_at = NULL, trashed_by = NULL WHERE id = ?1",
+            params![item_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_collections(&self) -> CoreResult<Vec<CollectionNode>> {
+        #[derive(Clone)]
+        struct Row {
+            id: String,
+            name: String,
+            parent_id: Option<String>,
+            is_system: bool,
+        }
+
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, name, parent_id, is_system
+            FROM collections
+            ORDER BY is_system DESC, sort_order ASC, name ASC
+            ",
+        )?;
+        let rows: Vec<Row> = stmt
+            .query_map([], |r| {
+                Ok(Row {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    is_system: r.get::<_, i64>(3)? == 1,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut children_map: HashMap<Option<String>, Vec<Row>> = HashMap::new();
+        for row in rows {
+            children_map
+                .entry(row.parent_id.clone())
+                .or_default()
+                .push(row);
+        }
+
+        fn build(
+            parent: Option<&str>,
+            map: &HashMap<Option<String>, Vec<Row>>,
+        ) -> Vec<CollectionNode> {
+            let key = parent.map(ToOwned::to_owned);
+            let Some(list) = map.get(&key) else {
+                return Vec::new();
+            };
+            list.iter()
+                .map(|r| CollectionNode {
+                    id: r.id.clone(),
+                    name: r.name.clone(),
+                    is_system: if r.is_system { Some(true) } else { None },
+                    children: build(Some(&r.id), map),
+                })
+                .collect()
+        }
+
+        Ok(build(None, &children_map))
+    }
+
+    pub fn list_known_tags(&self) -> CoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT DISTINCT it.tag_name
+            FROM item_tags it
+            JOIN items i ON i.id = it.item_id
+            WHERE i.trashed_at IS NULL
+            ORDER BY it.tag_name COLLATE NOCASE ASC
+            ",
+        )?;
+        let tags = stmt
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(tags)
+    }
+
+    pub fn get_nav_counts(&self) -> CoreResult<NavCounts> {
+        let (all, unread, fav, noted, trash): (u64, u64, u64, u64, u64) = self.conn.query_row(
+            "
+            SELECT
+                COALESCE(SUM(CASE WHEN trashed_at IS NULL THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND unread = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND fav = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND has_note = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN trashed_at IS NOT NULL THEN 1 ELSE 0 END), 0)
+            FROM items
+            ",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+
+        let mut collections = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT c.id, COUNT(i.id)
+                FROM collections c
+                LEFT JOIN items i ON i.collection_id = c.id AND i.trashed_at IS NULL
+                GROUP BY c.id
+                ",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+            for row in rows {
+                let (id, cnt) = row?;
+                collections.insert(id, cnt);
+            }
+        }
+
+        let mut tags = BTreeMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT it.tag_name, COUNT(DISTINCT it.item_id)
+                FROM item_tags it
+                JOIN items i ON i.id = it.item_id
+                WHERE i.trashed_at IS NULL
+                GROUP BY it.tag_name
+                ",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+            for row in rows {
+                let (tag, cnt) = row?;
+                tags.insert(tag, cnt);
+            }
+        }
+
+        let mut colors = BTreeMap::new();
+        for c in MarkerColor::ALL {
+            colors.insert(c.as_str().to_string(), 0u64);
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT m.color, COUNT(DISTINCT m.item_id)
+                FROM markers m
+                JOIN items i ON i.id = m.item_id
+                WHERE i.trashed_at IS NULL
+                GROUP BY m.color
+                ",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
+            for row in rows {
+                let (color, cnt) = row?;
+                colors.insert(color, cnt);
+            }
+        }
+
+        Ok(NavCounts {
+            all,
+            unread,
+            fav,
+            noted,
+            trash,
+            collections,
+            tags,
+            colors,
+        })
+    }
+
+    pub fn get_markers(&self, item_id: &str) -> CoreResult<Vec<Marker>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, item_id, child_id, sort_order, color, quote, note, anchor_label, created_at, manual
+            FROM markers
+            WHERE item_id = ?1
+            ORDER BY sort_order ASC, id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![item_id], |r| {
+            let color_raw: String = r.get(4)?;
+            let note_raw: String = r.get(6)?;
+            let manual_i: i64 = r.get(9)?;
+            Ok(Marker {
+                id: r.get(0)?,
+                item_id: r.get(1)?,
+                child_id: r.get(2)?,
+                order: r.get(3)?,
+                color: MarkerColor::normalize(&color_raw),
+                quote: r.get(5)?,
+                note: if note_raw.is_empty() {
+                    None
+                } else {
+                    Some(note_raw)
+                },
+                anchor: r.get(7)?,
+                created: r.get(8)?,
+                manual: if manual_i == 1 { Some(true) } else { None },
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_bundle_children(&self, bundle_id: &str) -> CoreResult<Vec<BundleChild>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, bundle_id, sort_order, title, url, host, file_rel_path,
+                   excerpt, headings_json, saved_at, updated_at, size_bytes, unread, fav, trashed_at
+            FROM bundle_children
+            WHERE bundle_id = ?1 AND trashed_at IS NULL
+            ORDER BY sort_order ASC, id ASC
+            ",
+        )?;
+        let rows = stmt.query_map(params![bundle_id], |r| {
+            let headings_json: String = r.get(8)?;
+            let headings: Vec<String> = serde_json::from_str(&headings_json).unwrap_or_default();
+            let saved_raw: String = r.get(9)?;
+            let updated_raw: String = r.get(10)?;
+            Ok(BundleChild {
+                id: r.get(0)?,
+                bundle_id: r.get(1)?,
+                sort_order: r.get(2)?,
+                title: r.get(3)?,
+                url: r.get(4)?,
+                host: r.get(5)?,
+                file_rel_path: r.get(6)?,
+                excerpt: r.get(7)?,
+                headings,
+                saved: date_prefix(&saved_raw),
+                updated: date_prefix(&updated_raw),
+                size_bytes: u64::try_from(r.get::<_, i64>(11)?).unwrap_or(0),
+                unread: r.get::<_, i64>(12)? == 1,
+                fav: r.get::<_, i64>(13)? == 1,
+                trashed_at: r.get(14)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    pub fn get_item(&self, id: &str) -> CoreResult<Option<ClipItem>> {
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                       c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                       i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                       i.pages, i.duration_sec, i.dimensions, i.link_only,
+                       i.trashed_at, i.trashed_by
+                FROM items i
+                JOIN collections c ON c.id = i.collection_id
+                WHERE i.id = ?1 AND i.trashed_at IS NULL
+                ",
+                params![id],
+                row_to_clip_item,
+            )
+            .optional()?;
+
+        let Some(mut item) = row else {
+            return Ok(None);
+        };
+        item.tags = self.get_item_tags(&item.id)?;
+        Ok(Some(item))
+    }
+
+    pub fn get_item_tags(&self, item_id: &str) -> CoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT tag_name FROM item_tags WHERE item_id = ?1 ORDER BY tag_name COLLATE NOCASE ASC",
+        )?;
+        let tags = stmt
+            .query_map(params![item_id], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(tags)
+    }
+
+    /// Loads active items (optionally filtered to a candidate ID list) along with their tags,
+    /// collection ID, quote count, and `has_note` flag.
+    pub fn load_active_rows(
+        &self,
+        candidate_ids: Option<&[String]>,
+    ) -> CoreResult<Vec<StoredItemRow>> {
+        let mut out = Vec::new();
+        if let Some(ids) = candidate_ids {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                       c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                       i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                       i.pages, i.duration_sec, i.dimensions, i.link_only,
+                       i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+                FROM items i
+                JOIN collections c ON c.id = i.collection_id
+                WHERE i.id = ?1 AND i.trashed_at IS NULL
+                ",
+            )?;
+            for id in ids {
+                if let Some(mut row) = stmt
+                    .query_row(params![id], row_to_stored_item_row)
+                    .optional()?
+                {
+                    row.item.tags = self.get_item_tags(&row.item.id)?;
+                    out.push(row);
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut tag_map: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT item_id, tag_name FROM item_tags ORDER BY tag_name COLLATE NOCASE ASC",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (item_id, tag) = row?;
+                tag_map.entry(item_id).or_default().push(tag);
+            }
+        }
+
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                   c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                   i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                   i.pages, i.duration_sec, i.dimensions, i.link_only,
+                   i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+            FROM items i
+            JOIN collections c ON c.id = i.collection_id
+            WHERE i.trashed_at IS NULL
+            ",
+        )?;
+        let rows = stmt.query_map([], row_to_stored_item_row)?;
+        for row_res in rows {
+            let mut row = row_res?;
+            if let Some(tags) = tag_map.remove(&row.item.id) {
+                row.item.tags = tags;
+            }
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    /// Fast SQL-indexed page query for `saved-desc` / `saved-asc` browsing when no free-text
+    /// search is active, avoiding loading all 30,000 rows into memory.
+    pub fn load_active_page_by_saved(
+        &self,
+        nav: &str,
+        ascending: bool,
+        limit: usize,
+        offset: usize,
+    ) -> CoreResult<Vec<StoredItemRow>> {
+        let dir = if ascending { "ASC" } else { "DESC" };
+        let where_extra = match nav {
+            "unread" => "AND i.unread = 1",
+            "fav" => "AND i.fav = 1",
+            "noted" => "AND i.has_note = 1",
+            _ => "",
+        };
+        let sql = format!(
+            "
+            SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                   c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                   i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                   i.pages, i.duration_sec, i.dimensions, i.link_only,
+                   i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+            FROM items i
+            JOIN collections c ON c.id = i.collection_id
+            WHERE i.trashed_at IS NULL {where_extra}
+            ORDER BY i.saved_at {dir}, i.id DESC
+            LIMIT ?1 OFFSET ?2
+            "
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            params![
+                i64::try_from(limit).unwrap_or(100),
+                i64::try_from(offset).unwrap_or(0)
+            ],
+            row_to_stored_item_row,
+        )?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            let mut row = row_res?;
+            row.item.tags = self.get_item_tags(&row.item.id)?;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
+    pub fn get_all_markers_grouped(&self) -> CoreResult<HashMap<String, Vec<Marker>>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, item_id, child_id, sort_order, color, quote, note, anchor_label, created_at, manual
+            FROM markers
+            ORDER BY item_id ASC, sort_order ASC, id ASC
+            ",
+        )?;
+        let mut grouped: HashMap<String, Vec<Marker>> = HashMap::new();
+        let rows = stmt.query_map([], |r| {
+            let color_raw: String = r.get(4)?;
+            let note_raw: String = r.get(6)?;
+            let manual_i: i64 = r.get(9)?;
+            Ok(Marker {
+                id: r.get(0)?,
+                item_id: r.get(1)?,
+                child_id: r.get(2)?,
+                order: r.get(3)?,
+                color: MarkerColor::normalize(&color_raw),
+                quote: r.get(5)?,
+                note: if note_raw.is_empty() {
+                    None
+                } else {
+                    Some(note_raw)
+                },
+                anchor: r.get(7)?,
+                created: r.get(8)?,
+                manual: if manual_i == 1 { Some(true) } else { None },
+            })
+        })?;
+        for row in rows {
+            let m = row?;
+            grouped.entry(m.item_id.clone()).or_default().push(m);
+        }
+        Ok(grouped)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StoredItemRow {
+    pub item: ClipItem,
+    pub collection_id: String,
+    pub has_note: bool,
+    pub quote_count: u64,
+}
+
+fn date_prefix(iso: &str) -> String {
+    iso.get(0..10).unwrap_or(iso).to_string()
+}
+
+fn row_to_clip_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
+    let format_str: String = r.get(4)?;
+    let saved_raw: String = r.get(5)?;
+    let updated_raw: String = r.get(6)?;
+    let file_stem_raw: String = r.get(11)?;
+    let size_bytes = u64::try_from(r.get::<_, i64>(16)?).unwrap_or(0);
+    let pages: Option<i64> = r.get(17)?;
+    let duration_sec: Option<i64> = r.get(18)?;
+    let link_only_i: i64 = r.get(20)?;
+
+    Ok(ClipItem {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        host: r.get(2)?,
+        url: r.get(3)?,
+        format: ClipFormat::parse(&format_str).unwrap_or(ClipFormat::Html),
+        saved: date_prefix(&saved_raw),
+        updated: date_prefix(&updated_raw),
+        collection: r.get(7)?,
+        tags: Vec::new(),
+        unread: r.get::<_, i64>(8)? == 1,
+        fav: r.get::<_, i64>(9)? == 1,
+        path: r.get(10)?,
+        file_stem: if file_stem_raw.is_empty() {
+            None
+        } else {
+            Some(file_stem_raw)
+        },
+        excerpt: r.get(12)?,
+        cover_url: r.get(13)?,
+        cover_path: r.get(14)?,
+        thumb_path: r.get(15)?,
+        size: format_size_bytes(size_bytes),
+        body: String::new(),
+        pages: pages.and_then(|p| u32::try_from(p).ok()),
+        duration: duration_sec
+            .and_then(|d| u32::try_from(d).ok())
+            .map(format_duration_sec),
+        dimensions: r.get(19)?,
+        link_only: if link_only_i == 1 { Some(true) } else { None },
+        trashed_at: r.get(21)?,
+        trashed_by: r.get(22)?,
+    })
+}
+
+fn row_to_stored_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItemRow> {
+    let item = row_to_clip_item(r)?;
+    Ok(StoredItemRow {
+        item,
+        collection_id: r.get(23)?,
+        has_note: r.get::<_, i64>(24)? == 1,
+        quote_count: u64::try_from(r.get::<_, i64>(25)?).unwrap_or(0),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::CatalogBundleChild;
+    use tempfile::tempdir;
+
+    fn sample_catalog_record(id: &str) -> CatalogRecord {
+        CatalogRecord {
+            schema: 1,
+            id: id.into(),
+            title: "和文組版バンドル".into(),
+            url: "https://TYPE.EXAMPLE.JP:443/linespacing/#section".into(),
+            host: "type.example.jp".into(),
+            format: ClipFormat::Bundle,
+            path: format!("clips/2026/10/29/{id}-bundle/"),
+            file_stem: "bundle".into(),
+            saved_at: "2026-10-29T15:30:00Z".into(),
+            updated_at: "2026-10-29T15:30:00Z".into(),
+            size_bytes: 1_153_434,
+            excerpt: "バンドルの要約".into(),
+            cover_url: None,
+            cover_path: None,
+            link_only: false,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: vec![
+                CatalogBundleChild {
+                    id: format!("{id}-p1"),
+                    title: "第1章 行送り".into(),
+                    url: "https://type.example.jp/linespacing/1".into(),
+                    host: "type.example.jp".into(),
+                    file_rel_path: "pages/p1.md".into(),
+                    saved_at: "2026-10-29T15:30:00Z".into(),
+                    updated_at: "2026-10-29T15:30:00Z".into(),
+                    size_bytes: 4096,
+                    excerpt: "行送り基準".into(),
+                    headings: vec!["行送りの基本".into()],
+                },
+                CatalogBundleChild {
+                    id: format!("{id}-p2"),
+                    title: "第2章 約物".into(),
+                    url: "https://type.example.jp/linespacing/2".into(),
+                    host: "type.example.jp".into(),
+                    file_rel_path: "pages/p2.md".into(),
+                    saved_at: "2026-10-29T15:30:00Z".into(),
+                    updated_at: "2026-10-29T15:30:00Z".into(),
+                    size_bytes: 3072,
+                    excerpt: "約物詰め".into(),
+                    headings: vec!["句読点の扱い".into()],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn initializes_v11_schema_protects_unsorted_and_projects_bundle_without_clobbering_state() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let mut store = StateStore::open_file(&db_path).expect("open state.db");
+
+        assert_eq!(
+            store.schema_version().expect("version"),
+            LATEST_SCHEMA_VERSION
+        );
+        assert!(matches!(
+            store.delete_collection(UNSORTED_COLLECTION_ID),
+            Err(CoreError::ProtectedSystemCollection)
+        ));
+
+        store
+            .upsert_collection("dev", "開発", None, None, 10)
+            .expect("add dev");
+        store
+            .upsert_collection("dev-rust", "Rust", Some("dev"), None, 20)
+            .expect("add rust child");
+
+        let cols = store.list_collections().expect("list collections");
+        assert_eq!(cols[0].id, "unsorted");
+        assert_eq!(cols[0].is_system, Some(true));
+        assert_eq!(cols[1].children[0].id, "dev-rust");
+
+        let mut rec = sample_catalog_record("wc-20261029-1530");
+        store.project_catalog(&[rec.clone()]).expect("project 1");
+        store
+            .set_item_collection(&rec.id, "dev-rust")
+            .expect("move col");
+        store
+            .set_item_flags(&rec.id, false, true, true)
+            .expect("set user flags");
+        store
+            .set_item_tags(&rec.id, &["typography".into(), "rust".into()])
+            .expect("set tags");
+        store
+            .upsert_marker(&Marker {
+                id: "mk-1".into(),
+                item_id: rec.id.clone(),
+                child_id: Some("wc-20261029-1530-p1".into()),
+                order: 10.0,
+                color: MarkerColor::Orange,
+                quote: "行送りは 1.7〜1.8 倍".into(),
+                note: Some("見出しは締める".into()),
+                anchor: "§1".into(),
+                created: "2026-10-29".into(),
+                manual: None,
+            })
+            .expect("upsert 12-color marker");
+
+        // Re-projecting catalog updates title without clobbering user collection/fav/unread state
+        rec.title = "和文組版バンドル（改訂）".into();
+        store.project_catalog(&[rec.clone()]).expect("project 2");
+
+        let loaded = store.get_item(&rec.id).expect("get item").expect("exists");
+        assert_eq!(loaded.title, "和文組版バンドル（改訂）");
+        assert_eq!(loaded.collection, "Rust");
+        assert!(!loaded.unread);
+        assert!(loaded.fav);
+        assert_eq!(loaded.tags, vec!["rust", "typography"]);
+
+        let children = store.get_bundle_children(&rec.id).expect("bundle children");
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].headings, vec!["行送りの基本"]);
+
+        let counts = store.get_nav_counts().expect("counts");
+        assert_eq!(counts.all, 1);
+        assert_eq!(counts.fav, 1);
+        assert_eq!(counts.noted, 1);
+        assert_eq!(counts.colors.get("orange"), Some(&1));
+        assert_eq!(counts.colors.get("yellow"), Some(&0));
+
+        // Logical soft delete hides from active & increments trash count
+        store
+            .soft_delete_item(&rec.id, "2026-12-15T00:00:00Z", "ユーザー操作")
+            .expect("soft delete");
+        let after_trash = store.get_nav_counts().expect("counts after trash");
+        assert_eq!(after_trash.all, 0);
+        assert_eq!(after_trash.trash, 1);
+
+        // VACUUM INTO backup produces a readable snapshot
+        let bak_path = dir.path().join("backup-state.db");
+        store.backup_to(&bak_path).expect("vacuum backup");
+        let restored = StateStore::open_file(&bak_path).expect("open backup");
+        assert_eq!(restored.get_nav_counts().expect("backup counts").trash, 1);
+    }
+
+    #[test]
+    fn normalizes_canonical_urls_consistently() {
+        assert_eq!(
+            normalize_canonical_url("HTTPS://Example.COM:443/article/1/#top"),
+            "https://example.com/article/1"
+        );
+        assert_eq!(
+            normalize_canonical_url("http://example.com:80/a?b=1"),
+            "http://example.com/a?b=1"
+        );
+    }
+}

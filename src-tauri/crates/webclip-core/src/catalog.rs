@@ -76,6 +76,10 @@ mod tests {
             cover_url: Some("https://zenn.dev/og/sqlite-fts5.png".into()),
             cover_path: Some("clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/cover.png".into()),
             link_only: false,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
         }];
 
         write_catalog_jsonl_atomic(&path, &sample).expect("atomic write");

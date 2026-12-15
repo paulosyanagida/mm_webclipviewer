@@ -116,6 +116,8 @@ export interface ListQuery {
   readonly formats?: readonly ClipFormat[];
   readonly tags?: readonly string[];
   readonly colors?: readonly MarkerColor[];
+  readonly limit?: number;
+  readonly offset?: number;
 }
 
 export interface NavCounts {

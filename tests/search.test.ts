@@ -44,6 +44,11 @@ interface ConformanceFixture {
     readonly expectedIds: readonly string[];
     readonly expectedUnknown?: readonly string[];
   }[];
+  readonly sortCases: readonly {
+    readonly name: string;
+    readonly sort: 'saved-desc' | 'saved-asc' | 'title-asc' | 'title-desc';
+    readonly expectedIds: readonly string[];
+  }[];
 }
 
 const conformanceFixture: ConformanceFixture = JSON.parse(
@@ -134,6 +139,14 @@ describe('REQ-LIST-01a/b/c: Search query parser, matcher, and shared conformance
       if (tc.expectedUnknown) {
         expect(parsed.unknown, `unknown: ${tc.name}`).toEqual(tc.expectedUnknown);
       }
+    }
+  });
+
+  it('passes all shared deterministic sort cases in tests/fixtures/search-conformance.json', () => {
+    const baseEntries = conformanceFixture.documents.map((doc) => ({ item: toClipItem(doc) }));
+    for (const sc of conformanceFixture.sortCases) {
+      const sortedIds = sortClipItems(baseEntries, sc.sort).map((e) => e.item.id);
+      expect(sortedIds, `sortCase: ${sc.name}`).toEqual(sc.expectedIds);
     }
   });
 
