@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::catalog::read_catalog_jsonl;
+use crate::catalog::{read_catalog_jsonl, write_catalog_jsonl_atomic};
 use crate::companion::{
     format_note_for_disk, serialize_quotation_markdown, strip_note_disk_header, write_text_atomic,
 };
@@ -11,6 +11,7 @@ use crate::model::{
     BundleChild, ClipItem, CollectionNode, IndexDocument, ListEntry, ListQuery, Marker,
     MarkerColor, NavCounts,
 };
+use crate::patch::{PatchApplyReport, PatchConflict, WebclipPatch, hash_text_deterministic};
 use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
 use crate::state::StateStore;
 use crate::{CoreError, CoreResult};
@@ -77,7 +78,7 @@ impl LibraryWorkspace {
     }
 
     pub fn get_item(&self, id: &str) -> CoreResult<Option<ClipItem>> {
-        let Some(mut item) = self.state.get_item(id)? else {
+        let Some(mut item) = self.state.get_item_including_trashed(id)? else {
             return Ok(None);
         };
         item.body = self.read_item_body(&item).unwrap_or_default();
@@ -94,7 +95,7 @@ impl LibraryWorkspace {
 
     /// Reads `<file_stem>_note.md` (stripping the leading `# <title>_note` H1 header) with path-traversal protection.
     pub fn get_note(&self, item_id: &str) -> CoreResult<String> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(String::new());
         };
         let Some(note_path) = self.resolve_note_path(&item)? else {
@@ -166,7 +167,16 @@ impl LibraryWorkspace {
             Some(intersected.unwrap_or_default().into_iter().collect())
         };
 
-        let stored_rows = self.state.load_active_rows(candidate_ids.as_deref())?;
+        let stored_rows = if query.nav == "trash" {
+            let mut rows = self.state.load_trashed_rows()?;
+            if let Some(ref ids) = candidate_ids {
+                let allowed: HashSet<&str> = ids.iter().map(String::as_str).collect();
+                rows.retain(|r| allowed.contains(r.item.id.as_str()));
+            }
+            rows
+        } else {
+            self.state.load_active_rows(candidate_ids.as_deref())?
+        };
         let need_markers = !parsed.text.is_empty()
             || query.nav.starts_with("color-")
             || query.colors.as_ref().is_some_and(|c| !c.is_empty());
@@ -304,9 +314,246 @@ impl LibraryWorkspace {
         self.state.toggle_item_read(item_id)
     }
 
+    pub fn reorder_bundle_children(
+        &mut self,
+        bundle_id: &str,
+        child_ids: &[String],
+    ) -> CoreResult<Vec<BundleChild>> {
+        self.state.reorder_bundle_children(bundle_id, child_ids)
+    }
+
+    pub fn create_bundle(
+        &mut self,
+        item_ids: &[String],
+        title: Option<&str>,
+        now_iso: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        let stamp = now_iso.replace(['-', ':', 'T', 'Z'], "");
+        let bundle_id = format!("wc-bundle-{}", &stamp[..stamp.len().min(14)]);
+        let created = self
+            .state
+            .create_bundle_from_items(&bundle_id, title, item_ids, now_iso)?;
+        if let Some(ref item) = created {
+            for old_id in item_ids {
+                let _ = self.index.delete_document(old_id);
+            }
+            self.sync_item_index(&item.id)?;
+        }
+        Ok(created)
+    }
+
+    pub fn set_items_read(&mut self, ids: &[String], unread: bool) -> CoreResult<()> {
+        self.state.bulk_set_read(ids, unread)
+    }
+
+    pub fn add_tag_to_items(&mut self, ids: &[String], tag: &str) -> CoreResult<()> {
+        self.state.bulk_add_tag(ids, tag)?;
+        for id in ids {
+            self.sync_item_index(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn remove_tag_from_items(&mut self, ids: &[String], tag: &str) -> CoreResult<()> {
+        self.state.bulk_remove_tag(ids, tag)?;
+        for id in ids {
+            self.sync_item_index(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn move_items_to_collection(
+        &mut self,
+        ids: &[String],
+        collection_name_or_id: &str,
+    ) -> CoreResult<()> {
+        let col_id = self
+            .state
+            .resolve_collection_id(collection_name_or_id)?
+            .unwrap_or_else(|| crate::state::UNSORTED_COLLECTION_ID.to_string());
+        self.state.bulk_move_collection(ids, &col_id)
+    }
+
+    /// Logical soft delete: marks `trashed_at`/`trashed_by` without moving physical files (REQ-DATA-04).
+    pub fn trash_items(
+        &mut self,
+        ids: &[String],
+        trashed_at: &str,
+        trashed_by: &str,
+    ) -> CoreResult<()> {
+        for id in ids {
+            self.state.soft_delete_item(id, trashed_at, trashed_by)?;
+        }
+        Ok(())
+    }
+
+    pub fn restore_items(&mut self, ids: &[String]) -> CoreResult<()> {
+        for id in ids {
+            self.state.restore_item(id)?;
+        }
+        Ok(())
+    }
+
+    /// Permanent purge: deletes SQLite row (CASCADE), `index.db` doc, physical clip dir, and `catalog.jsonl` entry.
+    pub fn purge_items(&mut self, ids: &[String]) -> CoreResult<()> {
+        let mut purged_ids = HashSet::new();
+        let canon_root = fs::canonicalize(&self.root)?;
+
+        for id in ids {
+            let Some(item) = self.state.purge_item(id)? else {
+                continue;
+            };
+            purged_ids.insert(item.id.clone());
+            self.index.delete_document(&item.id)?;
+
+            if !item.path.is_empty()
+                && let Ok(clip_dir) = self.safe_join(&item.path)
+                && clip_dir.exists()
+                && let Ok(canon_dir) = fs::canonicalize(&clip_dir)
+                && canon_dir.starts_with(&canon_root)
+                && canon_dir != canon_root
+            {
+                let _ = fs::remove_dir_all(&canon_dir);
+            }
+
+            if let Ok(notes_dir) = self.safe_join(&format!("notes/{}", item.id))
+                && notes_dir.exists()
+                && let Ok(canon_notes) = fs::canonicalize(&notes_dir)
+                && canon_notes.starts_with(&canon_root)
+                && canon_notes != canon_root
+            {
+                let _ = fs::remove_dir_all(&canon_notes);
+            }
+        }
+
+        if !purged_ids.is_empty() {
+            let catalog_path = self.root.join("catalog.jsonl");
+            if catalog_path.exists() {
+                let mut records = read_catalog_jsonl(&catalog_path)?;
+                records.retain(|r| !purged_ids.contains(&r.id));
+                write_catalog_jsonl_atomic(&catalog_path, &records)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-destructively merges a `.webclip-patch.json` exported from Single-HTML (ADR-05 / ADR-09).
+    /// When a local `_note.md` diverged from `base_note_hash`, preserves local note and writes
+    /// incoming note atomically to `<file_stem>_note.conflict-<ts>.md` (zero data loss).
+    pub fn apply_patch(
+        &mut self,
+        patch: &WebclipPatch,
+        now_iso: &str,
+    ) -> CoreResult<PatchApplyReport> {
+        let stamp = now_iso.replace([':', '.'], "-");
+        let mut applied_items = 0usize;
+        let mut skipped_items = 0usize;
+        let mut updated_markers = 0usize;
+        let mut updated_notes = 0usize;
+        let mut conflicts = Vec::new();
+
+        for change in &patch.items {
+            let Some(current) = self.state.get_item_including_trashed(&change.item_id)? else {
+                skipped_items += 1;
+                continue;
+            };
+
+            if let Some(fav) = change.fav
+                && fav != current.fav
+            {
+                self.state.toggle_item_fav(&current.id)?;
+            }
+            if let Some(unread) = change.unread
+                && unread != current.unread
+            {
+                self.state.toggle_item_read(&current.id)?;
+            }
+            if let Some(ref col) = change.collection {
+                self.move_items_to_collection(std::slice::from_ref(&current.id), col)?;
+            }
+            if let Some(ref tags_add) = change.tags_add {
+                for tag in tags_add {
+                    self.state
+                        .bulk_add_tag(std::slice::from_ref(&current.id), tag)?;
+                }
+            }
+            if let Some(ref tags_rem) = change.tags_remove {
+                for tag in tags_rem {
+                    self.state
+                        .bulk_remove_tag(std::slice::from_ref(&current.id), tag)?;
+                }
+            }
+            if let Some(ref trash_opt) = change.trashed_at {
+                match trash_opt {
+                    Some(ts) => self.state.soft_delete_item(&current.id, ts, "patch")?,
+                    None => self.state.restore_item(&current.id)?,
+                }
+            }
+
+            if let Some(ref incoming_markers) = change.markers {
+                let mut existing = self.state.get_markers(&current.id)?;
+                for inc in incoming_markers {
+                    let mut normalized = inc.clone();
+                    normalized.item_id = current.id.clone();
+                    if let Some(slot) = existing.iter_mut().find(|m| m.id == normalized.id) {
+                        *slot = normalized;
+                    } else {
+                        existing.push(normalized);
+                    }
+                    updated_markers += 1;
+                }
+                existing.sort_by(|a, b| a.order.total_cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+                self.replace_markers(&current.id, &existing)?;
+            }
+
+            if let Some(ref incoming_note_raw) = change.note {
+                let local_note = self.get_note(&current.id)?;
+                let incoming_note = strip_note_disk_header(incoming_note_raw);
+                let local_hash = hash_text_deterministic(&local_note);
+                let can_fast_forward = local_note == incoming_note
+                    || local_note.is_empty()
+                    || change.base_note_hash.as_deref() == Some(local_hash.as_str());
+
+                if can_fast_forward {
+                    self.save_note(&current.id, &incoming_note)?;
+                    updated_notes += 1;
+                } else if let Some(note_path) = self.resolve_note_path(&current)? {
+                    let stem = current
+                        .file_stem
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&current.id);
+                    let conflict_name = format!("{stem}_note.conflict-{stamp}.md");
+                    let conflict_path = note_path.with_file_name(&conflict_name);
+                    let disk = format_note_for_disk(&current.title, &incoming_note);
+                    write_text_atomic(&conflict_path, &disk)?;
+                    conflicts.push(PatchConflict {
+                        item_id: current.id.clone(),
+                        field: "note".into(),
+                        conflict_file: conflict_name,
+                        reason:
+                            "ローカルメモがスナップショット以降に更新されているため退避しました"
+                                .into(),
+                    });
+                }
+            }
+
+            self.sync_item_index(&current.id)?;
+            applied_items += 1;
+        }
+
+        Ok(PatchApplyReport {
+            applied_items,
+            skipped_items,
+            updated_markers,
+            updated_notes,
+            conflicts,
+        })
+    }
+
     /// Atomically saves `<file_stem>_note.md`, updates `state.db.items.has_note`, and refreshes `index.db`.
     pub fn save_note(&mut self, item_id: &str, body_markdown: &str) -> CoreResult<()> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(());
         };
         let cleaned = strip_note_disk_header(body_markdown);
@@ -368,7 +615,7 @@ impl LibraryWorkspace {
         item_id: &str,
         rel_path: &str,
     ) -> CoreResult<Option<(Vec<u8>, &'static str)>> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(None);
         };
         if item.path.is_empty() {
@@ -405,7 +652,7 @@ impl LibraryWorkspace {
     }
 
     fn persist_quotation_file(&self, item_id: &str) -> CoreResult<()> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(());
         };
         let Some(q_path) = self.resolve_quotation_path(&item)? else {
@@ -916,5 +1163,185 @@ mod tests {
                 Err(CoreError::PathTraversal { .. })
             ));
         }
+    }
+
+    #[test]
+    fn handles_bundles_bulk_ops_soft_purge_and_patch_conflict_merge_in_tempdir() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+
+        let dir = tempdir().expect("tempdir");
+        let clip_a_rel = "clips/2026/12/15/wc-2b-a/";
+        let clip_b_rel = "clips/2026/12/15/wc-2b-b/";
+        let clip_c_rel = "clips/2026/12/15/wc-2b-c/";
+        for rel in [clip_a_rel, clip_b_rel, clip_c_rel] {
+            let p = dir.path().join(rel);
+            fs::create_dir_all(&p).expect("mkdir");
+            fs::write(p.join("article.md"), "テスト記事本文").expect("write md");
+        }
+
+        let make_rec = |id: &str, title: &str, rel: &str| CatalogRecord {
+            schema: 1,
+            id: id.into(),
+            title: title.into(),
+            url: format!("https://example.test/{id}"),
+            host: "example.test".into(),
+            format: ClipFormat::Html,
+            path: rel.into(),
+            file_stem: id.into(),
+            saved_at: "2026-12-15T00:00:00Z".into(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+            size_bytes: 2048,
+            excerpt: "抜粋".into(),
+            cover_url: None,
+            cover_path: None,
+            link_only: false,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        };
+
+        let records = vec![
+            make_rec("wc-2b-a", "記事 A", clip_a_rel),
+            make_rec("wc-2b-b", "記事 B", clip_b_rel),
+            make_rec("wc-2b-c", "記事 C", clip_c_rel),
+        ];
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &records).expect("catalog");
+
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        ws.state_mut()
+            .upsert_collection("design", "デザイン", None, None, 1)
+            .expect("col");
+
+        // 1. Bulk tag, move, read
+        let ab = vec!["wc-2b-a".to_string(), "wc-2b-b".to_string()];
+        ws.add_tag_to_items(&ab, "phase2b").expect("add tag");
+        ws.move_items_to_collection(&ab, "デザイン").expect("move");
+        ws.set_items_read(&ab, false).expect("mark read");
+        let item_a = ws.get_item("wc-2b-a").expect("get").expect("some");
+        assert_eq!(item_a.collection, "デザイン");
+        assert!(!item_a.unread);
+        assert!(item_a.tags.contains(&"phase2b".to_string()));
+
+        // 2. Patch merge: clean note update + divergent conflict backup `.conflict-<ts>.md`
+        ws.save_note("wc-2b-a", "ベースメモ").expect("base note");
+        let base_hash = hash_text_deterministic("ベースメモ");
+        ws.save_note("wc-2b-a", "ローカルで後から編集したメモ")
+            .expect("local diverge");
+
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T12:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T10:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            items: vec![
+                WebclipPatchItemChange {
+                    item_id: "wc-2b-a".into(),
+                    updated_at: "2026-12-15T12:00:00Z".into(),
+                    fav: Some(true),
+                    unread: None,
+                    collection: None,
+                    tags_add: Some(vec!["from-patch".into()]),
+                    tags_remove: None,
+                    trashed_at: None,
+                    markers: Some(vec![Marker {
+                        id: "mk-patch-1".into(),
+                        item_id: "wc-2b-a".into(),
+                        child_id: None,
+                        order: 10.0,
+                        color: MarkerColor::Teal,
+                        quote: "パッチ経由のハイライト".into(),
+                        note: Some("パッチ引用メモ".into()),
+                        anchor: String::new(),
+                        created: "2026-12-15".into(),
+                        manual: Some(true),
+                    }]),
+                    note: Some("Single-HTML 側で書いた別メモ".into()),
+                    base_note_hash: Some(base_hash),
+                },
+                WebclipPatchItemChange {
+                    item_id: "wc-2b-b".into(),
+                    updated_at: "2026-12-15T12:00:00Z".into(),
+                    fav: None,
+                    unread: None,
+                    collection: None,
+                    tags_add: None,
+                    tags_remove: None,
+                    trashed_at: None,
+                    markers: None,
+                    note: Some("競合なしクリーンメモ".into()),
+                    base_note_hash: Some(hash_text_deterministic("")),
+                },
+            ],
+        };
+
+        let report = ws
+            .apply_patch(&patch, "2026-12-15T12:05:00Z")
+            .expect("apply patch");
+        assert_eq!(report.applied_items, 2);
+        assert_eq!(report.updated_markers, 1);
+        assert_eq!(report.updated_notes, 1);
+        assert_eq!(report.conflicts.len(), 1);
+        // Local note preserved & conflict file written atomically
+        assert_eq!(
+            ws.get_note("wc-2b-a").expect("note"),
+            "ローカルで後から編集したメモ"
+        );
+        let conflict_path = dir
+            .path()
+            .join(clip_a_rel)
+            .join(&report.conflicts[0].conflict_file);
+        assert!(conflict_path.exists());
+        assert!(
+            fs::read_to_string(&conflict_path)
+                .expect("read conflict")
+                .contains("Single-HTML 側で書いた別メモ")
+        );
+        // Clean fast-forward note on B succeeded
+        assert_eq!(
+            ws.get_note("wc-2b-b").expect("note b"),
+            "競合なしクリーンメモ"
+        );
+
+        // 3. Soft delete preserves physical dir, trash query lists item, restore recovers it
+        ws.trash_items(&["wc-2b-c".to_string()], "2026-12-15T12:10:00Z", "local")
+            .expect("trash");
+        assert!(dir.path().join(clip_c_rel).exists());
+        let trashed = ws
+            .query_items(
+                &ListQuery {
+                    nav: "trash".into(),
+                    search: String::new(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("query trash");
+        assert_eq!(trashed.len(), 1);
+        assert_eq!(trashed[0].item.id, "wc-2b-c");
+
+        // 4. Permanent purge physically removes dir, SQLite row, catalog.jsonl record, and index doc
+        ws.purge_items(&["wc-2b-c".to_string()]).expect("purge");
+        assert!(!dir.path().join(clip_c_rel).exists());
+        assert!(ws.get_item("wc-2b-c").expect("get purged").is_none());
+        let remaining_catalog =
+            read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("read catalog");
+        assert_eq!(remaining_catalog.len(), 2);
+
+        // 5. Bundle creation + child reordering
+        let bundle = ws
+            .create_bundle(&ab, Some("結合バンドル"), "2026-12-15T12:20:00Z")
+            .expect("create bundle")
+            .expect("some bundle");
+        assert_eq!(bundle.format, ClipFormat::Bundle);
+        let children = ws.get_bundle_children(&bundle.id).expect("children");
+        assert_eq!(children.len(), 2);
+        let reversed_ids = vec![children[1].id.clone(), children[0].id.clone()];
+        let reordered = ws
+            .reorder_bundle_children(&bundle.id, &reversed_ids)
+            .expect("reorder");
+        assert_eq!(reordered[0].id, reversed_ids[0]);
+        assert_eq!(reordered[1].id, reversed_ids[1]);
     }
 }

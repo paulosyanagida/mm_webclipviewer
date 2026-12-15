@@ -2,6 +2,7 @@ pub mod catalog;
 pub mod companion;
 pub mod index;
 pub mod model;
+pub mod patch;
 pub mod query;
 pub mod state;
 pub mod workspace;

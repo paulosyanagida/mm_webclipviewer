@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   parseDocumentBlocks,
   parseInlineMarkdown,
@@ -10,6 +10,7 @@ import {
   buildIsolatedHtmlSrcdoc,
 } from '../core/security/htmlIsolation';
 import {
+  type BundleChild,
   type ClipItem,
   type DocViewMode,
   type InspectorTab,
@@ -22,6 +23,8 @@ import {
 import {
   ArrowLeftIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   ExternalLinkIcon,
   InfoIcon,
   LinkIcon,
@@ -34,8 +37,10 @@ import {
   PlayIcon,
   PlusIcon,
   QuoteIcon,
+  RestoreIcon,
   SplitIcon,
   StarIcon,
+  TrashIcon,
   UndoIcon,
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
@@ -47,6 +52,8 @@ export interface DocViewerPaneProps {
   readonly markers: readonly Marker[];
   readonly hasNote: boolean;
   readonly originalHtml: string | null;
+  readonly bundleChildren: readonly BundleChild[];
+  readonly activeBundleChildId: string | null;
   readonly docViewMode: DocViewMode;
   readonly inspectorTab: InspectorTab | null;
   readonly imageZoom: number;
@@ -61,8 +68,12 @@ export interface DocViewerPaneProps {
   readonly onToggleInspectorTab: (tab: InspectorTab) => void;
   readonly onAdjustImageZoom: (delta: number) => void;
   readonly onResetImageZoom: () => void;
+  readonly onSelectBundleChild: (childId: string) => void;
   readonly onToggleFav: () => void;
   readonly onToggleRead: () => void;
+  readonly onTrashItem: (itemId: string) => void;
+  readonly onRestoreItem: (itemId: string) => void;
+  readonly onRequestPurgeItem: (itemId: string) => void;
   readonly onToggleFullscreenDoc: () => void;
   readonly onFocusMarker: (markerId: string) => void;
   readonly onCreateMarkerFromSelection: (quote: string, color: MarkerColor) => void;
@@ -216,6 +227,8 @@ export function DocViewerPane({
   markers,
   hasNote,
   originalHtml,
+  bundleChildren,
+  activeBundleChildId,
   docViewMode,
   inspectorTab,
   imageZoom,
@@ -230,8 +243,12 @@ export function DocViewerPane({
   onToggleInspectorTab,
   onAdjustImageZoom,
   onResetImageZoom,
+  onSelectBundleChild,
   onToggleFav,
   onToggleRead,
+  onTrashItem,
+  onRestoreItem,
+  onRequestPurgeItem,
   onToggleFullscreenDoc,
   onFocusMarker,
   onCreateMarkerFromSelection,
@@ -240,14 +257,23 @@ export function DocViewerPane({
 }: DocViewerPaneProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
+  const [pageDraft, setPageDraft] = useState<string | null>(null);
+  const [pillVisible, setPillVisible] = useState(true);
+  const [pillPinned, setPillPinned] = useState(false);
   const moreRef = useRef<HTMLDivElement>(null);
   const articleRef = useRef<HTMLElement>(null);
+  const docScrollRef = useRef<HTMLDivElement>(null);
+  const pillTimerRef = useRef<number | null>(null);
+  const programmaticJumpUntilRef = useRef(0);
+  const skipBlurCommitRef = useRef(false);
+
   const contextKey = `${item?.id ?? ''}:${docViewMode}`;
   const prevContextKeyRef = useRef(contextKey);
   if (prevContextKeyRef.current !== contextKey) {
     prevContextKeyRef.current = contextKey;
     if (moreOpen) setMoreOpen(false);
     if (selectionPopover) setSelectionPopover(null);
+    if (pageDraft !== null) setPageDraft(null);
   }
 
   useEffect(() => {
@@ -268,19 +294,128 @@ export function DocViewerPane({
     };
   }, [moreOpen]);
 
+  useEffect(() => {
+    return () => {
+      if (pillTimerRef.current !== null) window.clearTimeout(pillTimerRef.current);
+    };
+  }, []);
+
+  const isBundle = item?.format === 'bundle' && bundleChildren.length > 0;
+  const activeBundleIdx = useMemo(() => {
+    if (!isBundle) return 0;
+    const idx = bundleChildren.findIndex((c) => c.id === activeBundleChildId);
+    return Math.max(idx, 0);
+  }, [activeBundleChildId, bundleChildren, isBundle]);
+  const activeBundleChild = isBundle ? (bundleChildren[activeBundleIdx] ?? null) : null;
+
   const blocks = useMemo(() => (item ? parseDocumentBlocks(item.body) : []), [item]);
+  const bundleSheetBlocks = useMemo(
+    () =>
+      isBundle
+        ? bundleChildren.map((child) => ({
+            child,
+            blocks: parseDocumentBlocks(child.body || child.excerpt),
+          }))
+        : [],
+    [bundleChildren, isBundle],
+  );
+
+  const effectiveHtml = isBundle
+    ? (activeBundleChild?.originalHtml ?? originalHtml ?? '')
+    : (originalHtml ?? '');
 
   const srcdoc = useMemo(() => {
     if (!item || (docViewMode !== 'html' && docViewMode !== 'split')) return '';
-    return buildIsolatedHtmlSrcdoc(originalHtml ?? '', theme);
-  }, [docViewMode, item, originalHtml, theme]);
+    return buildIsolatedHtmlSrcdoc(effectiveHtml, theme);
+  }, [docViewMode, effectiveHtml, item, theme]);
 
   const isHtmlCapable = item?.format === 'html' || item?.format === 'bundle';
   const showOutlineTab = item?.format !== 'image' && item?.format !== 'video';
 
   // Desktop uses isolated `webclip-clip://` protocol when backed by local clip files
   const useDesktopProtocol =
-    capabilities?.runtime === 'tauri' && Boolean(item?.path) && !item?.originalHtml;
+    capabilities?.runtime === 'tauri' &&
+    Boolean(item?.path) &&
+    !item?.originalHtml &&
+    !activeBundleChild?.originalHtml;
+
+  const schedulePillFade = () => {
+    setPillVisible(true);
+    if (pillTimerRef.current !== null) window.clearTimeout(pillTimerRef.current);
+    if (!pillPinned) {
+      pillTimerRef.current = window.setTimeout(() => {
+        setPillVisible(false);
+      }, 2500);
+    }
+  };
+
+  const jumpToBundlePage = (oneBasedPage: number, restoreScrollFocus = false) => {
+    if (!isBundle || bundleChildren.length === 0) return;
+    const clampedIdx = Math.max(0, Math.min(bundleChildren.length - 1, oneBasedPage - 1));
+    const target = bundleChildren[clampedIdx];
+    if (!target) return;
+    programmaticJumpUntilRef.current = performance.now() + 300;
+    onSelectBundleChild(target.id);
+    setPageDraft(null);
+    const sheetEl = document.getElementById(`sheet-${target.id}`);
+    if (sheetEl && typeof sheetEl.scrollIntoView === 'function') {
+      sheetEl.scrollIntoView({ behavior: 'auto', block: 'start' });
+    }
+    if (restoreScrollFocus) {
+      docScrollRef.current?.focus({ preventScroll: true });
+    }
+  };
+
+  const handlePageInputCommit = (restoreScrollFocus: boolean) => {
+    const raw = (pageDraft ?? String(activeBundleIdx + 1)).trim();
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed)) {
+      jumpToBundlePage(parsed, restoreScrollFocus);
+    } else {
+      setPageDraft(null);
+    }
+  };
+
+  const handlePageInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      skipBlurCommitRef.current = true;
+      handlePageInputCommit(true);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      skipBlurCommitRef.current = true;
+      setPageDraft(null);
+      docScrollRef.current?.focus({ preventScroll: true });
+    }
+  };
+
+  const handleDocScroll = () => {
+    if (!isBundle || !docScrollRef.current) return;
+    if (performance.now() < programmaticJumpUntilRef.current) return;
+    const scroller = docScrollRef.current;
+    if (scroller.scrollHeight <= scroller.clientHeight + 2) return;
+    if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 4) {
+      const last = bundleChildren[bundleChildren.length - 1];
+      if (last && last.id !== activeBundleChild?.id) {
+        onSelectBundleChild(last.id);
+      }
+      return;
+    }
+    const containerTop = scroller.getBoundingClientRect().top;
+    const sheets = scroller.querySelectorAll<HTMLElement>('.vw-bundle-sheet');
+    let bestId: string | null = null;
+    let bestDist = Number.POSITIVE_INFINITY;
+    for (const el of sheets) {
+      const dist = Math.abs(el.getBoundingClientRect().top - containerTop);
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestId = el.dataset.childId ?? null;
+      }
+    }
+    if (bestId && bestId !== activeBundleChild?.id) {
+      onSelectBundleChild(bestId);
+    }
+  };
 
   const inspectSelection = () => {
     if (!articleRef.current || typeof window === 'undefined') return;
@@ -316,7 +451,12 @@ export function DocViewerPane({
     const paletteColors = selectionPopover?.showAllColors ? MARKER_COLORS : PRIMARY_PICKER_COLORS;
 
     return (
-      <div className="vw-scroll vw-doc-md-pane">
+      <div
+        ref={docScrollRef}
+        className="vw-scroll vw-doc-md-pane doc-scroll"
+        tabIndex={-1}
+        onScroll={handleDocScroll}
+      >
         {selectionPopover && (
           <div className="vw-sel-popover" role="toolbar" aria-label="選択範囲にマーカーを付ける">
             {paletteColors.map((color) => (
@@ -348,13 +488,51 @@ export function DocViewerPane({
         )}
         <article
           ref={articleRef}
-          className="vw-doc-article"
+          className={`vw-doc-article${isBundle ? ' is-bundle' : ''}`}
           onMouseUp={inspectSelection}
           onKeyUp={inspectSelection}
         >
-          <h1 id="doc-h1">{item.title}</h1>
-          {blocks.map((block, idx) =>
-            renderBlock(block, `${item.id}-${block.kind}-${idx}`, markers, onFocusMarker),
+          {isBundle ? (
+            bundleSheetBlocks.map((sheet, idx) => (
+              <Fragment key={sheet.child.id}>
+                <section
+                  id={`sheet-${sheet.child.id}`}
+                  data-child-id={sheet.child.id}
+                  data-sheet-index={idx}
+                  className={`vw-bundle-sheet${sheet.child.id === activeBundleChild?.id ? ' is-active-sheet' : ''}`}
+                >
+                  {idx === 0 ? (
+                    <h1 id="doc-h1">{sheet.child.title}</h1>
+                  ) : (
+                    <h2 className="vw-sheet-h1">{sheet.child.title}</h2>
+                  )}
+                  {sheet.blocks.map((block, bIdx) =>
+                    renderBlock(
+                      block,
+                      `${sheet.child.id}-${block.kind}-${bIdx}`,
+                      markers,
+                      onFocusMarker,
+                    ),
+                  )}
+                  <output
+                    className="vw-sheet-folio"
+                    aria-label={`ページ ${idx + 1} / ${bundleSheetBlocks.length}`}
+                  >
+                    {idx + 1} / {bundleSheetBlocks.length}
+                  </output>
+                </section>
+                {idx < bundleSheetBlocks.length - 1 && (
+                  <hr className="sheet-pagebreak vw-sheet-pagebreak" role="doc-pagebreak" />
+                )}
+              </Fragment>
+            ))
+          ) : (
+            <>
+              <h1 id="doc-h1">{item.title}</h1>
+              {blocks.map((block, idx) =>
+                renderBlock(block, `${item.id}-${block.kind}-${idx}`, markers, onFocusMarker),
+              )}
+            </>
           )}
         </article>
       </div>
@@ -465,7 +643,11 @@ export function DocViewerPane({
   };
 
   return (
-    <section className="vw-pane vw-doc-pane" aria-label="本文">
+    <section
+      className="vw-pane vw-doc-pane"
+      aria-label="本文"
+      onMouseMove={isBundle ? schedulePillFade : undefined}
+    >
       <div className="vw-doc-topbar" role="toolbar" aria-label="文書操作">
         {isNarrow && (
           <button
@@ -657,6 +839,48 @@ export function DocViewerPane({
                   >
                     <span>URL をコピー</span>
                   </button>
+                  <hr className="vw-menu-sep" />
+                  {item.trashedAt ? (
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vw-menu-row"
+                        onClick={() => {
+                          onRestoreItem(item.id);
+                          setMoreOpen(false);
+                        }}
+                      >
+                        <RestoreIcon size={12} />
+                        <span>ゴミ箱から復元</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="vw-menu-row is-danger"
+                        onClick={() => {
+                          onRequestPurgeItem(item.id);
+                          setMoreOpen(false);
+                        }}
+                      >
+                        <TrashIcon size={12} />
+                        <span>完全削除</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="vw-menu-row is-danger"
+                      onClick={() => {
+                        onTrashItem(item.id);
+                        setMoreOpen(false);
+                      }}
+                    >
+                      <TrashIcon size={12} />
+                      <span>削除（ゴミ箱へ移動）</span>
+                    </button>
+                  )}
                 </div>
               )}
             </div>
@@ -677,7 +901,87 @@ export function DocViewerPane({
         )}
       </div>
 
-      {renderBody()}
+      {item?.trashedAt && (
+        <div className="vw-trash-banner" role="status">
+          <span>
+            このクリップはゴミ箱に入っています（引用・メモ・実ファイルは保持されています）
+          </span>
+          <div className="vw-trash-banner-actions">
+            <button type="button" className="vw-btn" onClick={() => onRestoreItem(item.id)}>
+              復元
+            </button>
+            <button
+              type="button"
+              className="vw-btn is-danger"
+              onClick={() => onRequestPurgeItem(item.id)}
+            >
+              完全削除
+            </button>
+          </div>
+        </div>
+      )}
+
+      <div className="vw-doc-stage-wrap">
+        {renderBody()}
+
+        {/* Bottom-Center Floating Page Pill (REQ-DOC-04: Bundle / Multi-page only) */}
+        {isBundle && (
+          <nav
+            className={`vw-page-pill${pillVisible || pillPinned ? ' is-visible' : ''}`}
+            aria-label="ページ送り"
+            onMouseEnter={() => {
+              setPillPinned(true);
+              setPillVisible(true);
+            }}
+            onMouseLeave={() => {
+              setPillPinned(false);
+              schedulePillFade();
+            }}
+          >
+            <button
+              type="button"
+              className="vw-ib"
+              disabled={activeBundleIdx <= 0}
+              aria-label="前のページ"
+              onClick={() => jumpToBundlePage(activeBundleIdx)}
+            >
+              <ChevronLeftIcon size={12} />
+            </button>
+            <input
+              type="text"
+              inputMode="numeric"
+              className="vw-page-input"
+              aria-label="ページ番号"
+              value={pageDraft ?? String(activeBundleIdx + 1)}
+              onFocus={() => {
+                setPillPinned(true);
+                setPillVisible(true);
+                setPageDraft(String(activeBundleIdx + 1));
+              }}
+              onChange={(e) => setPageDraft(e.target.value)}
+              onBlur={() => {
+                setPillPinned(false);
+                if (skipBlurCommitRef.current) {
+                  skipBlurCommitRef.current = false;
+                  return;
+                }
+                handlePageInputCommit(false);
+              }}
+              onKeyDown={handlePageInputKeyDown}
+            />
+            <span className="vw-page-total">/ {bundleChildren.length}</span>
+            <button
+              type="button"
+              className="vw-ib"
+              disabled={activeBundleIdx >= bundleChildren.length - 1}
+              aria-label="次のページ"
+              onClick={() => jumpToBundlePage(activeBundleIdx + 2)}
+            >
+              <ChevronRightIcon size={12} />
+            </button>
+          </nav>
+        )}
+      </div>
     </section>
   );
 }

@@ -14,6 +14,39 @@ function setViewportWidth(width: number): void {
   window.dispatchEvent(new Event('resize'));
 }
 
+function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): BackendPort {
+  return {
+    capabilities: () => base.capabilities(),
+    listCollections: () => base.listCollections(),
+    listKnownTags: () => base.listKnownTags(),
+    getNavCounts: () => base.getNavCounts(),
+    queryItems: (q) => base.queryItems(q),
+    getItem: (id) => base.getItem(id),
+    getOriginalHtml: (id) => base.getOriginalHtml(id),
+    getMarkers: (id) => base.getMarkers(id),
+    getNote: (id) => base.getNote(id),
+    getBundleChildren: (id) => base.getBundleChildren(id),
+    reorderBundleChildren: (id, childIds) => base.reorderBundleChildren(id, childIds),
+    createBundle: (ids, title) => base.createBundle(ids, title),
+    toggleRead: (id) => base.toggleRead(id),
+    toggleFav: (id) => base.toggleFav(id),
+    setItemsRead: (ids, unread) => base.setItemsRead(ids, unread),
+    addTagToItems: (ids, tag) => base.addTagToItems(ids, tag),
+    removeTagFromItems: (ids, tag) => base.removeTagFromItems(ids, tag),
+    moveItemsToCollection: (ids, col) => base.moveItemsToCollection(ids, col),
+    trashItems: (ids) => base.trashItems(ids),
+    restoreItems: (ids) => base.restoreItems(ids),
+    purgeItems: (ids) => base.purgeItems(ids),
+    saveNote: (id, md) => base.saveNote(id, md),
+    upsertMarker: (m) => base.upsertMarker(m),
+    deleteMarker: (id, mid) => base.deleteMarker(id, mid),
+    replaceMarkers: (id, mks) => base.replaceMarkers(id, mks),
+    exportPatch: () => base.exportPatch(),
+    applyPatch: (patch) => base.applyPatch(patch),
+    ...overrides,
+  };
+}
+
 describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, CommandPalette & A11y', () => {
   beforeEach(() => {
     window.localStorage.clear();
@@ -313,28 +346,14 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
   it('shows Error/Retry recovery and >400ms Loading Skeleton states (REQ-LIST-06)', async () => {
     const base = new MemoryBackend();
     let shouldFail = true;
-    const flakyBackend: BackendPort = {
-      capabilities: () => base.capabilities(),
-      listCollections: () => base.listCollections(),
-      listKnownTags: () => base.listKnownTags(),
-      getNavCounts: () => base.getNavCounts(),
+    const flakyBackend = wrapBackend(base, {
       queryItems: async (query: ListQuery): Promise<readonly ListEntry[]> => {
         if (shouldFail) {
           throw new Error('simulated storage timeout');
         }
         return base.queryItems(query);
       },
-      getItem: (id) => base.getItem(id),
-      getOriginalHtml: (itemId) => base.getOriginalHtml(itemId),
-      getMarkers: (itemId) => base.getMarkers(itemId),
-      getNote: (itemId) => base.getNote(itemId),
-      toggleRead: (id) => base.toggleRead(id),
-      toggleFav: (id) => base.toggleFav(id),
-      saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
-      upsertMarker: (marker) => base.upsertMarker(marker),
-      deleteMarker: (itemId, markerId) => base.deleteMarker(itemId, markerId),
-      replaceMarkers: (itemId, markers) => base.replaceMarkers(itemId, markers),
-    };
+    });
 
     render(<App backend={flakyBackend} />);
 
@@ -356,26 +375,12 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     try {
       const base = new MemoryBackend();
       let resolveQuery: ((res: readonly ListEntry[]) => void) | null = null;
-      const slowBackend: BackendPort = {
-        capabilities: () => base.capabilities(),
-        listCollections: () => base.listCollections(),
-        listKnownTags: () => base.listKnownTags(),
-        getNavCounts: () => base.getNavCounts(),
+      const slowBackend = wrapBackend(base, {
         queryItems: () =>
           new Promise<readonly ListEntry[]>((resolve) => {
             resolveQuery = resolve;
           }),
-        getItem: (id) => base.getItem(id),
-        getOriginalHtml: (itemId) => base.getOriginalHtml(itemId),
-        getMarkers: (itemId) => base.getMarkers(itemId),
-        getNote: (itemId) => base.getNote(itemId),
-        toggleRead: (id) => base.toggleRead(id),
-        toggleFav: (id) => base.toggleFav(id),
-        saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
-        upsertMarker: (marker) => base.upsertMarker(marker),
-        deleteMarker: (itemId, markerId) => base.deleteMarker(itemId, markerId),
-        replaceMarkers: (itemId, markers) => base.replaceMarkers(itemId, markers),
-      };
+      });
 
       render(<App backend={slowBackend} />);
 
@@ -444,7 +449,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     await screen.findByRole('heading', { level: 1 });
 
     // Click inline <mark> highlight in MD -> opens Quotes tab
-    const firstMarkBtn = screen.getByRole('button', { name: /引用を開く: trigram/ });
+    const firstMarkBtn = await screen.findByRole('button', { name: /引用を開く: trigram/ });
     fireEvent.click(firstMarkBtn);
 
     const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
@@ -585,5 +590,205 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
       'href',
       'https://youtube.com/watch?v=demo',
     );
+  });
+
+  it('expands bundle children, reorders with Z Undo, and renders continuous vertical sheets with doc-pagebreak & floating page pill (REQ-LIST-04, REQ-DOC-03b/04)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Select the bundle item and expand via toggle button
+    const bundleRow = screen.getByRole('option', {
+      name: /和文組版の行間と字間の基準/,
+    });
+    fireEvent.click(bundleRow);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('1. 行送りと行長の基準');
+    });
+
+    // Continuous sheets: 3 folios (`1 / 3` .. `3 / 3`) and exact 2 `role="doc-pagebreak"` <hr> (none after final sheet)
+    const breaks = document.querySelectorAll('hr[role="doc-pagebreak"]');
+    expect(breaks).toHaveLength(2);
+    expect(screen.getByLabelText('ページ 1 / 3')).toHaveTextContent('1 / 3');
+    expect(screen.getByLabelText('ページ 3 / 3')).toHaveTextContent('3 / 3');
+
+    // Bottom floating page pill: Enter clamps `99` -> page `3`
+    const pageNav = screen.getByRole('navigation', { name: 'ページ送り' });
+    const pageInput = within(pageNav).getByRole('textbox', { name: 'ページ番号' });
+    expect(pageInput).toHaveValue('1');
+    fireEvent.focus(pageInput);
+    fireEvent.change(pageInput, { target: { value: '99' } });
+    fireEvent.keyDown(pageInput, { key: 'Enter' });
+    await waitFor(() => {
+      expect(pageInput).toHaveValue('3');
+    });
+
+    // Expand bundle children via ArrowRight on listbox and reorder with move-down + Z Undo
+    const listbox = screen.getByRole('listbox', { name: 'アイテム一覧' });
+    fireEvent.keyDown(listbox, { key: 'ArrowRight' });
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: /1\. 行送りと行長の基準/ })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '1. 行送りと行長の基準 を下へ移動' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        '2. 約物と禁則処理の設計',
+      );
+    });
+
+    // Z Undo restores original child order
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('1. 行送りと行長の基準');
+    });
+
+    // ArrowLeft collapses bundle children
+    fireEvent.keyDown(listbox, { key: 'ArrowLeft' });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('option', { name: /1\. 行送りと行長の基準/ }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('supports multi-select 2-tier bulk bar (tag, move, read, create bundle) and Z Undo (REQ-LIST-05)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // Check first two non-bundle items
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: 'SQLite FTS5 trigram で日本語全文検索を組む を選択',
+      }),
+    );
+    fireEvent.click(
+      screen.getByRole('checkbox', {
+        name: 'Tauri 2 のIPCを薄く保つ設計メモ を選択',
+      }),
+    );
+
+    const bulkBar = screen.getByRole('region', { name: '一括操作' });
+    expect(bulkBar).toHaveTextContent('2 件選択');
+
+    // Bulk add tag -> Undo removes tag
+    fireEvent.click(within(bulkBar).getByRole('button', { name: 'タグ' }));
+    const tagInput = within(bulkBar).getByRole('textbox', { name: '追加するタグ名' });
+    fireEvent.change(tagInput, { target: { value: 'bulk-tag' } });
+    fireEvent.click(within(bulkBar).getByRole('button', { name: '追加' }));
+
+    await waitFor(async () => {
+      const it = await backend.getItem('wc-20261031-0142');
+      expect(it?.tags).toContain('bulk-tag');
+    });
+
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(async () => {
+      const it = await backend.getItem('wc-20261031-0142');
+      expect(it?.tags).not.toContain('bulk-tag');
+    });
+
+    // Bulk bundle 2 selected items -> item count drops from 6 to 5 and new bundle appears
+    fireEvent.click(within(bulkBar).getByRole('button', { name: '束ねる' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('5');
+    });
+  });
+
+  it('soft-trashes via # shortcut, restores with Z Undo, and permanently purges via native alertdialog while clearing Undo stack (REQ-MGMT-02, REQ-KBD-02, ADR-03)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // Soft-delete active item via `#` shortcut
+    fireEvent.keyDown(window, { key: '#' });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('5');
+    });
+
+    // Undo restores item from Trash
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // Re-select wc-20261031-0142 and soft-delete again, then switch to Trash nav
+    fireEvent.click(
+      screen.getByRole('option', { name: /SQLite FTS5 trigram で日本語全文検索を組む/ }),
+    );
+    fireEvent.keyDown(window, { key: '#' });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('5');
+    });
+
+    const nav = screen.getByRole('navigation', { name: 'ライブラリ' });
+    fireEvent.click(within(nav).getByRole('button', { name: /ゴミ箱/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('1');
+    });
+
+    // Click permanent delete -> native <dialog role="alertdialog" closedby="closerequest">
+    fireEvent.click(screen.getByRole('button', { name: '完全削除' }));
+    const alertDialog = screen.getByRole('alertdialog');
+    expect(alertDialog.tagName).toBe('DIALOG');
+    expect(alertDialog).toHaveAttribute('closedby', 'closerequest');
+    expect(alertDialog).toHaveTextContent(
+      'Raindrop 連携済み項目は Raindrop 側からも完全削除されます',
+    );
+
+    // Initial focus lands on safe "キャンセル" button
+    expect(within(alertDialog).getByRole('button', { name: 'キャンセル' })).toHaveFocus();
+
+    // Confirm permanent deletion -> item removed AND Undo history cleared
+    fireEvent.click(within(alertDialog).getByRole('button', { name: '完全削除する' }));
+    await waitFor(() => {
+      expect(screen.getByText('ゴミ箱は空です')).toBeInTheDocument();
+    });
+
+    // Pressing Z after permanent purge must NOT restore the purged item
+    fireEvent.keyDown(window, { key: 'z' });
+    expect(await backend.getItem('wc-20261031-0142')).toBeNull();
+  });
+
+  it('exports .webclip-patch.json and non-destructively merges with conflict report in PatchDialog (REQ-DUAL-03a/03b)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Mutate favorite & note, then open PatchDialog via header sync button
+    await backend.saveNote('wc-20261031-0142', 'Single-HTML 側の編集');
+    fireEvent.click(screen.getByRole('button', { name: '差分パッチ書き出し・取り込み' }));
+
+    const dialog = screen.getByRole('dialog', { name: '差分パッチ（.webclip-patch.json）' });
+    const exportBox = within(dialog).getByRole('textbox', { name: '書き出しパッチ JSON' });
+    await waitFor(() => {
+      expect((exportBox as HTMLTextAreaElement).value).toContain('Single-HTML 側の編集');
+    });
+    const exportedJson = (exportBox as HTMLTextAreaElement).value;
+
+    // Simulate local Desktop divergence before importing the portable patch
+    await backend.saveNote('wc-20261031-0142', 'ローカルで先に進んだ別メモ');
+
+    const importBox = within(dialog).getByRole('textbox', { name: '取り込みパッチ JSON' });
+    fireEvent.change(importBox, { target: { value: exportedJson } });
+    fireEvent.click(within(dialog).getByRole('button', { name: '非破壊マージで取り込む' }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('status')).toHaveTextContent('適用: 1 件');
+      expect(within(dialog).getByRole('list', { name: '競合退避一覧' })).toHaveTextContent(
+        '_note.conflict-',
+      );
+    });
+    expect(await backend.getNote('wc-20261031-0142')).toBe('ローカルで先に進んだ別メモ');
   });
 });

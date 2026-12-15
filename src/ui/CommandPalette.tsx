@@ -27,6 +27,8 @@ export interface CommandPaletteProps {
   readonly onSelectItem: (id: string) => void;
   readonly onToggleFavSelected: () => void;
   readonly onToggleReadSelected: () => void;
+  readonly onTrashSelected: () => void;
+  readonly onOpenPatchDialog: () => void;
   readonly onFocusSearch: () => void;
 }
 
@@ -49,6 +51,8 @@ export function CommandPalette({
   onSelectItem,
   onToggleFavSelected,
   onToggleReadSelected,
+  onTrashSelected,
+  onOpenPatchDialog,
   onFocusSearch,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
@@ -131,6 +135,13 @@ export function CommandPalette({
         run: onFocusSearch,
       },
       {
+        id: 'act-patch',
+        group: '操作',
+        label: '差分パッチを書き出す・取り込む (.webclip-patch.json)',
+        keywords: 'patch export import merge single-html 差分',
+        run: onOpenPatchDialog,
+      },
+      {
         id: 'act-clear',
         group: '操作',
         label: 'すべての絞り込み・検索条件を解除',
@@ -155,6 +166,14 @@ export function CommandPalette({
               keywords: 'fav star',
               run: onToggleFavSelected,
             },
+            {
+              id: 'act-trash',
+              group: '操作' as const,
+              label: '選択中の記事をゴミ箱へ移動',
+              shortcut: '#',
+              keywords: 'trash delete 削除',
+              run: onTrashSelected,
+            },
           ]
         : []),
     ];
@@ -173,12 +192,14 @@ export function CommandPalette({
     onClearFilters,
     onCycleLeftStage,
     onFocusSearch,
+    onOpenPatchDialog,
     onSelectItem,
     onSelectNav,
     onSetViewMode,
     onToggleFavSelected,
     onToggleReadSelected,
     onToggleTheme,
+    onTrashSelected,
     selectedId,
     theme,
     viewMode,

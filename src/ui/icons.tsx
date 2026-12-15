@@ -354,3 +354,54 @@ export function UndoIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function ChevronLeftIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M10 3.5 5.5 8l4.5 4.5" />
+    </Svg>
+  );
+}
+
+export function ArrowUpIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 12.5v-9M4.5 7 8 3.5 11.5 7" />
+    </Svg>
+  );
+}
+
+export function ArrowDownIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3.5v9M4.5 9 8 12.5 11.5 9" />
+    </Svg>
+  );
+}
+
+export function DownloadIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.5v7.5M5 7.5 8 10.5l3-3" />
+      <path d="M3 12.5h10" />
+    </Svg>
+  );
+}
+
+export function UploadIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 10.5V3M5 5.5 8 2.5l3 3" />
+      <path d="M3 12.5h10" />
+    </Svg>
+  );
+}
+
+export function RestoreIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 8a4.5 4.5 0 1 0 1.3-3.2L3.5 6" />
+      <path d="M3.5 3v3h3" />
+    </Svg>
+  );
+}

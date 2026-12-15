@@ -156,11 +156,69 @@ export interface RuntimeCapabilities {
   readonly canImportSnapshot: boolean;
 }
 
+export interface BundleChild {
+  readonly id: string;
+  readonly bundleId: string;
+  readonly sortOrder: number;
+  readonly title: string;
+  readonly url: string;
+  readonly host: string;
+  readonly fileRelPath: string;
+  readonly excerpt: string;
+  readonly headings: readonly string[];
+  readonly saved: string;
+  readonly updated: string;
+  readonly sizeBytes: number;
+  readonly unread: boolean;
+  readonly fav: boolean;
+  readonly body?: string;
+  readonly originalHtml?: string;
+  readonly trashedAt?: string;
+}
+
+export interface WebclipPatchItemChange {
+  readonly itemId: string;
+  readonly updatedAt: string;
+  readonly fav?: boolean;
+  readonly unread?: boolean;
+  readonly collection?: string;
+  readonly tagsAdd?: readonly string[];
+  readonly tagsRemove?: readonly string[];
+  readonly trashedAt?: string | null;
+  readonly markers?: readonly Marker[];
+  readonly note?: string;
+  readonly baseNoteHash?: string;
+}
+
+export interface WebclipPatch {
+  readonly schema: 1;
+  readonly exportedAt: string;
+  readonly baseSnapshotAt: string;
+  readonly sourceRuntime: RuntimeCapabilities['runtime'];
+  readonly items: readonly WebclipPatchItemChange[];
+}
+
+export interface PatchConflict {
+  readonly itemId: string;
+  readonly field: 'note';
+  readonly conflictFile: string;
+  readonly reason: string;
+}
+
+export interface PatchApplyReport {
+  readonly appliedItems: number;
+  readonly skippedItems: number;
+  readonly updatedMarkers: number;
+  readonly updatedNotes: number;
+  readonly conflicts: readonly PatchConflict[];
+}
+
 export interface PortableSnapshot {
   readonly schema: 1;
   readonly exportedAt: string;
   readonly collections: readonly CollectionNode[];
   readonly items: readonly ClipItem[];
+  readonly bundleChildren?: Readonly<Record<string, readonly BundleChild[]>>;
   readonly markers: readonly Marker[];
   readonly notes: Readonly<Record<string, string>>;
 }

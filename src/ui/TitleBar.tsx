@@ -10,14 +10,14 @@ export interface TitleBarProps {
   readonly onToggleLeft: () => void;
   readonly onOpenPalette: () => void;
   readonly onToggleTheme: () => void;
-  readonly onRefresh: () => void;
+  readonly onOpenPatchDialog: () => void;
 }
 
 /**
  * Shared 36px application header (REQ-SHELL-03):
  * - Neutral `surface/raised` + `1px border/subtle`, zero app title text.
  * - Left: `[panel-left]` 2-stage toggle (Wide 2->1->0->2, Medium/Narrow drawer toggle).
- * - Right: `[terminal]` (⌘K), `[sync]`, `[sun/moon]` (hidden <=599px), `[gear]` (⌘,).
+ * - Right: `[terminal]` (⌘K), `[sync]` (差分パッチ書出／取込・同期センター入口), `[sun/moon]` (hidden <=599px), `[gear]` (⌘,).
  */
 export function TitleBar({
   leftStage,
@@ -27,7 +27,7 @@ export function TitleBar({
   onToggleLeft,
   onOpenPalette,
   onToggleTheme,
-  onRefresh,
+  onOpenPatchDialog,
 }: TitleBarProps) {
   const leftToggleLabel = isCompactViewport
     ? navDrawerOpen
@@ -70,9 +70,9 @@ export function TitleBar({
       <button
         type="button"
         className="vw-ib"
-        aria-label="再読み込み"
-        title="一覧を更新（同期センターは Phase 5）"
-        onClick={onRefresh}
+        aria-label="差分パッチ書き出し・取り込み"
+        title="差分パッチ（.webclip-patch.json 書き出し・取り込み）"
+        onClick={onOpenPatchDialog}
       >
         <SyncIcon />
       </button>

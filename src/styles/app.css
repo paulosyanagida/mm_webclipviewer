@@ -621,9 +621,45 @@ button {
 }
 
 .vw-row {
+  position: relative;
   width: 100%;
   border: 0;
   border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  display: flex;
+  flex-direction: row;
+  align-items: stretch;
+}
+
+.vw-row.is-selected {
+  background: var(--state-selected-on-base);
+}
+
+.vw-row:not(.is-selected):hover {
+  background: var(--state-hover-on-base);
+}
+
+.vw-row.is-card {
+  flex-direction: column;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium, 6px);
+  padding: 0;
+  overflow: hidden;
+  background: var(--surface-raised);
+}
+
+.vw-row.is-card:not(.is-selected):hover {
+  background: var(--state-hover-on-raised);
+}
+
+.vw-list-pane.has-checks .vw-row:not(.is-card) {
+  padding-left: 22px;
+}
+
+.vw-row-main {
+  flex: 1;
+  min-width: 0;
+  border: 0;
   background: transparent;
   padding: 10px 12px;
   text-align: left;
@@ -632,19 +668,56 @@ button {
   gap: 4px;
 }
 
+.vw-row.is-card .vw-row-main {
+  padding: 0;
+}
+
+.vw-row-check {
+  position: absolute;
+  top: 10px;
+  left: 6px;
+  z-index: 2;
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  padding: 0;
+  accent-color: var(--text-primary);
+  opacity: 0;
+  transition: opacity var(--motion-duration-small, 120ms) ease-out;
+}
+
+.vw-row-check:focus-visible,
+.vw-row-check.is-checked,
+.vw-row:hover .vw-row-check,
+.vw-list-pane.has-checks .vw-row-check {
+  opacity: 1;
+}
+
+.vw-bundle-toggle {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  align-self: center;
+  margin-left: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+}
+
+.vw-bundle-toggle:hover {
+  background: var(--state-hover-on-base);
+  color: var(--text-primary);
+}
+
 .vw-row-body {
   display: flex;
   flex-direction: column;
   gap: 4px;
   min-width: 0;
-}
-
-.vw-row.is-card {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-medium, 6px);
-  padding: 0;
-  overflow: hidden;
-  background: var(--surface-raised);
 }
 
 .vw-row.is-card .vw-row-body {
@@ -669,18 +742,6 @@ button {
   font: 700 var(--typescale-ui-badge-size, 10px) / 1 var(--font-mono);
   color: var(--text-faint);
   letter-spacing: 0.08em;
-}
-
-.vw-row:not([aria-selected="true"]):hover {
-  background: var(--state-hover-on-base);
-}
-
-.vw-row.is-card:not([aria-selected="true"]):hover {
-  background: var(--state-hover-on-raised);
-}
-
-.vw-row[aria-selected="true"] {
-  background: var(--state-selected-on-base);
 }
 
 .vw-row-title {
@@ -1888,6 +1949,507 @@ button {
   clip: rect(0, 0, 0, 0);
   white-space: nowrap;
   border: 0;
+}
+
+/* Phase 2B: 2-Tier Bulk Header, Bundle Child Rows, Vertical Sheets, Page Pill, AlertDialog & PatchDialog */
+.vw-bulk-header {
+  display: flex;
+  flex-direction: column;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  flex: none;
+}
+
+.vw-bulk-top {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.vw-bulk-count {
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-bulk-actions {
+  min-height: 32px;
+  padding: 2px 8px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+  flex-wrap: nowrap;
+}
+
+.vw-bulk-btn {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+.vw-bulk-btn:disabled {
+  opacity: 0.4;
+}
+
+.vw-bulk-btn:hover:not(:disabled) {
+  background: var(--state-hover-on-raised);
+  color: var(--text-primary);
+}
+
+.vw-bulk-btn.is-danger,
+.vw-ib.is-danger,
+.vw-btn.is-danger {
+  color: var(--status-error);
+}
+
+.vw-btn.is-danger {
+  background: var(--state-bg-error);
+}
+
+.vw-btn.is-danger:hover {
+  background: color-mix(in srgb, var(--status-error) 22%, transparent);
+}
+
+.vw-bulk-menu {
+  left: 0;
+  right: auto;
+  min-width: 180px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.vw-bulk-tag-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+}
+
+.vw-bulk-tag-input {
+  flex: 1;
+  min-width: 0;
+  height: 24px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-field);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+/* REQ-LIST-04: Bundle child row — pure 44px left indent, zero thumbnail, zero left guide line */
+.vw-child-row {
+  height: 40px;
+  padding: 0 8px 0 44px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vw-child-row:hover {
+  background: var(--state-hover-on-base);
+}
+
+.vw-child-row.is-selected {
+  background: var(--state-selected-on-base);
+}
+
+.vw-child-row.is-drag-over {
+  box-shadow: inset 0 2px 0 0 var(--border-focus);
+}
+
+.vw-child-check {
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-small, 2px);
+  background: var(--chip-adaptive);
+  color: var(--text-muted);
+  font: 600 var(--typescale-ui-badge-size, 10px) / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.vw-child-main {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  text-align: left;
+}
+
+.vw-child-row.is-selected .vw-child-main {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.vw-child-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-child-page {
+  font: 500 var(--typescale-code-dense-size, 11px) / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+  flex: none;
+}
+
+.vw-child-reorder {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0.4;
+  flex: none;
+}
+
+.vw-child-row:hover .vw-child-reorder,
+.vw-child-row:focus-within .vw-child-reorder {
+  opacity: 1;
+}
+
+.vw-child-move-btn {
+  width: 20px;
+  height: 20px;
+}
+
+/* Trash Banner & Bundle Vertical Sheets (REQ-DOC-03b, REQ-DOC-04) */
+.vw-trash-banner {
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vw-trash-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vw-doc-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.vw-bundle-sheet {
+  padding-bottom: 8px;
+}
+
+.vw-sheet-h1 {
+  font-size: 22px;
+  line-height: 1.35;
+  margin: 0 0 16px;
+  color: var(--text-primary);
+}
+
+.vw-sheet-folio {
+  display: block;
+  margin-top: 24px;
+  text-align: right;
+  font: 500 var(--typescale-code-dense-size, 11px) / 1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+.vw-sheet-pagebreak {
+  height: 1px;
+  border: 0;
+  margin: 28px 0 36px;
+  background: var(--border-subtle);
+}
+
+/* Bottom-Center Floating Page Pill (REQ-DOC-04) */
+.vw-page-pill {
+  position: absolute;
+  left: 50%;
+  bottom: 14px;
+  transform: translateX(-50%);
+  z-index: var(--layer-popover, 40);
+  padding: 3px 6px;
+  border-radius: var(--radius-full, 999px);
+  border: 1px solid var(--border-control);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-4);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0.2;
+  transition: opacity var(--motion-duration-small, 120ms) ease-out;
+}
+
+.vw-page-pill.is-visible,
+.vw-page-pill:hover,
+.vw-page-pill:focus-within {
+  opacity: 1;
+}
+
+.vw-page-input {
+  width: 34px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-field);
+  color: var(--text-primary);
+  text-align: center;
+  font: 600 var(--typescale-code-dense-size, 11px) / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-page-total {
+  padding-right: 4px;
+  font: 500 var(--typescale-code-dense-size, 11px) / 1 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+/* Native <dialog role="alertdialog"> Permanent Delete Confirmation (REQ-MGMT-02) */
+dialog.vw-alert-dialog {
+  margin: auto;
+  padding: 0;
+  width: min(440px, calc(100vw - 32px));
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-overlay, 12px);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--elevation-5);
+}
+
+dialog.vw-alert-dialog::backdrop {
+  background: var(--surface-scrim);
+}
+
+.vw-alert-body {
+  padding: 18px 20px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vw-alert-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.vw-alert-desc {
+  margin: 0;
+  font-size: var(--typescale-ui-body-size, 13px);
+  line-height: 1.55;
+  color: var(--text-secondary);
+}
+
+.vw-alert-summary {
+  display: flex;
+  gap: 14px;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.vw-alert-list {
+  margin: 0;
+  padding: 8px 10px;
+  list-style: none;
+  max-height: 150px;
+  overflow-y: auto;
+  border-radius: var(--radius-medium, 6px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-base);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vw-alert-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-alert-item-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+
+.vw-alert-item-size {
+  flex: none;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-faint);
+}
+
+.vw-alert-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+/* .webclip-patch.json Export / Non-destructive Merge Dialog (REQ-DUAL-03a/03b) */
+.vw-patch-dialog {
+  position: relative;
+  z-index: 1;
+  width: min(560px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-overlay, 12px);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-5);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vw-patch-head {
+  height: 40px;
+  padding: 0 10px 0 16px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.vw-patch-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vw-patch-body {
+  padding: 14px 16px 16px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.vw-patch-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vw-patch-sec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vw-patch-sec-head h3 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vw-patch-textarea {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-field);
+  color: var(--text-primary);
+  font: 400 var(--typescale-code-dense-size, 11px) / 1.45 var(--font-mono);
+  resize: vertical;
+}
+
+.vw-patch-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vw-patch-actions .vw-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vw-patch-file-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: var(--radius);
+  background: var(--surface-chrome);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  cursor: pointer;
+}
+
+.vw-patch-file-label:hover {
+  background: var(--state-hover-on-chrome);
+}
+
+.vw-patch-error {
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--state-bg-error);
+  color: var(--status-error);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-patch-report {
+  padding: 8px 10px;
+  border-radius: var(--radius-medium, 6px);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-base);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vw-patch-conflicts {
+  margin: 0;
+  padding-left: 18px;
+  color: var(--status-warning);
 }
 
 /* Compact & Touch Responsive Rules (REQ-SHELL-05b) */

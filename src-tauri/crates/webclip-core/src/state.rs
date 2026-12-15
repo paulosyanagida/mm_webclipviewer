@@ -682,6 +682,221 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn purge_item(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
+        let existing = self.get_item_including_trashed(item_id)?;
+        if existing.is_none() {
+            return Ok(None);
+        }
+        self.conn
+            .execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
+        Ok(existing)
+    }
+
+    pub fn bulk_set_read(&mut self, ids: &[String], unread: bool) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached("UPDATE items SET unread = ?2 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id, i32::from(unread)])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn bulk_add_tag(&mut self, ids: &[String], tag: &str) -> CoreResult<()> {
+        let cleaned = tag.trim();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+            params![cleaned],
+        )?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO item_tags (item_id, tag_name) VALUES (?1, ?2)",
+            )?;
+            for id in ids {
+                stmt.execute(params![id, cleaned])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn bulk_remove_tag(&mut self, ids: &[String], tag: &str) -> CoreResult<()> {
+        let cleaned = tag.trim();
+        if cleaned.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "DELETE FROM item_tags WHERE item_id = ?1 AND tag_name = ?2 COLLATE NOCASE",
+            )?;
+            for id in ids {
+                stmt.execute(params![id, cleaned])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn resolve_collection_id(&self, name_or_id: &str) -> CoreResult<Option<String>> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM collections WHERE id = ?1 OR name = ?1 LIMIT 1",
+                params![name_or_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found)
+    }
+
+    pub fn bulk_move_collection(&mut self, ids: &[String], collection_id: &str) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("UPDATE items SET collection_id = ?2 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id, collection_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn reorder_bundle_children(
+        &mut self,
+        bundle_id: &str,
+        child_ids: &[String],
+    ) -> CoreResult<Vec<BundleChild>> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE bundle_children SET sort_order = ?3 WHERE bundle_id = ?1 AND id = ?2",
+            )?;
+            for (idx, child_id) in child_ids.iter().enumerate() {
+                let order = i64::try_from((idx + 1) * 10).unwrap_or(10);
+                stmt.execute(params![bundle_id, child_id, order])?;
+            }
+        }
+        tx.commit()?;
+        self.get_bundle_children(bundle_id)
+    }
+
+    pub fn create_bundle_from_items(
+        &mut self,
+        bundle_id: &str,
+        title: Option<&str>,
+        item_ids: &[String],
+        now_iso: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        let mut sources = Vec::new();
+        for id in item_ids {
+            if let Some(item) = self.get_item(id)?
+                && item.format != ClipFormat::Bundle
+                && item.trashed_at.is_none()
+            {
+                sources.push(item);
+            }
+        }
+        if sources.len() < 2 {
+            return Ok(None);
+        }
+
+        let first = &sources[0];
+        let bundle_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("{} ほか {} 件", first.title, sources.len() - 1));
+        let col_id = self
+            .resolve_collection_id(&first.collection)?
+            .unwrap_or_else(|| UNSORTED_COLLECTION_ID.to_string());
+        let excerpt = format!("{} つのページをまとめたバンドル", sources.len());
+
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "
+            INSERT INTO items (
+                id, title, url, canonical_url, host, format, path, file_stem, excerpt,
+                saved_at, updated_at, size_bytes, collection_id, unread, fav, has_note, quote_count
+            )
+            VALUES (?1, ?2, ?3, '', ?4, 'bundle', '', ?1, ?5, ?6, ?6, 0, ?7, 1, 0, 0, 0)
+            ",
+            params![
+                bundle_id,
+                bundle_title,
+                first.url,
+                first.host,
+                excerpt,
+                now_iso,
+                col_id
+            ],
+        )?;
+
+        {
+            let mut ins_child = tx.prepare_cached(
+                "
+                INSERT INTO bundle_children (
+                    id, bundle_id, sort_order, title, url, host, file_rel_path,
+                    excerpt, headings_json, saved_at, updated_at, size_bytes, unread, fav
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '[]', ?9, ?10, 0, ?11, ?12)
+                ",
+            )?;
+            let mut del_src = tx.prepare_cached("DELETE FROM items WHERE id = ?1")?;
+            for (idx, src) in sources.iter().enumerate() {
+                let child_id = format!("{bundle_id}-p{}", idx + 1);
+                ins_child.execute(params![
+                    child_id,
+                    bundle_id,
+                    i64::try_from((idx + 1) * 10).unwrap_or(10),
+                    src.title,
+                    src.url,
+                    src.host,
+                    src.path,
+                    src.excerpt,
+                    src.saved,
+                    src.updated,
+                    i32::from(src.unread),
+                    i32::from(src.fav),
+                ])?;
+                del_src.execute(params![src.id])?;
+            }
+        }
+        tx.commit()?;
+        self.get_item(bundle_id)
+    }
+
+    pub fn load_trashed_rows(&self) -> CoreResult<Vec<StoredItemRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                   c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                   i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                   i.pages, i.duration_sec, i.dimensions, i.link_only,
+                   i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+            FROM items i
+            JOIN collections c ON c.id = i.collection_id
+            WHERE i.trashed_at IS NOT NULL
+            ORDER BY i.trashed_at DESC, i.id DESC
+            ",
+        )?;
+        let rows = stmt.query_map([], row_to_stored_item_row)?;
+        let mut out = Vec::new();
+        for row_res in rows {
+            let mut row = row_res?;
+            row.item.tags = self.get_item_tags(&row.item.id)?;
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     pub fn list_collections(&self) -> CoreResult<Vec<CollectionNode>> {
         #[derive(Clone)]
         struct Row {
@@ -919,6 +1134,32 @@ impl StateStore {
                 FROM items i
                 JOIN collections c ON c.id = i.collection_id
                 WHERE i.id = ?1 AND i.trashed_at IS NULL
+                ",
+                params![id],
+                row_to_clip_item,
+            )
+            .optional()?;
+
+        let Some(mut item) = row else {
+            return Ok(None);
+        };
+        item.tags = self.get_item_tags(&item.id)?;
+        Ok(Some(item))
+    }
+
+    pub fn get_item_including_trashed(&self, id: &str) -> CoreResult<Option<ClipItem>> {
+        let row = self
+            .conn
+            .query_row(
+                "
+                SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                       c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                       i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                       i.pages, i.duration_sec, i.dimensions, i.link_only,
+                       i.trashed_at, i.trashed_by
+                FROM items i
+                JOIN collections c ON c.id = i.collection_id
+                WHERE i.id = ?1
                 ",
                 params![id],
                 row_to_clip_item,

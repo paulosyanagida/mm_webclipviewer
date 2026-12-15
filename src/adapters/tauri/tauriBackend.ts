@@ -1,12 +1,15 @@
 import type { BackendPort } from '../../core/ports/backend';
 import type {
+  BundleChild,
   ClipItem,
   CollectionNode,
   ListEntry,
   ListQuery,
   Marker,
   NavCounts,
+  PatchApplyReport,
   RuntimeCapabilities,
+  WebclipPatch,
 } from '../../core/types/clip';
 import { MemoryBackend } from '../memory/memoryBackend';
 import { createTauriIpcBindings, type IpcInvokeFn, type TauriIpcBindings } from './bindings';
@@ -19,7 +22,7 @@ export interface TauriBackendOptions {
 }
 
 /**
- * Tauri 2 IPC backend adapter (Phase 1A Read + Phase 2A Transactional Writes wired via `bindings.ts`).
+ * Tauri 2 IPC backend adapter (Phase 1A Read + Phase 2A/2B Transactional Writes & Patch Merge).
  * This directory (`src/adapters/tauri/`) is the ONLY place allowed to import `@tauri-apps/*`.
  */
 export class TauriBackend implements BackendPort {
@@ -101,6 +104,30 @@ export class TauriBackend implements BackendPort {
     );
   }
 
+  async getBundleChildren(bundleId: string): Promise<readonly BundleChild[]> {
+    return this.callIpc(
+      () => this.ipc.getBundleChildren(bundleId),
+      () => this.fallback.getBundleChildren(bundleId),
+    );
+  }
+
+  async reorderBundleChildren(
+    bundleId: string,
+    childIds: readonly string[],
+  ): Promise<readonly BundleChild[]> {
+    return this.callIpc(
+      () => this.ipc.reorderBundleChildren(bundleId, childIds),
+      () => this.fallback.reorderBundleChildren(bundleId, childIds),
+    );
+  }
+
+  async createBundle(itemIds: readonly string[], title?: string): Promise<ClipItem | null> {
+    return this.callIpc(
+      () => this.ipc.createBundle(itemIds, title),
+      () => this.fallback.createBundle(itemIds, title),
+    );
+  }
+
   async toggleFav(id: string): Promise<ClipItem | null> {
     return this.callIpc(
       () => this.ipc.toggleFav(id),
@@ -112,6 +139,55 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(
       () => this.ipc.toggleRead(id),
       () => this.fallback.toggleRead(id),
+    );
+  }
+
+  async setItemsRead(ids: readonly string[], unread: boolean): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.setItemsRead(ids, unread),
+      () => this.fallback.setItemsRead(ids, unread),
+    );
+  }
+
+  async addTagToItems(ids: readonly string[], tag: string): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.addTagToItems(ids, tag),
+      () => this.fallback.addTagToItems(ids, tag),
+    );
+  }
+
+  async removeTagFromItems(ids: readonly string[], tag: string): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.removeTagFromItems(ids, tag),
+      () => this.fallback.removeTagFromItems(ids, tag),
+    );
+  }
+
+  async moveItemsToCollection(ids: readonly string[], collectionNameOrId: string): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.moveItemsToCollection(ids, collectionNameOrId),
+      () => this.fallback.moveItemsToCollection(ids, collectionNameOrId),
+    );
+  }
+
+  async trashItems(ids: readonly string[]): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.trashItems(ids),
+      () => this.fallback.trashItems(ids),
+    );
+  }
+
+  async restoreItems(ids: readonly string[]): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.restoreItems(ids),
+      () => this.fallback.restoreItems(ids),
+    );
+  }
+
+  async purgeItems(ids: readonly string[]): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.purgeItems(ids),
+      () => this.fallback.purgeItems(ids),
     );
   }
 
@@ -140,6 +216,17 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(
       () => this.ipc.replaceMarkers(itemId, markers),
       () => this.fallback.replaceMarkers(itemId, markers),
+    );
+  }
+
+  async exportPatch(): Promise<WebclipPatch> {
+    return this.fallback.exportPatch();
+  }
+
+  async applyPatch(patch: WebclipPatch): Promise<PatchApplyReport> {
+    return this.callIpc(
+      () => this.ipc.applyPatch(patch),
+      () => this.fallback.applyPatch(patch),
     );
   }
 

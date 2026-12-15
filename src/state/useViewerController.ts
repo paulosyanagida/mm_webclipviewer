@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createBackend } from '../adapters/runtime';
+import { parseWebclipPatch } from '../core/patch/patchMerge';
 import type { BackendPort } from '../core/ports/backend';
 import { parseSearchQuery, removeSearchOperatorToken } from '../core/query/search';
 import {
+  type BundleChild,
   type ClipFormat,
+  type ClipItem,
   type CollectionNode,
   type DocViewMode,
   type InspectorTab,
@@ -15,9 +18,11 @@ import {
   type NavFilter,
   normalizeMarkerColor,
   type ParsedSearchQuery,
+  type PatchApplyReport,
   type RuntimeCapabilities,
   type SortOption,
   type ThemeMode,
+  type WebclipPatch,
 } from '../core/types/clip';
 import {
   clearUndoStack,
@@ -136,6 +141,13 @@ export interface ViewerState {
   readonly selectedNote: string;
   readonly selectedOriginalHtml: string | null;
   readonly focusedMarkerId: string | null;
+  readonly expandedBundleIds: readonly string[];
+  readonly bundleChildrenById: Readonly<Record<string, readonly BundleChild[]>>;
+  readonly activeBundleChildId: string | null;
+  readonly checkedIds: readonly string[];
+  readonly purgeDialogItems: readonly ClipItem[] | null;
+  readonly patchDialogOpen: boolean;
+  readonly lastPatchReport: PatchApplyReport | null;
   readonly undoCount: number;
   readonly statusAnnouncement: string;
 }
@@ -173,6 +185,28 @@ export interface ViewerActions {
   readonly setPaletteOpen: (open: boolean) => void;
   readonly selectItem: (id: string, openMobileDoc?: boolean) => void;
   readonly selectRelative: (delta: -1 | 1) => void;
+  readonly toggleBundleExpand: (bundleId: string) => Promise<void>;
+  readonly setBundleExpanded: (bundleId: string, open: boolean) => Promise<void>;
+  readonly selectBundleChild: (bundleId: string, childId: string, openMobileDoc?: boolean) => void;
+  readonly reorderBundleChildren: (
+    bundleId: string,
+    nextChildIds: readonly string[],
+  ) => Promise<void>;
+  readonly toggleCheckItem: (id: string, opts?: { shift?: boolean }) => void;
+  readonly selectAllChecked: () => void;
+  readonly clearChecked: () => void;
+  readonly bulkCreateBundle: (title?: string) => Promise<void>;
+  readonly bulkAddTag: (tag: string) => Promise<void>;
+  readonly bulkMoveCollection: (collectionNameOrId: string) => Promise<void>;
+  readonly bulkToggleRead: () => Promise<void>;
+  readonly trashItems: (ids: readonly string[]) => Promise<void>;
+  readonly restoreItems: (ids: readonly string[]) => Promise<void>;
+  readonly requestPurgeItems: (ids: readonly string[]) => void;
+  readonly cancelPurge: () => void;
+  readonly confirmPurgeItems: () => Promise<void>;
+  readonly setPatchDialogOpen: (open: boolean) => void;
+  readonly exportPatch: () => Promise<WebclipPatch | null>;
+  readonly importPatchJson: (rawJson: string) => Promise<PatchApplyReport>;
   readonly toggleFav: (id: string) => Promise<void>;
   readonly toggleRead: (id: string) => Promise<void>;
   readonly createMarker: (input: CreateMarkerInput) => Promise<Marker | null>;
@@ -226,6 +260,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [selectedNote, setSelectedNote] = useState('');
   const [selectedOriginalHtml, setSelectedOriginalHtml] = useState<string | null>(null);
   const [focusedMarkerId, setFocusedMarkerId] = useState<string | null>(null);
+  const [expandedBundleIds, setExpandedBundleIds] = useState<readonly string[]>([]);
+  const [bundleChildrenById, setBundleChildrenById] = useState<
+    Readonly<Record<string, readonly BundleChild[]>>
+  >({});
+  const [activeBundleChildId, setActiveBundleChildId] = useState<string | null>(null);
+  const [checkedIds, setCheckedIds] = useState<readonly string[]>([]);
+  const [purgeDialogItems, setPurgeDialogItems] = useState<readonly ClipItem[] | null>(null);
+  const [patchDialogOpen, setPatchDialogOpen] = useState(false);
+  const [lastPatchReport, setLastPatchReport] = useState<PatchApplyReport | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [undoCount, setUndoCount] = useState(0);
@@ -233,6 +276,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const requestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const selectedIdRef = useRef<string | null>(null);
+  const lastCheckedIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
@@ -310,6 +354,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setKnownTags(tags);
       setNavCounts(counts);
       setEntries(rows);
+      setCheckedIds((prev) => {
+        if (prev.length === 0) return prev;
+        const present = new Set(rows.map((r) => r.item.id));
+        const filtered = prev.filter((id) => present.has(id));
+        return filtered.length === prev.length ? prev : filtered;
+      });
       setSelectedId((prev) => {
         if (prev && rows.some((r) => r.item.id === prev)) return prev;
         return rows[0]?.item.id ?? null;
@@ -329,15 +379,24 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
       if (!backend) return;
-      const [mks, note, html] = await Promise.all([
+      const [mks, note, html, children] = await Promise.all([
         backend.getMarkers(itemId),
         backend.getNote(itemId),
         backend.getOriginalHtml(itemId),
+        backend.getBundleChildren(itemId),
       ]);
       if (selectedIdRef.current !== itemId) return;
       setSelectedMarkers(mks);
       setSelectedNote(note);
       setSelectedOriginalHtml(html);
+      if (children.length > 0) {
+        setBundleChildrenById((prev) => ({ ...prev, [itemId]: children }));
+        setActiveBundleChildId((prev) =>
+          prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
+        );
+      } else {
+        setActiveBundleChildId(null);
+      }
     },
     [backend],
   );
@@ -347,6 +406,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setSelectedMarkers([]);
       setSelectedNote('');
       setSelectedOriginalHtml(null);
+      setActiveBundleChildId(null);
       setFocusedMarkerId(null);
       return;
     }
@@ -357,18 +417,28 @@ export function useViewerController(injectedBackend?: BackendPort): {
       backend.getMarkers(selectedId),
       backend.getNote(selectedId),
       backend.getOriginalHtml(selectedId),
+      backend.getBundleChildren(selectedId),
     ])
-      .then(([mks, note, html]) => {
+      .then(([mks, note, html, children]) => {
         if (!active) return;
         setSelectedMarkers(mks);
         setSelectedNote(note);
         setSelectedOriginalHtml(html);
+        if (children.length > 0) {
+          setBundleChildrenById((prev) => ({ ...prev, [selectedId]: children }));
+          setActiveBundleChildId((prev) =>
+            prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
+          );
+        } else {
+          setActiveBundleChildId(null);
+        }
       })
       .catch(() => {
         if (!active) return;
         setSelectedMarkers([]);
         setSelectedNote('');
         setSelectedOriginalHtml(null);
+        setActiveBundleChildId(null);
       });
     return () => {
       active = false;
@@ -418,6 +488,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setNavState(nextNav);
     setNavDrawerOpen(false);
     setMobilePane('list');
+    setCheckedIds([]);
+    lastCheckedIdRef.current = null;
   }, []);
 
   const setSearchInput = useCallback((value: string, isComposing = false) => {
@@ -703,6 +775,296 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [backend, pushUndo, refreshList],
   );
 
+  const loadBundleChildren = useCallback(
+    async (bundleId: string): Promise<readonly BundleChild[]> => {
+      if (!backend) return [];
+      const children = await backend.getBundleChildren(bundleId);
+      setBundleChildrenById((prev) => ({ ...prev, [bundleId]: children }));
+      return children;
+    },
+    [backend],
+  );
+
+  const setBundleExpanded = useCallback(
+    async (bundleId: string, open: boolean) => {
+      if (open) {
+        await loadBundleChildren(bundleId);
+        setExpandedBundleIds((prev) => (prev.includes(bundleId) ? prev : [...prev, bundleId]));
+      } else {
+        setExpandedBundleIds((prev) => prev.filter((id) => id !== bundleId));
+      }
+    },
+    [loadBundleChildren],
+  );
+
+  const toggleBundleExpand = useCallback(
+    async (bundleId: string) => {
+      const isOpen = expandedBundleIds.includes(bundleId);
+      await setBundleExpanded(bundleId, !isOpen);
+    },
+    [expandedBundleIds, setBundleExpanded],
+  );
+
+  const selectBundleChild = useCallback(
+    (bundleId: string, childId: string, openMobileDoc = false) => {
+      setSelectedId(bundleId);
+      setActiveBundleChildId(childId);
+      if (openMobileDoc) setMobilePane('doc');
+    },
+    [],
+  );
+
+  const reorderBundleChildren = useCallback(
+    async (bundleId: string, nextChildIds: readonly string[]) => {
+      if (!backend) return;
+      const prevChildren =
+        bundleChildrenById[bundleId] ?? (await backend.getBundleChildren(bundleId));
+      const prevOrder = prevChildren.map((c) => c.id);
+      if (
+        prevOrder.length === nextChildIds.length &&
+        prevOrder.every((id, idx) => id === nextChildIds[idx])
+      ) {
+        return;
+      }
+
+      const reordered = await backend.reorderBundleChildren(bundleId, nextChildIds);
+      setBundleChildrenById((prev) => ({ ...prev, [bundleId]: reordered }));
+      pushUndo({
+        label: 'バンドルページ並び替え',
+        undo: async () => {
+          const restored = await backend.reorderBundleChildren(bundleId, prevOrder);
+          setBundleChildrenById((prev) => ({ ...prev, [bundleId]: restored }));
+        },
+      });
+      setStatusAnnouncement('バンドルページの順序を更新しました');
+    },
+    [backend, bundleChildrenById, pushUndo],
+  );
+
+  const toggleCheckItem = useCallback(
+    (id: string, opts?: { shift?: boolean }) => {
+      if (opts?.shift && lastCheckedIdRef.current) {
+        const startIdx = entries.findIndex((e) => e.item.id === lastCheckedIdRef.current);
+        const endIdx = entries.findIndex((e) => e.item.id === id);
+        if (startIdx >= 0 && endIdx >= 0) {
+          const lo = Math.min(startIdx, endIdx);
+          const hi = Math.max(startIdx, endIdx);
+          const rangeIds = entries.slice(lo, hi + 1).map((e) => e.item.id);
+          setCheckedIds((prev) => [...new Set([...prev, ...rangeIds])]);
+          lastCheckedIdRef.current = id;
+          return;
+        }
+      }
+      setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+      lastCheckedIdRef.current = id;
+    },
+    [entries],
+  );
+
+  const selectAllChecked = useCallback(() => {
+    if (entries.length === 0) return;
+    setCheckedIds((prev) => (prev.length === entries.length ? [] : entries.map((e) => e.item.id)));
+  }, [entries]);
+
+  const clearChecked = useCallback(() => {
+    setCheckedIds([]);
+    lastCheckedIdRef.current = null;
+  }, []);
+
+  const bulkCreateBundle = useCallback(
+    async (title?: string) => {
+      if (!backend) return;
+      const eligible = entries
+        .filter((e) => checkedIds.includes(e.item.id) && e.item.format !== 'bundle')
+        .map((e) => e.item.id);
+      if (eligible.length < 2) return;
+
+      const created = await backend.createBundle(eligible, title);
+      if (!created) return;
+      const children = await backend.getBundleChildren(created.id);
+      setBundleChildrenById((prev) => ({ ...prev, [created.id]: children }));
+      setExpandedBundleIds((prev) => (prev.includes(created.id) ? prev : [...prev, created.id]));
+      setCheckedIds([]);
+      lastCheckedIdRef.current = null;
+      await refreshList();
+      setSelectedId(created.id);
+      setActiveBundleChildId(children[0]?.id ?? null);
+      setStatusAnnouncement(`バンドルを作成しました: ${created.title}`);
+    },
+    [backend, checkedIds, entries, refreshList],
+  );
+
+  const bulkAddTag = useCallback(
+    async (tag: string) => {
+      if (!backend || checkedIds.length === 0) return;
+      const cleaned = tag.trim();
+      if (!cleaned) return;
+
+      const targets = [...checkedIds];
+      const addedOnly = entries
+        .filter((e) => targets.includes(e.item.id) && !e.item.tags.includes(cleaned))
+        .map((e) => e.item.id);
+
+      await backend.addTagToItems(targets, cleaned);
+      if (addedOnly.length > 0) {
+        pushUndo({
+          label: `タグ #${cleaned} を追加`,
+          undo: async () => {
+            await backend.removeTagFromItems(addedOnly, cleaned);
+            await refreshList();
+          },
+        });
+      }
+      await refreshList();
+      setStatusAnnouncement(`#${cleaned} を ${targets.length} 件に追加しました`);
+    },
+    [backend, checkedIds, entries, pushUndo, refreshList],
+  );
+
+  const bulkMoveCollection = useCallback(
+    async (collectionNameOrId: string) => {
+      if (!backend || checkedIds.length === 0) return;
+      const targets = [...checkedIds];
+      const prevMap = entries
+        .filter((e) => targets.includes(e.item.id))
+        .map((e) => ({ id: e.item.id, collection: e.item.collection }));
+
+      await backend.moveItemsToCollection(targets, collectionNameOrId);
+      pushUndo({
+        label: 'コレクション移動',
+        undo: async () => {
+          const byCol = new Map<string, string[]>();
+          for (const prev of prevMap) {
+            const list = byCol.get(prev.collection) ?? [];
+            list.push(prev.id);
+            byCol.set(prev.collection, list);
+          }
+          for (const [col, ids] of byCol) {
+            await backend.moveItemsToCollection(ids, col);
+          }
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`${targets.length} 件を移動しました`);
+    },
+    [backend, checkedIds, entries, pushUndo, refreshList],
+  );
+
+  const bulkToggleRead = useCallback(async () => {
+    if (!backend || checkedIds.length === 0) return;
+    const targets = [...checkedIds];
+    const matched = entries.filter((e) => targets.includes(e.item.id));
+    if (matched.length === 0) return;
+
+    const prevStates = matched.map((e) => ({ id: e.item.id, unread: e.item.unread }));
+    const nextUnread = !matched.some((e) => e.item.unread);
+    await backend.setItemsRead(targets, nextUnread);
+    pushUndo({
+      label: nextUnread ? '一括未読化' : '一括既読化',
+      undo: async () => {
+        const unreadIds = prevStates.filter((s) => s.unread).map((s) => s.id);
+        const readIds = prevStates.filter((s) => !s.unread).map((s) => s.id);
+        if (unreadIds.length > 0) await backend.setItemsRead(unreadIds, true);
+        if (readIds.length > 0) await backend.setItemsRead(readIds, false);
+        await refreshList();
+      },
+    });
+    await refreshList();
+    setStatusAnnouncement(`${targets.length} 件を${nextUnread ? '未読' : '既読'}にしました`);
+  }, [backend, checkedIds, entries, pushUndo, refreshList]);
+
+  const trashItems = useCallback(
+    async (ids: readonly string[]) => {
+      if (!backend || ids.length === 0) return;
+      const targets = [...ids];
+      await backend.trashItems(targets);
+      setCheckedIds((prev) => prev.filter((id) => !targets.includes(id)));
+      pushUndo({
+        label: 'ゴミ箱へ移動',
+        undo: async () => {
+          await backend.restoreItems(targets);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`${targets.length} 件をゴミ箱へ移動しました`);
+    },
+    [backend, pushUndo, refreshList],
+  );
+
+  const restoreItems = useCallback(
+    async (ids: readonly string[]) => {
+      if (!backend || ids.length === 0) return;
+      const targets = [...ids];
+      await backend.restoreItems(targets);
+      setCheckedIds((prev) => prev.filter((id) => !targets.includes(id)));
+      pushUndo({
+        label: 'ゴミ箱から復元',
+        undo: async () => {
+          await backend.trashItems(targets);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`${targets.length} 件を復元しました`);
+    },
+    [backend, pushUndo, refreshList],
+  );
+
+  const requestPurgeItems = useCallback(
+    (ids: readonly string[]) => {
+      if (ids.length === 0) return;
+      const idSet = new Set(ids);
+      const targets = entries.filter((e) => idSet.has(e.item.id)).map((e) => e.item);
+      if (targets.length === 0) return;
+      setPurgeDialogItems(targets);
+    },
+    [entries],
+  );
+
+  const cancelPurge = useCallback(() => {
+    setPurgeDialogItems(null);
+  }, []);
+
+  const confirmPurgeItems = useCallback(async () => {
+    if (!backend || !purgeDialogItems || purgeDialogItems.length === 0) return;
+    const targets = purgeDialogItems.map((it) => it.id);
+    await backend.purgeItems(targets);
+    setPurgeDialogItems(null);
+    setCheckedIds([]);
+    lastCheckedIdRef.current = null;
+    // REQ-KBD-02: Permanent purge clears the Undo stack
+    clearUndoHistory();
+    await refreshList();
+    setStatusAnnouncement(`${targets.length} 件を完全削除しました`);
+  }, [backend, clearUndoHistory, purgeDialogItems, refreshList]);
+
+  const exportPatch = useCallback(async (): Promise<WebclipPatch | null> => {
+    if (!backend) return null;
+    return backend.exportPatch();
+  }, [backend]);
+
+  const importPatchJson = useCallback(
+    async (rawJson: string): Promise<PatchApplyReport> => {
+      if (!backend) {
+        throw new Error('バックエンドが初期化されていません');
+      }
+      const patch = parseWebclipPatch(rawJson);
+      const report = await backend.applyPatch(patch);
+      setLastPatchReport(report);
+      await refreshList();
+      if (selectedIdRef.current) {
+        await reloadSelectedDetail(selectedIdRef.current);
+      }
+      const conflictText =
+        report.conflicts.length > 0 ? `（競合退避 ${report.conflicts.length} 件）` : '';
+      setStatusAnnouncement(`差分パッチを適用しました（${report.appliedItems} 件）${conflictText}`);
+      return report;
+    },
+    [backend, refreshList, reloadSelectedDetail],
+  );
+
   const undo = useCallback(async () => {
     const popped = popUndoEntry(undoStackRef.current);
     if (!popped.entry) return;
@@ -751,6 +1113,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
       selectedNote,
       selectedOriginalHtml,
       focusedMarkerId,
+      expandedBundleIds,
+      bundleChildrenById,
+      activeBundleChildId,
+      checkedIds,
+      purgeDialogItems,
+      patchDialogOpen,
+      lastPatchReport,
       undoCount,
       statusAnnouncement,
     },
@@ -787,6 +1156,25 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setPaletteOpen,
       selectItem,
       selectRelative,
+      toggleBundleExpand,
+      setBundleExpanded,
+      selectBundleChild,
+      reorderBundleChildren,
+      toggleCheckItem,
+      selectAllChecked,
+      clearChecked,
+      bulkCreateBundle,
+      bulkAddTag,
+      bulkMoveCollection,
+      bulkToggleRead,
+      trashItems,
+      restoreItems,
+      requestPurgeItems,
+      cancelPurge,
+      confirmPurgeItems,
+      setPatchDialogOpen,
+      exportPatch,
+      importPatchJson,
       toggleFav,
       toggleRead,
       createMarker,

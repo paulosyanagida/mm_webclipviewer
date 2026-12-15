@@ -1,4 +1,4 @@
-import type { ClipItem, CollectionNode, Marker } from '../../core/types/clip';
+import type { BundleChild, ClipItem, CollectionNode, Marker } from '../../core/types/clip';
 
 export const FIXTURE_COLLECTIONS: readonly CollectionNode[] = [
   { id: 'unsorted', name: '未分類', isSystem: true, children: [] },
@@ -114,6 +114,7 @@ export const FIXTURE_ITEMS: readonly ClipItem[] = [
     fileStem: 'bundle-typography',
     excerpt: '3つの記事をまとめたバンドル。行送り・字送り・約物の扱い。',
     size: '1.1 MB',
+    pages: 3,
     body: '和文本文の行送りは文字サイズの 1.7〜1.8 倍を基準にし、見出しは引き締めて組みます。CSS の text-spacing-trim や line-break: strict を組み合わせる。',
   },
   {
@@ -192,4 +193,66 @@ export const FIXTURE_NOTES: Readonly<Record<string, string>> = {
   'wc-20261031-0142':
     '## 実装メモ\n- 2文字以下のクエリは `LIKE` へフォールバックする経路を先に実装\n- `index.db` は正本ファイルからいつでも再構築できる設計にする',
   'wc-20261029-2204': '## 設計指針への反映\n- 同期の件数バッジは要確認項目のみに絞る',
+};
+
+export const FIXTURE_BUNDLE_CHILDREN: Readonly<Record<string, readonly BundleChild[]>> = {
+  'wc-20261029-1530': [
+    {
+      id: 'wc-20261029-1530-p1',
+      bundleId: 'wc-20261029-1530',
+      sortOrder: 10,
+      title: '1. 行送りと行長の基準',
+      url: 'https://type.example.jp/linespacing#measure',
+      host: 'type.example.jp',
+      fileRelPath: 'pages/p1.md',
+      excerpt: '和文本文は 1.7〜1.8 倍の行送りと 40 字前後の行長が読みやすい。',
+      headings: ['行送りの黄金比', '行長の上限'],
+      saved: '2026-10-29',
+      updated: '2026-10-29',
+      sizeBytes: 380_000,
+      unread: true,
+      fav: false,
+      body: '## 行送りの黄金比\n\n和文本文の行送りは文字サイズの 1.7〜1.8 倍を基準にし、見出しは引き締めて組みます。\n\n## 行長の上限\n\n1 行あたり 38〜42 文字を目安に収めると視線戻りの負担が下がります。',
+      originalHtml:
+        '<article><h1>1. 行送りと行長の基準</h1><p>和文本文の行送りは文字サイズの 1.7〜1.8 倍を基準にし、見出しは引き締めて組みます。</p></article>',
+    },
+    {
+      id: 'wc-20261029-1530-p2',
+      bundleId: 'wc-20261029-1530',
+      sortOrder: 20,
+      title: '2. 約物と禁則処理の設計',
+      url: 'https://type.example.jp/linespacing#punctuation',
+      host: 'type.example.jp',
+      fileRelPath: 'pages/p2.md',
+      excerpt: '連続する括弧や句読点の詰め処理と `line-break: strict`。',
+      headings: ['約物の連続処理'],
+      saved: '2026-10-29',
+      updated: '2026-10-29',
+      sizeBytes: 340_000,
+      unread: true,
+      fav: false,
+      body: '## 約物の連続処理\n\nCSS の `line-break: strict` と `overflow-wrap: anywhere` を併用し、行頭禁則と長い URL 折り返しを両立します。',
+      originalHtml:
+        '<article><h1>2. 約物と禁則処理の設計</h1><p>CSS の line-break: strict と overflow-wrap: anywhere を併用します。</p></article>',
+    },
+    {
+      id: 'wc-20261029-1530-p3',
+      bundleId: 'wc-20261029-1530',
+      sortOrder: 30,
+      title: '3. text-spacing-trim 実践メモ',
+      url: 'https://type.example.jp/linespacing#trim',
+      host: 'type.example.jp',
+      fileRelPath: 'pages/p3.md',
+      excerpt: 'モダンブラウザーでの約物詰めとフォールバック戦略。',
+      headings: ['段階的適用'],
+      saved: '2026-10-29',
+      updated: '2026-10-29',
+      sizeBytes: 390_000,
+      unread: false,
+      fav: false,
+      body: '## 段階的適用\n\n`text-spacing-trim: trim-start` を指定しつつ、未対応環境でも崩れない最小限の文字間設計を保つ。',
+      originalHtml:
+        '<article><h1>3. text-spacing-trim 実践メモ</h1><p>text-spacing-trim: trim-start を段階的に適用します。</p></article>',
+    },
+  ],
 };

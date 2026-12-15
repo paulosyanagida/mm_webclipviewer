@@ -1,7 +1,20 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { type KeyboardEvent, type RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  type DragEvent,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
+  type RefObject,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  type BundleChild,
   type ClipFormat,
+  type ClipItem,
+  type CollectionNode,
   type ListEntry,
   type ListViewMode,
   MARKER_COLORS,
@@ -11,16 +24,23 @@ import {
   type SortOption,
 } from '../core/types/clip';
 import {
+  ArrowDownIcon,
+  ArrowUpIcon,
   CheckIcon,
+  ChevronDownIcon,
+  ChevronRightIcon,
   CloseIcon,
   FilterIcon,
+  FolderIcon,
   GridIcon,
   ListIcon,
   NoteIcon,
   PaletteIcon,
+  RestoreIcon,
   SearchIcon,
   SortIcon,
   TagIcon,
+  TrashIcon,
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 
@@ -43,12 +63,48 @@ const SORT_OPTIONS: readonly (readonly [SortOption, string])[] = [
 ];
 
 type OpenMenu = 'sort' | 'format' | 'tag' | 'color' | null;
+type BulkMenu = 'tag' | 'move' | null;
+
+type ListRowNode =
+  | { readonly kind: 'item'; readonly entry: ListEntry }
+  | {
+      readonly kind: 'bundle_child';
+      readonly parent: ClipItem;
+      readonly child: BundleChild;
+      readonly index: number;
+      readonly total: number;
+    };
+
+interface FlatCollection {
+  readonly id: string;
+  readonly name: string;
+  readonly depth: number;
+}
+
+function flattenCollections(
+  nodes: readonly CollectionNode[],
+  depth = 0,
+): readonly FlatCollection[] {
+  const out: FlatCollection[] = [];
+  for (const node of nodes) {
+    out.push({ id: node.id, name: node.name, depth });
+    if (node.children.length > 0) {
+      out.push(...flattenCollections(node.children, depth + 1));
+    }
+  }
+  return out;
+}
 
 export interface ListPaneProps {
   readonly nav: NavFilter;
   readonly totalActiveCount: number;
   readonly entries: readonly ListEntry[];
+  readonly collections: readonly CollectionNode[];
   readonly selectedId: string | null;
+  readonly expandedBundleIds: readonly string[];
+  readonly bundleChildrenById: Readonly<Record<string, readonly BundleChild[]>>;
+  readonly activeBundleChildId: string | null;
+  readonly checkedIds: readonly string[];
   readonly isLoading: boolean;
   readonly errorMessage: string | null;
   readonly searchInput: string;
@@ -75,6 +131,20 @@ export interface ListPaneProps {
   readonly onClearColors: () => void;
   readonly onSelectItem: (id: string) => void;
   readonly onSelectRelative: (delta: -1 | 1) => void;
+  readonly onToggleBundleExpand: (bundleId: string) => void;
+  readonly onSetBundleExpanded: (bundleId: string, open: boolean) => void;
+  readonly onSelectBundleChild: (bundleId: string, childId: string) => void;
+  readonly onReorderBundleChildren: (bundleId: string, nextChildIds: readonly string[]) => void;
+  readonly onToggleCheckItem: (id: string, opts?: { shift?: boolean }) => void;
+  readonly onSelectAllChecked: () => void;
+  readonly onClearChecked: () => void;
+  readonly onBulkCreateBundle: () => void;
+  readonly onBulkAddTag: (tag: string) => void;
+  readonly onBulkMoveCollection: (collectionNameOrId: string) => void;
+  readonly onBulkToggleRead: () => void;
+  readonly onTrashItems: (ids: readonly string[]) => void;
+  readonly onRestoreItems: (ids: readonly string[]) => void;
+  readonly onRequestPurgeItems: (ids: readonly string[]) => void;
   readonly onRetry: () => void;
 }
 
@@ -82,13 +152,20 @@ export interface ListPaneProps {
  * Virtualized List / Card Pane (REQ-LIST-01..06, DS-10, DS-12):
  * - IME-protected search bar + removable operator chips & unknown warnings.
  * - 3MEMO monochrome icon toolbar in exact order: [sort][filter 形式][tag タグ][palette 色] + [list/card].
+ * - 2-tier `.vw-bulk-header` when >=1 item is checked (REQ-LIST-05).
+ * - Normalized bundle expand/collapse with pure 44px child rows & same-parent D&D reorder (REQ-LIST-04).
  * - `@tanstack/react-virtual` handles 30,000 items with <100 mounted DOM nodes.
  */
 export function ListPane({
   nav,
   totalActiveCount,
   entries,
+  collections,
   selectedId,
+  expandedBundleIds,
+  bundleChildrenById,
+  activeBundleChildId,
+  checkedIds,
   isLoading,
   errorMessage,
   searchInput,
@@ -115,22 +192,49 @@ export function ListPane({
   onClearColors,
   onSelectItem,
   onSelectRelative,
+  onToggleBundleExpand,
+  onSetBundleExpanded,
+  onSelectBundleChild,
+  onReorderBundleChildren,
+  onToggleCheckItem,
+  onSelectAllChecked,
+  onClearChecked,
+  onBulkCreateBundle,
+  onBulkAddTag,
+  onBulkMoveCollection,
+  onBulkToggleRead,
+  onTrashItems,
+  onRestoreItems,
+  onRequestPurgeItems,
   onRetry,
 }: ListPaneProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
+  const [bulkMenu, setBulkMenu] = useState<BulkMenu>(null);
+  const [newTagInput, setNewTagInput] = useState('');
+  const [dragOverChildId, setDragOverChildId] = useState<string | null>(null);
+  const draggingChildRef = useRef<{ bundleId: string; childId: string } | null>(null);
+  const shiftCheckRef = useRef(false);
   const isComposingRef = useRef(false);
   const toolbarRef = useRef<HTMLDivElement>(null);
+  const bulkBarRef = useRef<HTMLElement>(null);
   const scrollParentRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    if (!openMenu) return;
+    if (!openMenu && !bulkMenu) return;
     const onDocPointerDown = (e: MouseEvent) => {
-      if (toolbarRef.current && !toolbarRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (openMenu && toolbarRef.current && !toolbarRef.current.contains(target)) {
         setOpenMenu(null);
+      }
+      if (bulkMenu && bulkBarRef.current && !bulkBarRef.current.contains(target)) {
+        setBulkMenu(null);
       }
     };
     const onDocKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setOpenMenu(null);
+      if (e.key === 'Escape') {
+        setOpenMenu(null);
+        setBulkMenu(null);
+      }
     };
     document.addEventListener('mousedown', onDocPointerDown);
     document.addEventListener('keydown', onDocKeyDown);
@@ -138,7 +242,7 @@ export function ListPane({
       document.removeEventListener('mousedown', onDocPointerDown);
       document.removeEventListener('keydown', onDocKeyDown);
     };
-  }, [openMenu]);
+  }, [bulkMenu, openMenu]);
 
   const parsedChips = useMemo(
     () => [
@@ -151,6 +255,34 @@ export function ListPane({
     [parsedSearch],
   );
 
+  const flatCollections = useMemo(() => flattenCollections(collections), [collections]);
+
+  const expandedSet = useMemo(() => new Set(expandedBundleIds), [expandedBundleIds]);
+  const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
+
+  const flatRows = useMemo<readonly ListRowNode[]>(() => {
+    const out: ListRowNode[] = [];
+    for (const entry of entries) {
+      out.push({ kind: 'item', entry });
+      if (entry.item.format === 'bundle' && expandedSet.has(entry.item.id)) {
+        const children = bundleChildrenById[entry.item.id] ?? [];
+        for (let idx = 0; idx < children.length; idx += 1) {
+          const child = children[idx];
+          if (child) {
+            out.push({
+              kind: 'bundle_child',
+              parent: entry.item,
+              child,
+              index: idx,
+              total: children.length,
+            });
+          }
+        }
+      }
+    }
+    return out;
+  }, [bundleChildrenById, entries, expandedSet]);
+
   const hasActiveFilter =
     searchInput.trim().length > 0 ||
     filterFormats.length > 0 ||
@@ -159,12 +291,15 @@ export function ListPane({
     nav !== 'all';
 
   const cardCols = viewMode === 'card' ? 2 : 1;
-  const virtualCount = viewMode === 'card' ? Math.ceil(entries.length / cardCols) : entries.length;
+  const virtualCount = viewMode === 'card' ? Math.ceil(entries.length / cardCols) : flatRows.length;
 
   const virtualizer = useVirtualizer({
     count: virtualCount,
     getScrollElement: () => scrollParentRef.current,
-    estimateSize: () => (viewMode === 'card' ? 168 : 76),
+    estimateSize: (index) => {
+      if (viewMode === 'card') return 168;
+      return flatRows[index]?.kind === 'bundle_child' ? 40 : 76;
+    },
     overscan: 6,
     initialRect: { width: 360, height: 720 },
     observeElementRect: (instance, cb) => {
@@ -188,6 +323,11 @@ export function ListPane({
 
   const virtualItems = virtualizer.getVirtualItems();
 
+  const eligibleForBundleCount = useMemo(
+    () => entries.filter((e) => checkedSet.has(e.item.id) && e.item.format !== 'bundle').length,
+    [checkedSet, entries],
+  );
+
   const onListboxKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -195,79 +335,289 @@ export function ListPane({
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       onSelectRelative(-1);
+    } else if (e.key === 'ArrowRight' && selectedId) {
+      const current = entries.find((entry) => entry.item.id === selectedId);
+      if (current?.item.format === 'bundle') {
+        e.preventDefault();
+        onSetBundleExpanded(current.item.id, true);
+      }
+    } else if (e.key === 'ArrowLeft' && selectedId) {
+      const current = entries.find((entry) => entry.item.id === selectedId);
+      if (current?.item.format === 'bundle' && expandedSet.has(current.item.id)) {
+        e.preventDefault();
+        onSetBundleExpanded(current.item.id, false);
+      }
     }
+  };
+
+  const handleRowPrimaryClick = (e: ReactMouseEvent<HTMLButtonElement>, itemId: string) => {
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      onToggleCheckItem(itemId);
+      return;
+    }
+    if (e.shiftKey) {
+      e.preventDefault();
+      onToggleCheckItem(itemId, { shift: true });
+      return;
+    }
+    onSelectItem(itemId);
+  };
+
+  const moveChildByDelta = (bundleId: string, childId: string, delta: -1 | 1) => {
+    const children = bundleChildrenById[bundleId] ?? [];
+    const idx = children.findIndex((c) => c.id === childId);
+    const targetIdx = idx + delta;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= children.length) return;
+    const ids = children.map((c) => c.id);
+    const [moved] = ids.splice(idx, 1);
+    if (!moved) return;
+    ids.splice(targetIdx, 0, moved);
+    onReorderBundleChildren(bundleId, ids);
+  };
+
+  const handleChildDragStart = (
+    e: DragEvent<HTMLButtonElement>,
+    bundleId: string,
+    childId: string,
+  ) => {
+    draggingChildRef.current = { bundleId, childId };
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', `${bundleId}:${childId}`);
+  };
+
+  const handleChildDragOver = (
+    e: DragEvent<HTMLButtonElement>,
+    bundleId: string,
+    targetChildId: string,
+  ) => {
+    const dragging = draggingChildRef.current;
+    if (!dragging || dragging.bundleId !== bundleId || dragging.childId === targetChildId) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    setDragOverChildId(targetChildId);
+  };
+
+  const handleChildDrop = (
+    e: DragEvent<HTMLButtonElement>,
+    bundleId: string,
+    targetChildId: string,
+  ) => {
+    e.preventDefault();
+    setDragOverChildId(null);
+    const dragging = draggingChildRef.current;
+    draggingChildRef.current = null;
+    if (!dragging || dragging.bundleId !== bundleId || dragging.childId === targetChildId) {
+      return;
+    }
+    const children = bundleChildrenById[bundleId] ?? [];
+    const ids = children.map((c) => c.id);
+    const fromIdx = ids.indexOf(dragging.childId);
+    const toIdx = ids.indexOf(targetChildId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return;
+    const [moved] = ids.splice(fromIdx, 1);
+    if (!moved) return;
+    ids.splice(toIdx, 0, moved);
+    onReorderBundleChildren(bundleId, ids);
+  };
+
+  const handleNewTagSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = newTagInput.trim().replace(/^#/, '');
+    if (!cleaned) return;
+    onBulkAddTag(cleaned);
+    setNewTagInput('');
+    setBulkMenu(null);
   };
 
   const renderEntryCard = (entry: ListEntry) => {
     const it = entry.item;
     const selected = selectedId === it.id;
-    const auxMeta = it.pages
-      ? `${it.pages}p`
-      : it.duration
-        ? it.duration
-        : it.format === 'bundle'
-          ? 'バンドル'
-          : '';
+    const isChecked = checkedSet.has(it.id);
+    const isBundle = it.format === 'bundle';
+    const isExpanded = isBundle && expandedSet.has(it.id);
+    const childCount = isBundle ? (bundleChildrenById[it.id]?.length ?? it.pages ?? 0) : 0;
+    const auxMeta = isBundle
+      ? childCount > 0
+        ? `${childCount} ページ`
+        : 'バンドル'
+      : it.pages
+        ? `${it.pages}p`
+        : (it.duration ?? '');
 
     return (
-      <button
+      <div
         key={it.id}
-        type="button"
-        role="option"
-        aria-selected={selected}
-        className={`vw-row${viewMode === 'card' ? ' is-card' : ''}${it.unread ? '' : ' is-read'}`}
-        onClick={() => onSelectItem(it.id)}
+        className={`vw-row${viewMode === 'card' ? ' is-card' : ''}${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
       >
-        {viewMode === 'card' && (
-          <div className="vw-card-thumb" aria-hidden="true">
-            {it.coverUrl ? (
-              <img src={it.coverUrl} alt="" loading="lazy" />
-            ) : (
-              <span className="vw-card-thumb-fmt">{FORMAT_LABELS[it.format]}</span>
-            )}
-          </div>
+        <input
+          type="checkbox"
+          checked={isChecked}
+          aria-label={`${it.title} を選択`}
+          className={`vw-row-check${isChecked ? ' is-checked' : ''}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            shiftCheckRef.current = e.shiftKey;
+          }}
+          onChange={() => {
+            onToggleCheckItem(it.id, { shift: shiftCheckRef.current });
+            shiftCheckRef.current = false;
+          }}
+        />
+
+        {isBundle && viewMode === 'list' && (
+          <button
+            type="button"
+            className="vw-bundle-toggle"
+            aria-expanded={isExpanded}
+            aria-label={isExpanded ? `${it.title} を折りたたむ` : `${it.title} を展開`}
+            title={isExpanded ? '子ページを折りたたむ (←)' : '子ページを展開 (→)'}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleBundleExpand(it.id);
+            }}
+          >
+            {isExpanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
+          </button>
         )}
-        <div className="vw-row-body">
-          <div className="vw-row-title">{it.title}</div>
-          <div className="vw-row-sub">
-            <span className="vw-fmt-badge">{FORMAT_LABELS[it.format]}</span>
-            {it.host && (
-              <>
-                <span className="vw-row-host">{it.host}</span>
-                <span aria-hidden="true">·</span>
-              </>
-            )}
-            <span>{it.saved.slice(5).replace('-', '/')}</span>
-            {auxMeta && (
-              <>
-                <span aria-hidden="true">·</span>
-                <span>{auxMeta}</span>
-              </>
-            )}
-            <span className="vw-row-flags">
-              {entry.quoteCount > 0 && (
-                <span title={`引用 ${entry.quoteCount}`}>❞ {entry.quoteCount}</span>
+
+        <button
+          type="button"
+          role="option"
+          aria-selected={selected}
+          className="vw-row-main"
+          onClick={(e) => handleRowPrimaryClick(e, it.id)}
+        >
+          {viewMode === 'card' && (
+            <div className="vw-card-thumb" aria-hidden="true">
+              {it.coverUrl ? (
+                <img src={it.coverUrl} alt="" loading="lazy" />
+              ) : (
+                <span className="vw-card-thumb-fmt">{FORMAT_LABELS[it.format]}</span>
               )}
-              {entry.hasNote && (
-                <span role="img" title="メモあり" aria-label="メモあり">
-                  <NoteIcon size={12} />
-                </span>
-              )}
-              {it.fav && <span title="お気に入り">★</span>}
-            </span>
-          </div>
-          {entry.matchReason && (
-            <div className="vw-row-match">
-              {entry.matchReason}一致: {entry.matchSnippet}
             </div>
           )}
-        </div>
-      </button>
+          <div className="vw-row-body">
+            <div className="vw-row-title">{it.title}</div>
+            <div className="vw-row-sub">
+              <span className="vw-fmt-badge">{FORMAT_LABELS[it.format]}</span>
+              {it.host && (
+                <>
+                  <span className="vw-row-host">{it.host}</span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              <span>{it.saved.slice(5).replace('-', '/')}</span>
+              {auxMeta && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>{auxMeta}</span>
+                </>
+              )}
+              <span className="vw-row-flags">
+                {entry.quoteCount > 0 && (
+                  <span title={`引用 ${entry.quoteCount}`}>❞ {entry.quoteCount}</span>
+                )}
+                {entry.hasNote && (
+                  <span role="img" title="メモあり" aria-label="メモあり">
+                    <NoteIcon size={12} />
+                  </span>
+                )}
+                {it.fav && <span title="お気に入り">★</span>}
+              </span>
+            </div>
+            {entry.matchReason && (
+              <div className="vw-row-match">
+                {entry.matchReason}一致: {entry.matchSnippet}
+              </div>
+            )}
+          </div>
+        </button>
+      </div>
     );
   };
 
+  const renderBundleChildRow = (
+    parent: ClipItem,
+    child: BundleChild,
+    index: number,
+    total: number,
+  ) => {
+    const isSelected = selectedId === parent.id && activeBundleChildId === child.id;
+    const isDragOver = dragOverChildId === child.id;
+    return (
+      <div
+        key={child.id}
+        data-bundle-child-id={child.id}
+        className={`vw-child-row${isSelected ? ' is-selected' : ''}${isDragOver ? ' is-drag-over' : ''}`}
+      >
+        <span className="vw-child-check" aria-hidden="true">
+          {index + 1}
+        </span>
+        <button
+          type="button"
+          role="option"
+          aria-selected={isSelected}
+          draggable
+          className="vw-child-main"
+          onClick={() => onSelectBundleChild(parent.id, child.id)}
+          onDragStart={(e) => handleChildDragStart(e, parent.id, child.id)}
+          onDragOver={(e) => handleChildDragOver(e, parent.id, child.id)}
+          onDragLeave={() => {
+            if (dragOverChildId === child.id) setDragOverChildId(null);
+          }}
+          onDrop={(e) => handleChildDrop(e, parent.id, child.id)}
+          onDragEnd={() => {
+            draggingChildRef.current = null;
+            setDragOverChildId(null);
+          }}
+        >
+          <span className="vw-child-title">{child.title}</span>
+          <span className="vw-child-page">
+            {index + 1}/{total}
+          </span>
+        </button>
+        <div className="vw-child-reorder">
+          <button
+            type="button"
+            className="vw-ib vw-child-move-btn"
+            disabled={index === 0}
+            aria-label={`${child.title} を上へ移動`}
+            title="上へ移動"
+            onClick={(e) => {
+              e.stopPropagation();
+              moveChildByDelta(parent.id, child.id, -1);
+            }}
+          >
+            <ArrowUpIcon size={11} />
+          </button>
+          <button
+            type="button"
+            className="vw-ib vw-child-move-btn"
+            disabled={index >= total - 1}
+            aria-label={`${child.title} を下へ移動`}
+            title="下へ移動"
+            onClick={(e) => {
+              e.stopPropagation();
+              moveChildByDelta(parent.id, child.id, 1);
+            }}
+          >
+            <ArrowDownIcon size={11} />
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const allChecked = entries.length > 0 && checkedIds.length === entries.length;
+
   return (
-    <section className="vw-pane vw-list-pane" aria-label="アイテム一覧">
+    <section
+      className={`vw-pane vw-list-pane${checkedIds.length > 0 ? ' has-checks' : ''}`}
+      aria-label="アイテム一覧"
+    >
       <div className="vw-list-tools">
         <label
           className="vw-search-field"
@@ -546,6 +896,161 @@ export function ListPane({
         </div>
       </div>
 
+      {/* 2-Tier Bulk Header (REQ-LIST-05) */}
+      {checkedIds.length > 0 && (
+        <section ref={bulkBarRef} className="vw-bulk-header" aria-label="一括操作">
+          <div className="vw-bulk-top">
+            <input
+              type="checkbox"
+              checked={allChecked}
+              aria-label="表示中をすべて選択"
+              className={`vw-cb${allChecked ? ' is-checked' : ''}`}
+              onChange={onSelectAllChecked}
+            />
+            <span className="vw-bulk-count">{checkedIds.length} 件選択</span>
+            <span className="vw-spacer" />
+            <button
+              type="button"
+              className="vw-ib"
+              aria-label="選択を解除"
+              title="選択を解除"
+              onClick={onClearChecked}
+            >
+              <CloseIcon size={12} />
+            </button>
+          </div>
+
+          <div className="vw-bulk-actions" role="toolbar" aria-label="一括操作ボタン">
+            {nav === 'trash' ? (
+              <>
+                <button
+                  type="button"
+                  className="vw-bulk-btn"
+                  onClick={() => onRestoreItems(checkedIds)}
+                >
+                  <RestoreIcon size={12} />
+                  <span>復元</span>
+                </button>
+                <span className="vw-spacer" />
+                <button
+                  type="button"
+                  className="vw-bulk-btn is-danger"
+                  onClick={() => onRequestPurgeItems(checkedIds)}
+                >
+                  <TrashIcon size={12} />
+                  <span>完全削除</span>
+                </button>
+              </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="vw-bulk-btn"
+                  disabled={eligibleForBundleCount < 2}
+                  title="選択した 2 件以上をバンドルに束ねる"
+                  onClick={onBulkCreateBundle}
+                >
+                  束ねる
+                </button>
+
+                <div className="vw-menu-anchor">
+                  <button
+                    type="button"
+                    className="vw-bulk-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={bulkMenu === 'tag'}
+                    onClick={() => setBulkMenu((m) => (m === 'tag' ? null : 'tag'))}
+                  >
+                    タグ
+                  </button>
+                  {bulkMenu === 'tag' && (
+                    <div className="vw-menu vw-bulk-menu" role="menu" aria-label="一括タグ追加">
+                      <form className="vw-bulk-tag-form" onSubmit={handleNewTagSubmit}>
+                        <input
+                          type="text"
+                          className="vw-bulk-tag-input"
+                          value={newTagInput}
+                          placeholder="新規タグ…"
+                          aria-label="追加するタグ名"
+                          onChange={(e) => setNewTagInput(e.target.value)}
+                        />
+                        <button type="submit" className="vw-btn">
+                          追加
+                        </button>
+                      </form>
+                      {knownTags.length > 0 && <hr className="vw-menu-sep" />}
+                      {knownTags.map((tag) => (
+                        <button
+                          key={tag}
+                          type="button"
+                          role="menuitem"
+                          className="vw-menu-row"
+                          onClick={() => {
+                            onBulkAddTag(tag);
+                            setBulkMenu(null);
+                          }}
+                        >
+                          <TagIcon size={11} />
+                          <span>#{tag}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="vw-menu-anchor">
+                  <button
+                    type="button"
+                    className="vw-bulk-btn"
+                    aria-haspopup="menu"
+                    aria-expanded={bulkMenu === 'move'}
+                    onClick={() => setBulkMenu((m) => (m === 'move' ? null : 'move'))}
+                  >
+                    移動
+                  </button>
+                  {bulkMenu === 'move' && (
+                    <div className="vw-menu vw-bulk-menu" role="menu" aria-label="コレクション移動">
+                      {flatCollections.map((col) => (
+                        <button
+                          key={col.id}
+                          type="button"
+                          role="menuitem"
+                          className="vw-menu-row"
+                          style={{ paddingLeft: `${10 + col.depth * 14}px` }}
+                          onClick={() => {
+                            onBulkMoveCollection(col.name);
+                            setBulkMenu(null);
+                          }}
+                        >
+                          <FolderIcon size={11} />
+                          <span>{col.name}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <button type="button" className="vw-bulk-btn" onClick={onBulkToggleRead}>
+                  既読
+                </button>
+
+                <span className="vw-spacer" />
+
+                <button
+                  type="button"
+                  className="vw-ib is-danger"
+                  aria-label="ゴミ箱へ移動"
+                  title="ゴミ箱へ移動"
+                  onClick={() => onTrashItems(checkedIds)}
+                >
+                  <TrashIcon size={13} />
+                </button>
+              </>
+            )}
+          </div>
+        </section>
+      )}
+
       {/* Virtualized List / Card viewport + Loading Skeleton / Error / Zero / Empty states */}
       <div
         ref={scrollParentRef}
@@ -612,8 +1117,8 @@ export function ListPane({
                   </div>
                 );
               }
-              const entry = entries[vItem.index];
-              if (!entry) return null;
+              const rowNode = flatRows[vItem.index];
+              if (!rowNode) return null;
               return (
                 <div
                   key={vItem.key}
@@ -622,7 +1127,14 @@ export function ListPane({
                   className="vw-virtual-row"
                   style={{ transform: `translateY(${vItem.start}px)` }}
                 >
-                  {renderEntryCard(entry)}
+                  {rowNode.kind === 'item'
+                    ? renderEntryCard(rowNode.entry)
+                    : renderBundleChildRow(
+                        rowNode.parent,
+                        rowNode.child,
+                        rowNode.index,
+                        rowNode.total,
+                      )}
                 </div>
               );
             })}

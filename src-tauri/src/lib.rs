@@ -68,12 +68,22 @@ pub fn run() {
             commands::get_markers,
             commands::get_note,
             commands::get_bundle_children,
+            commands::reorder_bundle_children,
+            commands::create_bundle,
             commands::toggle_fav,
             commands::toggle_read,
+            commands::set_items_read,
+            commands::add_tag_to_items,
+            commands::remove_tag_from_items,
+            commands::move_items_to_collection,
+            commands::trash_items,
+            commands::restore_items,
+            commands::purge_items,
             commands::save_note,
             commands::upsert_marker,
             commands::delete_marker,
             commands::replace_markers,
+            commands::apply_patch,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Webclip Viewer Tauri application");

@@ -137,6 +137,22 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Removes an item from `doc_bigrams`, `doc_body`, and `doc_meta` (FTS triggers clean FTS5 tables).
+    pub fn delete_document(&mut self, item_id: &str) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM doc_bigrams WHERE item_id = ?1",
+            params![item_id],
+        )?;
+        tx.execute(
+            "DELETE FROM doc_body WHERE doc_rowid IN (SELECT doc_rowid FROM doc_meta WHERE item_id = ?1)",
+            params![item_id],
+        )?;
+        tx.execute("DELETE FROM doc_meta WHERE item_id = ?1", params![item_id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Exposes read-only SQLite connection for diagnostic/benchmark queries.
     pub fn connection(&self) -> &Connection {
         &self.conn

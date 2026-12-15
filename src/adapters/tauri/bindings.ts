@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
+  type BundleChild,
   type ClipItem,
   type CollectionNode,
   type ListEntry,
@@ -7,10 +8,12 @@ import {
   type Marker,
   type NavCounts,
   normalizeMarkerColor,
+  type PatchApplyReport,
+  type WebclipPatch,
 } from '../../core/types/clip';
 
 /**
- * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + Phase 2A).
+ * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + 2A + 2B).
  *
  * Strategy (docs/exec-plans/active/00-master-development-plan.md):
  * - Mirrors `src-tauri/src/commands.rs` 1:1 (camelCase wire DTOs from `webclip-core::model`).
@@ -20,23 +23,7 @@ import {
 
 export type IpcInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
-export interface BundleChildDto {
-  readonly id: string;
-  readonly bundleId: string;
-  readonly sortOrder: number;
-  readonly title: string;
-  readonly url: string;
-  readonly host: string;
-  readonly fileRelPath: string;
-  readonly excerpt: string;
-  readonly headings: readonly string[];
-  readonly saved: string;
-  readonly updated: string;
-  readonly sizeBytes: number;
-  readonly unread: boolean;
-  readonly fav: boolean;
-  readonly trashedAt?: string;
-}
+export type BundleChildDto = BundleChild;
 
 export interface TauriIpcBindings {
   ping(): Promise<string>;
@@ -48,13 +35,26 @@ export interface TauriIpcBindings {
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
-  getBundleChildren(bundleId: string): Promise<readonly BundleChildDto[]>;
+  getBundleChildren(bundleId: string): Promise<readonly BundleChild[]>;
+  reorderBundleChildren(
+    bundleId: string,
+    childIds: readonly string[],
+  ): Promise<readonly BundleChild[]>;
+  createBundle(itemIds: readonly string[], title?: string): Promise<ClipItem | null>;
   toggleFav(id: string): Promise<ClipItem | null>;
   toggleRead(id: string): Promise<ClipItem | null>;
+  setItemsRead(ids: readonly string[], unread: boolean): Promise<void>;
+  addTagToItems(ids: readonly string[], tag: string): Promise<void>;
+  removeTagFromItems(ids: readonly string[], tag: string): Promise<void>;
+  moveItemsToCollection(ids: readonly string[], collectionNameOrId: string): Promise<void>;
+  trashItems(ids: readonly string[]): Promise<void>;
+  restoreItems(ids: readonly string[]): Promise<void>;
+  purgeItems(ids: readonly string[]): Promise<void>;
   saveNote(itemId: string, markdown: string): Promise<void>;
   upsertMarker(marker: Marker): Promise<Marker>;
   deleteMarker(itemId: string, markerId: string): Promise<void>;
   replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
+  applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
 }
 
 /** @deprecated Alias kept for backward compatibility with Phase 1A imports. */
@@ -76,6 +76,17 @@ function assertNavCounts(val: unknown): NavCounts {
     throw new Error('[IPC-CONTRACT] Malformed NavCounts payload');
   }
   return val as NavCounts;
+}
+
+function assertPatchReport(val: unknown): PatchApplyReport {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected PatchApplyReport object');
+  }
+  const obj = val as Record<string, unknown>;
+  if (typeof obj.appliedItems !== 'number' || !Array.isArray(obj.conflicts)) {
+    throw new Error('[IPC-CONTRACT] Malformed PatchApplyReport payload');
+  }
+  return val as PatchApplyReport;
 }
 
 function normalizeMarker(val: unknown, label: string): Marker {
@@ -143,10 +154,23 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       return res;
     },
     async getBundleChildren(bundleId: string) {
-      return assertArray<BundleChildDto>(
+      return assertArray<BundleChild>(
         await invoker<unknown>('get_bundle_children', { bundleId }),
         'get_bundle_children',
       );
+    },
+    async reorderBundleChildren(bundleId: string, childIds: readonly string[]) {
+      return assertArray<BundleChild>(
+        await invoker<unknown>('reorder_bundle_children', { bundleId, childIds }),
+        'reorder_bundle_children',
+      );
+    },
+    async createBundle(itemIds: readonly string[], title?: string) {
+      const res = await invoker<ClipItem | null>('create_bundle', {
+        itemIds,
+        ...(title !== undefined ? { title } : {}),
+      });
+      return res ?? null;
     },
     async toggleFav(id: string) {
       const res = await invoker<ClipItem | null>('toggle_fav', { id });
@@ -155,6 +179,27 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     async toggleRead(id: string) {
       const res = await invoker<ClipItem | null>('toggle_read', { id });
       return res ?? null;
+    },
+    async setItemsRead(ids: readonly string[], unread: boolean) {
+      await invoker<void>('set_items_read', { ids, unread });
+    },
+    async addTagToItems(ids: readonly string[], tag: string) {
+      await invoker<void>('add_tag_to_items', { ids, tag });
+    },
+    async removeTagFromItems(ids: readonly string[], tag: string) {
+      await invoker<void>('remove_tag_from_items', { ids, tag });
+    },
+    async moveItemsToCollection(ids: readonly string[], collectionNameOrId: string) {
+      await invoker<void>('move_items_to_collection', { ids, collectionNameOrId });
+    },
+    async trashItems(ids: readonly string[]) {
+      await invoker<void>('trash_items', { ids });
+    },
+    async restoreItems(ids: readonly string[]) {
+      await invoker<void>('restore_items', { ids });
+    },
+    async purgeItems(ids: readonly string[]) {
+      await invoker<void>('purge_items', { ids });
     },
     async saveNote(itemId: string, markdown: string) {
       await invoker<void>('save_note', { itemId, markdown });
@@ -181,6 +226,9 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
         await invoker<unknown>('replace_markers', { itemId, markers: normalized }),
         'replace_markers',
       );
+    },
+    async applyPatch(patch: WebclipPatch) {
+      return assertPatchReport(await invoker<unknown>('apply_patch', { patch }));
     },
   };
 }

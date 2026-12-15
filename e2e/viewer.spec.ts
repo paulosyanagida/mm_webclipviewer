@@ -394,5 +394,98 @@ for (const target of TARGETS) {
         page.locator('[data-testid="note-editor-cm6"] .cm-live-callout.is-warning').first(),
       ).toBeVisible();
     });
+
+    test('Phase 2B Exit Gate: Bundle sheets/page pill, 44px child rows & reorder, 2-tier bulk bar, native alertdialog purge, and .webclip-patch.json round-trip', async ({
+      page,
+    }) => {
+      const consoleErrors: string[] = [];
+      const externalRequests: string[] = [];
+
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => consoleErrors.push(String(err)));
+      page.on('request', (req) => {
+        const url = req.url();
+        if (url.startsWith('http://') || url.startsWith('https://')) {
+          externalRequests.push(url);
+        }
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('status', { name: '件数' })).toHaveText('6');
+
+      // 1. Bundle expand, pure 44px child indent, continuous vertical sheets + 2 doc-pagebreak + floating page pill
+      await page.getByRole('option', { name: /和文組版の行間と字間の基準/ }).click();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('1. 行送りと行長の基準');
+      await expect(page.locator('hr[role="doc-pagebreak"]')).toHaveCount(2);
+
+      const pageInput = page.getByRole('textbox', { name: 'ページ番号' });
+      await pageInput.click();
+      await pageInput.fill('99');
+      await pageInput.press('Enter');
+      await expect(pageInput).toHaveValue('3');
+
+      await page.getByRole('button', { name: '和文組版の行間と字間の基準 を展開' }).click();
+      const firstChildRow = page.locator('.vw-child-row').first();
+      await expect(firstChildRow).toBeVisible();
+      const childPaddingLeft = await firstChildRow.evaluate(
+        (el) => getComputedStyle(el).paddingLeft,
+      );
+      expect(childPaddingLeft).toBe('44px');
+
+      await page.getByRole('button', { name: '1. 行送りと行長の基準 を下へ移動' }).click();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText(
+        '2. 約物と禁則処理の設計',
+      );
+      await page.keyboard.press('z');
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('1. 行送りと行長の基準');
+
+      // 2. Multi-select -> 2-tier bulk bar -> Soft delete -> Trash -> Native <dialog role="alertdialog"> permanent purge
+      await page
+        .getByRole('checkbox', { name: 'SQLite FTS5 trigram で日本語全文検索を組む を選択' })
+        .click();
+      await page.getByRole('checkbox', { name: 'Tauri 2 のIPCを薄く保つ設計メモ を選択' }).click();
+
+      const bulkRegion = page.getByRole('region', { name: '一括操作' });
+      await expect(bulkRegion).toContainText('2 件選択');
+      await bulkRegion.getByRole('button', { name: 'ゴミ箱へ移動' }).click();
+      await expect(page.getByRole('status', { name: '件数' })).toHaveText('4');
+
+      const nav = page.getByRole('navigation', { name: 'ライブラリ' });
+      await nav.getByRole('button', { name: /ゴミ箱/ }).click();
+      await expect(page.getByRole('status', { name: '件数' })).toHaveText('2');
+
+      await page.getByRole('button', { name: '完全削除' }).first().click();
+      const alertDialog = page.locator('dialog[role="alertdialog"][closedby="closerequest"]');
+      await expect(alertDialog).toBeVisible();
+      await expect(alertDialog).toContainText(
+        'Raindrop 連携済み項目は Raindrop 側からも完全削除されます',
+      );
+      await expect(alertDialog.getByRole('button', { name: 'キャンセル' })).toBeFocused();
+      await alertDialog.getByRole('button', { name: '完全削除する' }).click();
+      await expect(page.getByRole('status', { name: '件数' })).toHaveText('1');
+
+      // 3. Single-HTML .webclip-patch.json export & non-destructive import round-trip
+      await page.getByRole('button', { name: '差分パッチ書き出し・取り込み' }).click();
+      const patchDialog = page.getByRole('dialog', {
+        name: '差分パッチ（.webclip-patch.json）',
+      });
+      await expect(patchDialog).toBeVisible();
+      const exported = await patchDialog
+        .getByRole('textbox', { name: '書き出しパッチ JSON' })
+        .inputValue();
+      expect(exported).toContain('"schema": 1');
+      await patchDialog.getByRole('textbox', { name: '取り込みパッチ JSON' }).fill(exported);
+      await patchDialog.getByRole('button', { name: '非破壊マージで取り込む' }).click();
+      await expect(patchDialog.getByRole('status')).toContainText('適用:');
+      await patchDialog.getByRole('button', { name: '閉じる' }).click();
+
+      expect(consoleErrors).toEqual([]);
+      if (target.requireZeroNetwork) {
+        expect(externalRequests).toEqual([]);
+      }
+    });
   });
 }

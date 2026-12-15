@@ -1,6 +1,12 @@
+import {
+  buildWebclipPatch,
+  mergeWebclipPatchInMemory,
+  type SnapshotBaseline,
+} from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
 import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
 import {
+  type BundleChild,
   type ClipItem,
   type CollectionNode,
   type ListEntry,
@@ -10,10 +16,18 @@ import {
   type MarkerColor,
   type NavCounts,
   normalizeMarkerColor,
+  type PatchApplyReport,
   type PortableSnapshot,
   type RuntimeCapabilities,
+  type WebclipPatch,
 } from '../../core/types/clip';
-import { FIXTURE_COLLECTIONS, FIXTURE_ITEMS, FIXTURE_MARKERS, FIXTURE_NOTES } from './fixtureData';
+import {
+  FIXTURE_BUNDLE_CHILDREN,
+  FIXTURE_COLLECTIONS,
+  FIXTURE_ITEMS,
+  FIXTURE_MARKERS,
+  FIXTURE_NOTES,
+} from './fixtureData';
 
 function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
   const out: CollectionNode[] = [];
@@ -26,18 +40,34 @@ function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] 
 
 /**
  * Self-contained in-memory / snapshot adapter used by Single-HTML builds and tests.
- * Supports pre-embedded window.__WEBCLIP_SNAPSHOT__ for zero-server portable archives.
+ * Supports pre-embedded `window.__WEBCLIP_SNAPSHOT__`, normalized bundles, logical soft-delete/purge,
+ * and deterministic `.webclip-patch.json` diff export & non-destructive merge (ADR-05).
  */
 export class MemoryBackend implements BackendPort {
   private readonly collections: CollectionNode[];
-  private readonly items: ClipItem[];
-  private readonly markers: Marker[];
+  private items: ClipItem[];
+  private readonly bundleChildren: Map<string, BundleChild[]>;
+  private markers: Marker[];
   private readonly markersByItem: Map<string, Marker[]>;
   private readonly notes: Map<string, string>;
+  private readonly baseline: SnapshotBaseline;
+  private readonly conflictFiles: Map<string, string> = new Map();
 
   constructor(snapshot?: PortableSnapshot) {
     this.collections = [...(snapshot?.collections ?? FIXTURE_COLLECTIONS)];
-    this.items = [...(snapshot?.items ?? FIXTURE_ITEMS)];
+    this.items = (snapshot?.items ?? FIXTURE_ITEMS).map((item) => ({
+      ...item,
+      tags: [...item.tags],
+    }));
+
+    const initialChildren = snapshot?.bundleChildren ?? (snapshot ? {} : FIXTURE_BUNDLE_CHILDREN);
+    this.bundleChildren = new Map(
+      Object.entries(initialChildren).map(([bundleId, list]) => [
+        bundleId,
+        [...list].sort((a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id)),
+      ]),
+    );
+
     this.markers = (snapshot?.markers ?? FIXTURE_MARKERS).map((m) => ({
       ...m,
       color: normalizeMarkerColor(m.color),
@@ -49,6 +79,21 @@ export class MemoryBackend implements BackendPort {
       else this.markersByItem.set(marker.itemId, [marker]);
     }
     this.notes = new Map(Object.entries(snapshot?.notes ?? FIXTURE_NOTES));
+
+    // Capture immutable baseline for `.webclip-patch.json` diff generation (REQ-DUAL-03a)
+    this.baseline = {
+      exportedAt: snapshot?.exportedAt ?? '2026-12-15T00:00:00Z',
+      items: new Map(this.items.map((it) => [it.id, { ...it, tags: [...it.tags] }])),
+      markers: new Map(
+        [...this.markersByItem.entries()].map(([id, mks]) => [id, mks.map((m) => ({ ...m }))]),
+      ),
+      notes: new Map(this.notes.entries()),
+    };
+  }
+
+  /** Exposes conflict backup files created during in-memory patch merges (for tests & UI inspection). */
+  getConflictFiles(): ReadonlyMap<string, string> {
+    return this.conflictFiles;
   }
 
   capabilities(): RuntimeCapabilities {
@@ -198,7 +243,7 @@ export class MemoryBackend implements BackendPort {
   }
 
   async getItem(id: string): Promise<ClipItem | null> {
-    return this.items.find((i) => i.id === id && !i.trashedAt) ?? null;
+    return this.items.find((i) => i.id === id) ?? null;
   }
 
   async getOriginalHtml(itemId: string): Promise<string | null> {
@@ -229,6 +274,96 @@ export class MemoryBackend implements BackendPort {
     return this.notes.get(itemId) ?? '';
   }
 
+  async getBundleChildren(bundleId: string): Promise<readonly BundleChild[]> {
+    return [...(this.bundleChildren.get(bundleId) ?? [])].sort(
+      (a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id),
+    );
+  }
+
+  async reorderBundleChildren(
+    bundleId: string,
+    childIds: readonly string[],
+  ): Promise<readonly BundleChild[]> {
+    const existing = this.bundleChildren.get(bundleId);
+    if (!existing) return [];
+    const byId = new Map(existing.map((c) => [c.id, c]));
+    const reordered: BundleChild[] = [];
+    let order = 10;
+    for (const id of childIds) {
+      const child = byId.get(id);
+      if (child) {
+        reordered.push({ ...child, sortOrder: order });
+        byId.delete(id);
+        order += 10;
+      }
+    }
+    for (const leftover of byId.values()) {
+      reordered.push({ ...leftover, sortOrder: order });
+      order += 10;
+    }
+    this.bundleChildren.set(bundleId, reordered);
+    return reordered;
+  }
+
+  async createBundle(itemIds: readonly string[], title?: string): Promise<ClipItem | null> {
+    const sources = itemIds
+      .map((id) => this.items.find((i) => i.id === id))
+      .filter((i): i is ClipItem => Boolean(i && i.format !== 'bundle' && !i.trashedAt));
+    if (sources.length < 2) return null;
+
+    const first = sources[0];
+    if (!first) return null;
+
+    const nowDate = new Date().toISOString().slice(0, 10);
+    const bundleId = `wc-bundle-${Date.now().toString(36)}`;
+    const bundleTitle = title?.trim() || `${first.title} ほか ${sources.length - 1} 件`;
+    const mergedTags = [...new Set(sources.flatMap((s) => s.tags))];
+
+    const children: BundleChild[] = sources.map((src, idx) => ({
+      id: `${bundleId}-p${idx + 1}`,
+      bundleId,
+      sortOrder: (idx + 1) * 10,
+      title: src.title,
+      url: src.url,
+      host: src.host,
+      fileRelPath: src.path || `pages/p${idx + 1}.md`,
+      excerpt: src.excerpt,
+      headings: [],
+      saved: src.saved,
+      updated: src.updated,
+      sizeBytes: 0,
+      unread: src.unread,
+      fav: src.fav,
+      body: src.body,
+      ...(src.originalHtml ? { originalHtml: src.originalHtml } : {}),
+    }));
+
+    const bundleItem: ClipItem = {
+      id: bundleId,
+      title: bundleTitle,
+      host: first.host,
+      url: first.url,
+      format: 'bundle',
+      saved: nowDate,
+      updated: nowDate,
+      collection: first.collection,
+      tags: mergedTags,
+      unread: sources.some((s) => s.unread),
+      fav: sources.some((s) => s.fav),
+      path: '',
+      fileStem: bundleId,
+      excerpt: `${sources.length} つのページをまとめたバンドル`,
+      size: '—',
+      pages: sources.length,
+      body: sources.map((s) => s.body).join('\n\n'),
+    };
+
+    const removeSet = new Set(sources.map((s) => s.id));
+    this.items = [bundleItem, ...this.items.filter((i) => !removeSet.has(i.id))];
+    this.bundleChildren.set(bundleId, children);
+    return bundleItem;
+  }
+
   async toggleFav(id: string): Promise<ClipItem | null> {
     const idx = this.items.findIndex((i) => i.id === id);
     if (idx < 0) return null;
@@ -247,6 +382,67 @@ export class MemoryBackend implements BackendPort {
     const next: ClipItem = { ...prev, unread: !prev.unread };
     this.items[idx] = next;
     return next;
+  }
+
+  async setItemsRead(ids: readonly string[], unread: boolean): Promise<void> {
+    const target = new Set(ids);
+    this.items = this.items.map((it) => (target.has(it.id) ? { ...it, unread } : it));
+  }
+
+  async addTagToItems(ids: readonly string[], tag: string): Promise<void> {
+    const cleaned = tag.trim();
+    if (!cleaned) return;
+    const target = new Set(ids);
+    this.items = this.items.map((it) => {
+      if (!target.has(it.id) || it.tags.includes(cleaned)) return it;
+      return { ...it, tags: [...it.tags, cleaned] };
+    });
+  }
+
+  async removeTagFromItems(ids: readonly string[], tag: string): Promise<void> {
+    const cleaned = tag.trim().toLowerCase();
+    if (!cleaned) return;
+    const target = new Set(ids);
+    this.items = this.items.map((it) => {
+      if (!target.has(it.id)) return it;
+      return { ...it, tags: it.tags.filter((t) => t.toLowerCase() !== cleaned) };
+    });
+  }
+
+  async moveItemsToCollection(ids: readonly string[], collectionNameOrId: string): Promise<void> {
+    const flat = flattenCollections(this.collections);
+    const col = flat.find((c) => c.id === collectionNameOrId || c.name === collectionNameOrId);
+    const nextName = col?.name ?? collectionNameOrId;
+    const target = new Set(ids);
+    this.items = this.items.map((it) => (target.has(it.id) ? { ...it, collection: nextName } : it));
+  }
+
+  async trashItems(ids: readonly string[]): Promise<void> {
+    const ts = new Date().toISOString();
+    const target = new Set(ids);
+    this.items = this.items.map((it) =>
+      target.has(it.id) ? { ...it, trashedAt: ts, trashedBy: 'local' } : it,
+    );
+  }
+
+  async restoreItems(ids: readonly string[]): Promise<void> {
+    const target = new Set(ids);
+    this.items = this.items.map((it) => {
+      if (!target.has(it.id)) return it;
+      const { trashedAt: _t, trashedBy: _b, ...rest } = it;
+      return rest;
+    });
+  }
+
+  async purgeItems(ids: readonly string[]): Promise<void> {
+    const target = new Set(ids);
+    this.items = this.items.filter((it) => !target.has(it.id));
+    this.markers = this.markers.filter((m) => !target.has(m.itemId));
+    for (const id of target) {
+      this.markersByItem.delete(id);
+      this.notes.delete(id);
+      this.bundleChildren.delete(id);
+    }
   }
 
   async saveNote(itemId: string, markdown: string): Promise<void> {
@@ -289,6 +485,41 @@ export class MemoryBackend implements BackendPort {
     this.markers.push(...normalized);
     this.rebuildMarkerBucket(itemId);
     return this.getMarkers(itemId);
+  }
+
+  async exportPatch(): Promise<WebclipPatch> {
+    return buildWebclipPatch({
+      baseline: this.baseline,
+      currentItems: this.items,
+      currentMarkersByItem: this.markersByItem,
+      currentNotes: this.notes,
+      sourceRuntime: this.capabilities().runtime,
+    });
+  }
+
+  async applyPatch(patch: WebclipPatch): Promise<PatchApplyReport> {
+    const merged = mergeWebclipPatchInMemory({
+      patch,
+      items: this.items,
+      markersByItem: this.markersByItem,
+      notes: this.notes,
+    });
+    this.items = [...merged.items];
+    this.markersByItem.clear();
+    this.markers = [];
+    for (const [itemId, mks] of merged.markersByItem.entries()) {
+      const list = [...mks];
+      this.markersByItem.set(itemId, list);
+      this.markers.push(...list);
+    }
+    this.notes.clear();
+    for (const [itemId, text] of merged.notes.entries()) {
+      this.notes.set(itemId, text);
+    }
+    for (const [file, content] of merged.conflictFiles.entries()) {
+      this.conflictFiles.set(file, content);
+    }
+    return merged.report;
   }
 
   private rebuildMarkerBucket(itemId: string): void {

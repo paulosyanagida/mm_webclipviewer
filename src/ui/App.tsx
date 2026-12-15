@@ -7,6 +7,8 @@ import { InspectorPane } from './InspectorPane';
 import { LeftNav } from './LeftNav';
 import { ListPane } from './ListPane';
 import { PaneResizer } from './PaneResizer';
+import { PatchDialog } from './PatchDialog';
+import { PermanentDeleteDialog } from './PermanentDeleteDialog';
 import { TitleBar } from './TitleBar';
 
 type ViewportTier = 'wide' | 'medium' | 'narrow';
@@ -45,6 +47,11 @@ export function App({ backend }: AppProps) {
 
   const activeEntry =
     state.entries.find((e) => e.item.id === state.selectedId) ?? state.entries[0] ?? null;
+
+  const activeBundleChildren =
+    activeEntry?.item.format === 'bundle'
+      ? (state.bundleChildrenById[activeEntry.item.id] ?? [])
+      : [];
 
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
@@ -85,6 +92,14 @@ export function App({ backend }: AppProps) {
         return;
       }
       if (e.key === 'Escape') {
+        if (state.purgeDialogItems) {
+          actions.cancelPurge();
+          return;
+        }
+        if (state.patchDialogOpen) {
+          actions.setPatchDialogOpen(false);
+          return;
+        }
         if (state.paletteOpen) {
           actions.setPaletteOpen(false);
           return;
@@ -93,10 +108,16 @@ export function App({ backend }: AppProps) {
           actions.setNavDrawerOpen(false);
           return;
         }
+        if (state.checkedIds.length > 0) {
+          actions.clearChecked();
+          return;
+        }
       }
 
       if (
         state.paletteOpen ||
+        state.patchDialogOpen ||
+        state.purgeDialogItems !== null ||
         isEditableElement(e.target) ||
         e.metaKey ||
         e.ctrlKey ||
@@ -127,6 +148,9 @@ export function App({ backend }: AppProps) {
       } else if (e.key === 'm' && activeEntry) {
         e.preventDefault();
         actions.toggleInspectorTab('note');
+      } else if (e.key === '#' && activeEntry && !activeEntry.item.trashedAt) {
+        e.preventDefault();
+        void actions.trashItems([activeEntry.item.id]);
       } else if (e.key === 'z' || e.key === 'Z') {
         e.preventDefault();
         void actions.undo();
@@ -135,7 +159,17 @@ export function App({ backend }: AppProps) {
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [actions, activeEntry, focusSearch, state.navDrawerOpen, state.paletteOpen, viewport]);
+  }, [
+    actions,
+    activeEntry,
+    focusSearch,
+    state.checkedIds.length,
+    state.navDrawerOpen,
+    state.paletteOpen,
+    state.patchDialogOpen,
+    state.purgeDialogItems,
+    viewport,
+  ]);
 
   const isWide = viewport === 'wide';
   const isNarrow = viewport === 'narrow';
@@ -183,7 +217,7 @@ export function App({ backend }: AppProps) {
         onToggleLeft={handleToggleLeft}
         onOpenPalette={() => actions.setPaletteOpen(true)}
         onToggleTheme={actions.toggleTheme}
-        onRefresh={actions.retry}
+        onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
       />
 
       <main className={mainClassName}>
@@ -211,7 +245,12 @@ export function App({ backend }: AppProps) {
           <>
             <ListPane
               entries={state.entries}
+              collections={state.collections}
               selectedId={activeEntry?.item.id ?? null}
+              expandedBundleIds={state.expandedBundleIds}
+              bundleChildrenById={state.bundleChildrenById}
+              activeBundleChildId={state.activeBundleChildId}
+              checkedIds={state.checkedIds}
               nav={state.nav}
               totalActiveCount={state.navCounts?.all ?? 0}
               searchInput={state.searchInput}
@@ -240,6 +279,26 @@ export function App({ backend }: AppProps) {
               onClearColors={actions.clearColorFilters}
               onSelectItem={(id) => actions.selectItem(id, isNarrow)}
               onSelectRelative={actions.selectRelative}
+              onToggleBundleExpand={(bundleId) => void actions.toggleBundleExpand(bundleId)}
+              onSetBundleExpanded={(bundleId, open) =>
+                void actions.setBundleExpanded(bundleId, open)
+              }
+              onSelectBundleChild={(bundleId, childId) =>
+                actions.selectBundleChild(bundleId, childId, isNarrow)
+              }
+              onReorderBundleChildren={(bundleId, nextIds) =>
+                void actions.reorderBundleChildren(bundleId, nextIds)
+              }
+              onToggleCheckItem={actions.toggleCheckItem}
+              onSelectAllChecked={actions.selectAllChecked}
+              onClearChecked={actions.clearChecked}
+              onBulkCreateBundle={() => void actions.bulkCreateBundle()}
+              onBulkAddTag={(tag) => void actions.bulkAddTag(tag)}
+              onBulkMoveCollection={(col) => void actions.bulkMoveCollection(col)}
+              onBulkToggleRead={() => void actions.bulkToggleRead()}
+              onTrashItems={(ids) => void actions.trashItems(ids)}
+              onRestoreItems={(ids) => void actions.restoreItems(ids)}
+              onRequestPurgeItems={actions.requestPurgeItems}
               onRetry={actions.retry}
             />
             {!isNarrow && (
@@ -262,6 +321,8 @@ export function App({ backend }: AppProps) {
               markers={state.selectedMarkers}
               hasNote={state.selectedNote.trim().length > 0}
               originalHtml={state.selectedOriginalHtml}
+              bundleChildren={activeBundleChildren}
+              activeBundleChildId={state.activeBundleChildId}
               docViewMode={state.docViewMode}
               inspectorTab={state.inspectorTab}
               imageZoom={state.imageZoom}
@@ -276,12 +337,18 @@ export function App({ backend }: AppProps) {
               onToggleInspectorTab={actions.toggleInspectorTab}
               onAdjustImageZoom={actions.adjustImageZoom}
               onResetImageZoom={actions.resetImageZoom}
+              onSelectBundleChild={(childId) => {
+                if (activeEntry) actions.selectBundleChild(activeEntry.item.id, childId);
+              }}
               onToggleFav={() => {
                 if (activeEntry) void actions.toggleFav(activeEntry.item.id);
               }}
               onToggleRead={() => {
                 if (activeEntry) void actions.toggleRead(activeEntry.item.id);
               }}
+              onTrashItem={(itemId) => void actions.trashItems([itemId])}
+              onRestoreItem={(itemId) => void actions.restoreItems([itemId])}
+              onRequestPurgeItem={(itemId) => actions.requestPurgeItems([itemId])}
               onToggleFullscreenDoc={handleToggleFullscreenDoc}
               onFocusMarker={actions.focusMarker}
               onCreateMarkerFromSelection={(quote, color) => {
@@ -387,7 +454,28 @@ export function App({ backend }: AppProps) {
         onToggleReadSelected={() => {
           if (activeEntry) void actions.toggleRead(activeEntry.item.id);
         }}
+        onTrashSelected={() => {
+          if (activeEntry && !activeEntry.item.trashedAt) {
+            void actions.trashItems([activeEntry.item.id]);
+          }
+        }}
+        onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
         onFocusSearch={focusSearch}
+      />
+
+      <PermanentDeleteDialog
+        items={state.purgeDialogItems}
+        onCancel={actions.cancelPurge}
+        onConfirm={() => void actions.confirmPurgeItems()}
+      />
+
+      <PatchDialog
+        open={state.patchDialogOpen}
+        lastReport={state.lastPatchReport}
+        onClose={() => actions.setPatchDialogOpen(false)}
+        onExportPatch={actions.exportPatch}
+        onImportPatchJson={actions.importPatchJson}
+        onCopyText={copyText}
       />
 
       {/* Screen-reader polite status announcement (REQ-KBD-03) */}
