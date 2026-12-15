@@ -2,8 +2,12 @@ import type { ClipItem, Marker, MatchReason, ParsedSearchQuery, SortOption } fro
 
 const VALID_FLAGS = new Set(['unread', 'fav', 'local', 'link']);
 
+export function normalizeSearchText(input: string): string {
+  return input.normalize('NFKC').toLowerCase();
+}
+
 /**
- * Parse structured Webclip Viewer search syntax (REQ-LIST-01):
+ * Parse structured Webclip Viewer search syntax (REQ-LIST-01b / 06-search-contract.md):
  *   type:<fmt>  col:<name>  tag:<tag>  is:unread|fav|local|link  saved:<N>d
  *   plus space-separated free text / quoted phrases.
  * Unknown operators are surfaced as warning chips instead of silently ignored.
@@ -24,13 +28,13 @@ export function parseSearchQuery(rawQuery: string): ParsedSearchQuery {
       const key = (match[1] ?? '').toLowerCase();
       const val = (match[2] ?? '').replace(/^"|"$/g, '');
       if (key === 'type') {
-        types.push(val.toLowerCase());
+        types.push(normalizeSearchText(val));
       } else if (key === 'col') {
-        cols.push(val);
+        cols.push(val.normalize('NFKC'));
       } else if (key === 'tag') {
-        tags.push(val.toLowerCase());
-      } else if (key === 'is' && VALID_FLAGS.has(val.toLowerCase())) {
-        flags.push(val.toLowerCase() as 'unread' | 'fav' | 'local' | 'link');
+        tags.push(normalizeSearchText(val));
+      } else if (key === 'is' && VALID_FLAGS.has(normalizeSearchText(val))) {
+        flags.push(normalizeSearchText(val) as 'unread' | 'fav' | 'local' | 'link');
       } else if (key === 'saved' && /^\d+d$/i.test(val)) {
         savedDays = Number.parseInt(val, 10);
       } else {
@@ -70,12 +74,15 @@ export function matchClipItem(
   if (parsed.types.length > 0 && !parsed.types.includes(item.format)) {
     return { ok: false, reason: '', snippet: '' };
   }
-  if (parsed.cols.length > 0 && !parsed.cols.includes(item.collection)) {
-    return { ok: false, reason: '', snippet: '' };
+  if (parsed.cols.length > 0) {
+    const itemCol = normalizeSearchText(item.collection);
+    if (!parsed.cols.some((col) => normalizeSearchText(col) === itemCol)) {
+      return { ok: false, reason: '', snippet: '' };
+    }
   }
   if (parsed.tags.length > 0) {
-    const lowerTags = item.tags.map((t) => t.toLowerCase());
-    if (!parsed.tags.every((t) => lowerTags.includes(t))) {
+    const normalizedTags = item.tags.map((t) => normalizeSearchText(t));
+    if (!parsed.tags.every((t) => normalizedTags.includes(t))) {
       return { ok: false, reason: '', snippet: '' };
     }
   }
@@ -94,7 +101,7 @@ export function matchClipItem(
   if (parsed.savedDays !== null) {
     const savedDate = new Date(`${item.saved}T00:00:00Z`);
     const diffDays = (referenceDate.getTime() - savedDate.getTime()) / 86_400_000;
-    if (diffDays > parsed.savedDays) {
+    if (diffDays < 0 || diffDays > parsed.savedDays) {
       return { ok: false, reason: '', snippet: '' };
     }
   }
@@ -103,36 +110,51 @@ export function matchClipItem(
     return { ok: true, reason: '', snippet: '' };
   }
 
-  const titleL = item.title.toLowerCase();
-  const urlL = `${item.host} ${item.url}`.toLowerCase();
-  const excerptL = item.excerpt.toLowerCase();
-  const tagL = item.tags.join(' ').toLowerCase();
-  const bodyL = item.body.toLowerCase();
-  const quotesJoined = itemMarkers.map((m) => m.quote).join(' ');
-  const quotesL = quotesJoined.toLowerCase();
-  const noteL = noteText.toLowerCase();
-  const full = `${titleL} ${urlL} ${excerptL} ${tagL} ${bodyL} ${quotesL} ${noteL}`;
+  // Match priority order from 06-search-contract.md §2:
+  // Title -> URL -> Quotes (+ quote notes) -> Note -> Body -> Tags -> Excerpt
+  const titleN = normalizeSearchText(item.title);
+  const urlN = normalizeSearchText(`${item.host} ${item.url}`);
+  const quotesJoined = itemMarkers
+    .map((m) => (m.note ? `${m.quote} ${m.note}` : m.quote))
+    .join(' ');
+  const quotesN = normalizeSearchText(quotesJoined);
+  const noteNfkc = noteText.normalize('NFKC');
+  const noteN = noteNfkc.toLowerCase();
+  const bodyNfkc = item.body.normalize('NFKC');
+  const bodyN = bodyNfkc.toLowerCase();
+  const tagN = normalizeSearchText(item.tags.join(' '));
+  const excerptN = normalizeSearchText(item.excerpt);
+  const full = `${titleN} ${urlN} ${quotesN} ${noteN} ${bodyN} ${tagN} ${excerptN}`;
 
   for (const term of parsed.text) {
-    if (!full.includes(term.toLowerCase())) {
+    if (!full.includes(normalizeSearchText(term))) {
       return { ok: false, reason: '', snippet: '' };
     }
   }
 
-  const firstTerm = (parsed.text[0] ?? '').toLowerCase();
-  if (titleL.includes(firstTerm)) return { ok: true, reason: 'タイトル', snippet: item.excerpt };
-  if (urlL.includes(firstTerm)) return { ok: true, reason: 'URL', snippet: item.url };
-  if (quotesL.includes(firstTerm)) {
-    const hit = itemMarkers.find((m) => m.quote.toLowerCase().includes(firstTerm));
-    return { ok: true, reason: '引用', snippet: hit ? hit.quote : item.excerpt };
+  const firstTerm = normalizeSearchText(parsed.text[0] ?? '');
+  if (titleN.includes(firstTerm)) return { ok: true, reason: 'タイトル', snippet: item.excerpt };
+  if (urlN.includes(firstTerm)) return { ok: true, reason: 'URL', snippet: item.url };
+  if (quotesN.includes(firstTerm)) {
+    const hit = itemMarkers.find(
+      (m) =>
+        normalizeSearchText(m.quote).includes(firstTerm) ||
+        normalizeSearchText(m.note ?? '').includes(firstTerm),
+    );
+    const snippet = hit
+      ? normalizeSearchText(hit.quote).includes(firstTerm)
+        ? hit.quote
+        : (hit.note ?? hit.quote)
+      : item.excerpt;
+    return { ok: true, reason: '引用', snippet };
   }
-  if (noteL.includes(firstTerm)) {
-    return { ok: true, reason: 'メモ', snippet: buildSnippet(noteText, noteL.indexOf(firstTerm)) };
+  if (noteN.includes(firstTerm)) {
+    return { ok: true, reason: 'メモ', snippet: buildSnippet(noteNfkc, noteN.indexOf(firstTerm)) };
   }
-  if (bodyL.includes(firstTerm)) {
-    return { ok: true, reason: '本文', snippet: buildSnippet(item.body, bodyL.indexOf(firstTerm)) };
+  if (bodyN.includes(firstTerm)) {
+    return { ok: true, reason: '本文', snippet: buildSnippet(bodyNfkc, bodyN.indexOf(firstTerm)) };
   }
-  if (tagL.includes(firstTerm)) {
+  if (tagN.includes(firstTerm)) {
     return { ok: true, reason: 'タグ', snippet: item.tags.map((t) => `#${t}`).join(' ') };
   }
   return { ok: true, reason: '抜粋', snippet: item.excerpt };
@@ -150,14 +172,19 @@ export function sortClipItems<T extends { readonly item: ClipItem }>(
   sort: SortOption,
 ): T[] {
   const copy = [...entries];
+  const tieBreak = (a: T, b: T) => b.item.id.localeCompare(a.item.id);
   if (sort === 'saved-asc') {
-    copy.sort((a, b) => a.item.saved.localeCompare(b.item.saved));
+    copy.sort((a, b) => a.item.saved.localeCompare(b.item.saved) || tieBreak(a, b));
   } else if (sort === 'title-asc') {
-    copy.sort((a, b) => a.item.title.localeCompare(b.item.title, 'ja', { numeric: true }));
+    copy.sort(
+      (a, b) => a.item.title.localeCompare(b.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
+    );
   } else if (sort === 'title-desc') {
-    copy.sort((a, b) => b.item.title.localeCompare(a.item.title, 'ja', { numeric: true }));
+    copy.sort(
+      (a, b) => b.item.title.localeCompare(a.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
+    );
   } else {
-    copy.sort((a, b) => b.item.saved.localeCompare(a.item.saved));
+    copy.sort((a, b) => b.item.saved.localeCompare(a.item.saved) || tieBreak(a, b));
   }
   return copy;
 }

@@ -20,10 +20,16 @@ pub struct CatalogRecord {
     pub host: String,
     pub format: ClipFormat,
     pub path: String,
+    #[serde(default)]
+    pub file_stem: String,
     pub saved_at: String,
     pub updated_at: String,
     pub size_bytes: u64,
     pub excerpt: String,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub cover_path: Option<String>,
     #[serde(default)]
     pub link_only: bool,
 }
@@ -33,10 +39,11 @@ pub struct IndexDocument {
     pub item_id: String,
     pub title: String,
     pub url: String,
-    pub tags: String,
     pub quotes: String,
     pub note: String,
     pub body: String,
+    pub tags: String,
+    pub excerpt: String,
     pub content_hash: String,
 }
 

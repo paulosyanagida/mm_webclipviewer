@@ -67,11 +67,14 @@ mod tests {
             url: "https://zenn.dev/example/articles/sqlite-fts5-trigram".into(),
             host: "zenn.dev".into(),
             format: ClipFormat::Html,
-            path: "clips/2026/10/31/0142-sqlite-fts5/".into(),
+            path: "clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/".into(),
+            file_stem: "sqlite-fts5".into(),
             saved_at: "2026-10-31T01:42:00Z".into(),
             updated_at: "2026-11-02T14:02:00Z".into(),
             size_bytes: 421_888,
             excerpt: "3文字単位の索引".into(),
+            cover_url: Some("https://zenn.dev/og/sqlite-fts5.png".into()),
+            cover_path: Some("clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/cover.png".into()),
             link_only: false,
         }];
 

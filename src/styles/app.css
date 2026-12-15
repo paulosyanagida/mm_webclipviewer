@@ -9,11 +9,37 @@
   --radius: var(--radius-control, 4px);
   --chip-adaptive: color-mix(in srgb, var(--text-primary) 10%, transparent);
   --chip-adaptive-strong: color-mix(in srgb, var(--text-primary) 14%, transparent);
+  /* ADR-01: 12-color Raindrop-compatible marker palette (Dark, DS v3.14.0 + OKLCH) */
+  --marker-yellow: var(--data-marker-1);
+  --marker-orange: oklch(78% 0.11 58);
+  --marker-red: var(--status-error);
+  --marker-pink: var(--data-marker-5);
+  --marker-purple: var(--data-marker-4);
+  --marker-indigo: oklch(74% 0.1 272);
+  --marker-blue: var(--data-marker-3);
+  --marker-cyan: oklch(79% 0.09 212);
+  --marker-teal: var(--data-marker-2);
+  --marker-green: oklch(78% 0.1 148);
+  --marker-brown: oklch(72% 0.07 48);
+  --marker-gray: var(--text-faint);
 }
 
 :root[data-theme="Light"] {
   --chip-adaptive: color-mix(in srgb, var(--text-primary) 8%, transparent);
   --chip-adaptive-strong: color-mix(in srgb, var(--text-primary) 11%, transparent);
+  /* ADR-01: 12-color Raindrop-compatible marker palette (Light) */
+  --marker-yellow: var(--data-marker-1);
+  --marker-orange: oklch(52% 0.13 52);
+  --marker-red: var(--status-error);
+  --marker-pink: var(--data-marker-5);
+  --marker-purple: var(--data-marker-4);
+  --marker-indigo: oklch(46% 0.12 272);
+  --marker-blue: var(--data-marker-3);
+  --marker-cyan: oklch(48% 0.1 212);
+  --marker-teal: var(--data-marker-2);
+  --marker-green: oklch(48% 0.11 148);
+  --marker-brown: oklch(46% 0.07 48);
+  --marker-gray: var(--text-faint);
 }
 
 * {
@@ -227,17 +253,41 @@ button {
   flex: none;
 }
 
-.vw-swatch.sw-amber {
-  background: var(--data-marker-1);
+.vw-swatch.sw-yellow {
+  background: var(--marker-yellow);
 }
-.vw-swatch.sw-teal {
-  background: var(--data-marker-2);
+.vw-swatch.sw-orange {
+  background: var(--marker-orange);
 }
-.vw-swatch.sw-violet {
-  background: var(--data-marker-4);
+.vw-swatch.sw-red {
+  background: var(--marker-red);
+}
+.vw-swatch.sw-pink {
+  background: var(--marker-pink);
+}
+.vw-swatch.sw-purple {
+  background: var(--marker-purple);
+}
+.vw-swatch.sw-indigo {
+  background: var(--marker-indigo);
 }
 .vw-swatch.sw-blue {
-  background: var(--accent);
+  background: var(--marker-blue);
+}
+.vw-swatch.sw-cyan {
+  background: var(--marker-cyan);
+}
+.vw-swatch.sw-teal {
+  background: var(--marker-teal);
+}
+.vw-swatch.sw-green {
+  background: var(--marker-green);
+}
+.vw-swatch.sw-brown {
+  background: var(--marker-brown);
+}
+.vw-swatch.sw-gray {
+  background: var(--marker-gray);
 }
 
 /* List Pane */
@@ -462,22 +512,59 @@ button {
 .vw-quote {
   margin: 0;
   padding: 8px 12px;
-  border-left: 3px solid var(--data-marker-1);
+  border-left: 3px solid var(--marker-yellow);
   background: var(--surface-raised);
   border-radius: 0 var(--radius) var(--radius) 0;
   font-size: var(--typescale-ui-body-size, 14px);
 }
 
-.vw-quote.c-teal {
-  border-left-color: var(--data-marker-2);
+.vw-quote-text {
+  margin: 0;
 }
 
-.vw-quote.c-violet {
-  border-left-color: var(--data-marker-4);
+.vw-quote-note {
+  margin: 6px 0 0;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  color: var(--text-muted);
 }
 
+.vw-quote.c-yellow {
+  border-left-color: var(--marker-yellow);
+}
+.vw-quote.c-orange {
+  border-left-color: var(--marker-orange);
+}
+.vw-quote.c-red {
+  border-left-color: var(--marker-red);
+}
+.vw-quote.c-pink {
+  border-left-color: var(--marker-pink);
+}
+.vw-quote.c-purple {
+  border-left-color: var(--marker-purple);
+}
+.vw-quote.c-indigo {
+  border-left-color: var(--marker-indigo);
+}
 .vw-quote.c-blue {
-  border-left-color: var(--accent);
+  border-left-color: var(--marker-blue);
+}
+.vw-quote.c-cyan {
+  border-left-color: var(--marker-cyan);
+}
+.vw-quote.c-teal {
+  border-left-color: var(--marker-teal);
+}
+.vw-quote.c-green {
+  border-left-color: var(--marker-green);
+}
+.vw-quote.c-brown {
+  border-left-color: var(--marker-brown);
+}
+.vw-quote.c-gray {
+  border-left-color: var(--marker-gray);
 }
 
 /* Responsive */
@@ -513,5 +600,23 @@ button {
     min-block-size: 44px;
     width: 44px;
     height: 44px;
+  }
+}
+
+/* REQ-KBD-03: Reduced Motion */
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-duration-small: 0ms;
+    --motion-duration-medium: 0ms;
+    --motion-duration-large: 0ms;
+  }
+
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms;
+    animation-iteration-count: 1;
+    transition-duration: 0.01ms;
+    scroll-behavior: auto;
   }
 }

@@ -2,24 +2,29 @@ import { describe, expect, it } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
 
 describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () => {
-  it('computes accurate nav counts and filters by noted / color / collection', async () => {
+  it('computes accurate nav counts across 12 colors and marks unsorted as system (ADR-01/08)', async () => {
     const backend = new MemoryBackend();
+    const collections = await backend.listCollections();
+    expect(collections[0]?.id).toBe('unsorted');
+    expect(collections[0]?.isSystem).toBe(true);
+
     const counts = await backend.getNavCounts();
     expect(counts.all).toBe(6);
     expect(counts.noted).toBe(2);
-    expect(counts.colors.amber).toBe(1);
+    expect(counts.colors.yellow).toBe(1);
     expect(counts.colors.blue).toBe(1);
+    expect(counts.colors.orange).toBe(0);
 
     const noted = await backend.queryItems({ nav: 'noted', search: '', sort: 'saved-desc' });
     expect(noted).toHaveLength(2);
 
-    const amber = await backend.queryItems({
-      nav: 'color-amber',
+    const yellow = await backend.queryItems({
+      nav: 'color-yellow',
       search: '',
       sort: 'saved-desc',
     });
-    expect(amber).toHaveLength(1);
-    expect(amber[0]?.item.id).toBe('wc-20261031-0142');
+    expect(yellow).toHaveLength(1);
+    expect(yellow[0]?.item.id).toBe('wc-20261031-0142');
   });
 
   it('persists note edits and updates noted count dynamically (REQ-INSP-04)', async () => {

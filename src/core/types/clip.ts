@@ -1,6 +1,39 @@
 export type ClipFormat = 'html' | 'pdf' | 'image' | 'video' | 'epub' | 'bundle';
 
-export type MarkerColor = 'amber' | 'teal' | 'violet' | 'blue';
+export const MARKER_COLORS = [
+  'yellow',
+  'orange',
+  'red',
+  'pink',
+  'purple',
+  'indigo',
+  'blue',
+  'cyan',
+  'teal',
+  'green',
+  'brown',
+  'gray',
+] as const;
+
+export type MarkerColor = (typeof MARKER_COLORS)[number];
+
+const LEGACY_MARKER_COLOR_ALIASES: Readonly<Record<string, MarkerColor>> = {
+  amber: 'yellow',
+  violet: 'purple',
+};
+
+/**
+ * Normalizes canonical Raindrop 12-color names and legacy 4-color aliases (ADR-01).
+ */
+export function normalizeMarkerColor(raw: string): MarkerColor {
+  const key = raw.trim().toLowerCase();
+  const aliased = LEGACY_MARKER_COLOR_ALIASES[key];
+  if (aliased) return aliased;
+  if ((MARKER_COLORS as readonly string[]).includes(key)) {
+    return key as MarkerColor;
+  }
+  return 'yellow';
+}
 
 export type ThemeMode = 'Dark' | 'Light';
 
@@ -14,6 +47,7 @@ export type MatchReason = '' | 'タイトル' | 'URL' | '引用' | 'メモ' | '�
 export interface CollectionNode {
   readonly id: string;
   readonly name: string;
+  readonly isSystem?: boolean;
   readonly children: readonly CollectionNode[];
 }
 
@@ -30,14 +64,19 @@ export interface ClipItem {
   readonly unread: boolean;
   readonly fav: boolean;
   readonly path: string;
+  readonly fileStem?: string;
   readonly excerpt: string;
+  readonly coverUrl?: string;
+  readonly coverPath?: string;
+  readonly thumbPath?: string;
   readonly size: string;
   readonly body: string;
   readonly pages?: number;
   readonly duration?: string;
   readonly dimensions?: string;
   readonly linkOnly?: boolean;
-  readonly trashed?: boolean;
+  readonly trashedAt?: string;
+  readonly trashedBy?: string;
 }
 
 export interface Marker {
@@ -46,6 +85,7 @@ export interface Marker {
   readonly order: number;
   readonly color: MarkerColor;
   readonly quote: string;
+  readonly note?: string;
   readonly anchor: string;
   readonly created: string;
   readonly manual?: boolean;

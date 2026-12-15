@@ -1,6 +1,6 @@
 import { Fragment } from 'react';
 import type { BackendPort } from '../core/ports/backend';
-import type { ClipFormat, MarkerColor } from '../core/types/clip';
+import { type ClipFormat, MARKER_COLORS, type MarkerColor } from '../core/types/clip';
 import { useViewerController } from '../state/useViewerController';
 import {
   CheckIcon,
@@ -22,12 +22,22 @@ const FORMAT_LABELS: Record<ClipFormat, string> = {
   bundle: 'バンドル',
 };
 
-const COLOR_ITEMS: readonly (readonly [MarkerColor, string])[] = [
-  ['amber', '黄'],
-  ['teal', '緑'],
-  ['violet', '紫'],
-  ['blue', '青'],
-];
+const COLOR_LABELS: Readonly<Record<MarkerColor, string>> = {
+  yellow: '黄',
+  orange: '橙',
+  red: '赤',
+  pink: '桃',
+  purple: '紫',
+  indigo: '藍',
+  blue: '青',
+  cyan: '水',
+  teal: '青緑',
+  green: '緑',
+  brown: '茶',
+  gray: '灰',
+};
+
+const PRIMARY_COLORS = new Set<MarkerColor>(['yellow', 'teal', 'purple', 'blue']);
 
 export interface AppProps {
   readonly backend?: BackendPort;
@@ -139,7 +149,12 @@ export function App({ backend }: AppProps) {
 
             <div className="vw-nav-sec">
               <div className="vw-nav-heading">色</div>
-              {COLOR_ITEMS.map(([color, label]) => {
+              {MARKER_COLORS.filter(
+                (color) =>
+                  PRIMARY_COLORS.has(color) ||
+                  (state.navCounts?.colors[color] ?? 0) > 0 ||
+                  state.nav === `color-${color}`,
+              ).map((color) => {
                 const cnt = state.navCounts?.colors[color] ?? 0;
                 return (
                   <button
@@ -150,7 +165,7 @@ export function App({ backend }: AppProps) {
                     onClick={() => actions.setNav(`color-${color}`)}
                   >
                     <span className={`vw-swatch sw-${color}`} aria-hidden="true" />
-                    <span className="vw-nav-label">{label}</span>
+                    <span className="vw-nav-label">{COLOR_LABELS[color]}</span>
                     {cnt > 0 && <span className="vw-count">{cnt}</span>}
                   </button>
                 );
@@ -301,7 +316,8 @@ export function App({ backend }: AppProps) {
                   <section className="vw-doc-quotes" aria-label="引用">
                     {state.selectedMarkers.map((m) => (
                       <blockquote key={m.id} className={`vw-quote c-${m.color}`}>
-                        {m.quote}
+                        <p className="vw-quote-text">{m.quote}</p>
+                        {m.note && <p className="vw-quote-note">{m.note}</p>}
                       </blockquote>
                     ))}
                   </section>

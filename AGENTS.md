@@ -14,8 +14,10 @@ This file is a **map, not an encyclopedia**. Follow the links below for deep spe
   - Retrospective UI/UX spec (`mm_2.0_ui` v3.14.0): [docs/product-specs/01-retrospective-requirements.md](./docs/product-specs/01-retrospective-requirements.md)
   - Additional spec (Dual Runtime, Storage, Ingest, Raindrop Sync, NFR): [docs/product-specs/02-additional-requirements.md](./docs/product-specs/02-additional-requirements.md)
 - **Technical Designs**: [docs/design-docs/index.md](./docs/design-docs/index.md)
+  - Product Decisions (ADR-01..10): [docs/design-docs/05-decisions-adr.md](./docs/design-docs/05-decisions-adr.md)
+  - Search Truth Table & Conformance: [docs/design-docs/06-search-contract.md](./docs/design-docs/06-search-contract.md)
 - **Active Development Plan**: [docs/exec-plans/active/00-master-development-plan.md](./docs/exec-plans/active/00-master-development-plan.md)
-- **Design System Reference (Neutral Workspace DS v3.14.0)**: [docs/references/design-system-tokens-v3.14.md](./docs/references/design-system-tokens-v3.14.md)
+- **Design System Reference (Neutral Workspace DS v3.14.0 + ADR-01)**: [docs/references/design-system-tokens-v3.14.md](./docs/references/design-system-tokens-v3.14.md)
 - **Quality Scorecard**: [docs/QUALITY_SCORE.md](./docs/QUALITY_SCORE.md)
 
 ## Commands (Verification Loops)

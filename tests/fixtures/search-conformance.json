@@ -1,0 +1,134 @@
+{
+  "schema": 1,
+  "description": "Shared TS & Rust/SQLite search conformance fixture (docs/design-docs/06-search-contract.md)",
+  "referenceDate": "2026-11-03T00:00:00Z",
+  "documents": [
+    {
+      "id": "wc-20261031-0142",
+      "title": "SQLite FTS5 trigram で日本語全文検索を組む",
+      "url": "https://zenn.dev/example/articles/sqlite-fts5-trigram",
+      "host": "zenn.dev",
+      "format": "html",
+      "collection": "開発",
+      "tags": ["sqlite", "rust"],
+      "unread": true,
+      "fav": true,
+      "linkOnly": false,
+      "saved": "2026-10-31",
+      "excerpt": "形態素解析を使わずに、3文字単位の索引で日本語の部分一致を高速に返す構成。",
+      "body": "trigram は本文を3文字ずつ重ねて切り出す。2文字の語はフォールバックする。",
+      "quotes": [
+        "trigram トークナイザーは3文字未満の語を索引しないため、2文字の検索語は LIKE へ切り替える。"
+      ],
+      "quoteNotes": ["30,000件ベンチで実測必須"],
+      "note": "実装メモ：外部コンテンツテーブルを使う"
+    },
+    {
+      "id": "wc-20261029-2204",
+      "title": "Designing Calm Interfaces — 2026 edition",
+      "url": "https://calm.design/report-2026.pdf",
+      "host": "calm.design",
+      "format": "pdf",
+      "collection": "デザイン",
+      "tags": ["ux"],
+      "unread": false,
+      "fav": true,
+      "linkOnly": false,
+      "saved": "2026-10-29",
+      "excerpt": "通知の頻度と、注意を奪わない静かな状態表示の研究レポート。",
+      "body": "Status should be ambient: visible when looked for, silent otherwise.",
+      "quotes": ["Every badge is a promise that something needs you."],
+      "quoteNotes": [],
+      "note": "バッジは要確認件数のみに絞る"
+    },
+    {
+      "id": "wc-20261027-2110",
+      "title": "Rust の所有権を図で理解する（講演）",
+      "url": "https://www.youtube.com/watch?v=ownership",
+      "host": "youtube.com",
+      "format": "video",
+      "collection": "Rust",
+      "tags": ["rust"],
+      "unread": true,
+      "fav": false,
+      "linkOnly": true,
+      "saved": "2026-10-27",
+      "excerpt": "借用とライフタイムを図解で追う42分の講演。",
+      "body": "所有権と借用のルールを図解で説明する。",
+      "quotes": [],
+      "quoteNotes": [],
+      "note": ""
+    }
+  ],
+  "freeTextCases": [
+    {
+      "name": "3+ char Japanese trigram match in excerpt",
+      "term": "形態素解析",
+      "expectedIds": ["wc-20261031-0142"],
+      "expectedTopReason": "抜粋"
+    },
+    {
+      "name": "2 char Japanese short-term fallback match",
+      "term": "索引",
+      "expectedIds": ["wc-20261031-0142"],
+      "expectedTopReason": "引用"
+    },
+    {
+      "name": "Full-width NFKC normalization match (ＦＴＳ５ -> FTS5)",
+      "term": "ＦＴＳ５",
+      "expectedIds": ["wc-20261031-0142"],
+      "expectedTopReason": "タイトル"
+    },
+    {
+      "name": "Quote-note search match (ADR-02)",
+      "term": "実測必須",
+      "expectedIds": ["wc-20261031-0142"],
+      "expectedTopReason": "引用"
+    },
+    {
+      "name": "Independent note match",
+      "term": "要確認件数",
+      "expectedIds": ["wc-20261029-2204"],
+      "expectedTopReason": "メモ"
+    },
+    {
+      "name": "Case-insensitive English body match",
+      "term": "AMBIENT",
+      "expectedIds": ["wc-20261029-2204"],
+      "expectedTopReason": "本文"
+    }
+  ],
+  "operatorCases": [
+    {
+      "name": "Multiple type: is OR",
+      "query": "type:pdf type:video",
+      "expectedIds": ["wc-20261029-2204", "wc-20261027-2110"]
+    },
+    {
+      "name": "Multiple col: is OR",
+      "query": "col:開発 col:Rust",
+      "expectedIds": ["wc-20261031-0142", "wc-20261027-2110"]
+    },
+    {
+      "name": "Multiple tag: is AND",
+      "query": "tag:rust tag:sqlite",
+      "expectedIds": ["wc-20261031-0142"]
+    },
+    {
+      "name": "saved:3d inclusive boundary from 2026-11-03",
+      "query": "saved:3d",
+      "expectedIds": ["wc-20261031-0142"]
+    },
+    {
+      "name": "is:link filters link-only items",
+      "query": "is:link",
+      "expectedIds": ["wc-20261027-2110"]
+    },
+    {
+      "name": "Unknown operator emits warning without dropping valid operator",
+      "query": "type:pdf bogus:123",
+      "expectedIds": ["wc-20261029-2204"],
+      "expectedUnknown": ["bogus:123"]
+    }
+  ]
+}

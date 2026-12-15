@@ -1,19 +1,19 @@
 import type { BackendPort } from '../../core/ports/backend';
 import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
-import type {
-  ClipItem,
-  CollectionNode,
-  ListEntry,
-  ListQuery,
-  Marker,
-  MarkerColor,
-  NavCounts,
-  PortableSnapshot,
-  RuntimeCapabilities,
+import {
+  type ClipItem,
+  type CollectionNode,
+  type ListEntry,
+  type ListQuery,
+  MARKER_COLORS,
+  type Marker,
+  type MarkerColor,
+  type NavCounts,
+  normalizeMarkerColor,
+  type PortableSnapshot,
+  type RuntimeCapabilities,
 } from '../../core/types/clip';
 import { FIXTURE_COLLECTIONS, FIXTURE_ITEMS, FIXTURE_MARKERS, FIXTURE_NOTES } from './fixtureData';
-
-const ALL_COLORS: readonly MarkerColor[] = ['amber', 'teal', 'violet', 'blue'];
 
 function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
   const out: CollectionNode[] = [];
@@ -37,7 +37,10 @@ export class MemoryBackend implements BackendPort {
   constructor(snapshot?: PortableSnapshot) {
     this.collections = [...(snapshot?.collections ?? FIXTURE_COLLECTIONS)];
     this.items = [...(snapshot?.items ?? FIXTURE_ITEMS)];
-    this.markers = [...(snapshot?.markers ?? FIXTURE_MARKERS)];
+    this.markers = (snapshot?.markers ?? FIXTURE_MARKERS).map((m) => ({
+      ...m,
+      color: normalizeMarkerColor(m.color),
+    }));
     this.notes = new Map(Object.entries(snapshot?.notes ?? FIXTURE_NOTES));
   }
 
@@ -79,24 +82,20 @@ export class MemoryBackend implements BackendPort {
       tags[t] = active.filter((i) => i.tags.includes(t)).length;
     }
 
-    const colors: Record<MarkerColor, number> = {
-      amber: 0,
-      teal: 0,
-      violet: 0,
-      blue: 0,
-    };
-    for (const color of ALL_COLORS) {
-      colors[color] = active.filter((i) =>
-        this.markers.some((m) => m.itemId === i.id && m.color === color),
-      ).length;
-    }
+    const colors = Object.fromEntries(
+      MARKER_COLORS.map((color) => [
+        color,
+        active.filter((i) => this.markers.some((m) => m.itemId === i.id && m.color === color))
+          .length,
+      ]),
+    ) as Record<MarkerColor, number>;
 
     return {
       all: active.length,
       unread: active.filter((i) => i.unread).length,
       fav: active.filter((i) => i.fav).length,
       noted: active.filter((i) => this.hasNote(i.id)).length,
-      trash: this.items.filter((i) => i.trashed).length,
+      trash: this.items.filter((i) => Boolean(i.trashedAt)).length,
       collections,
       tags,
       colors,
@@ -121,7 +120,7 @@ export class MemoryBackend implements BackendPort {
       const tag = query.nav.slice(4);
       list = list.filter((i) => i.tags.includes(tag));
     } else if (query.nav.startsWith('color-')) {
-      const color = query.nav.slice(6) as MarkerColor;
+      const color = normalizeMarkerColor(query.nav.slice(6));
       list = list.filter((i) => this.markers.some((m) => m.itemId === i.id && m.color === color));
     }
 
@@ -134,7 +133,7 @@ export class MemoryBackend implements BackendPort {
       list = list.filter((i) => i.tags.some((t) => allowed.has(t)));
     }
     if (query.colors && query.colors.length > 0) {
-      const allowed = new Set(query.colors);
+      const allowed = new Set(query.colors.map((c) => normalizeMarkerColor(c)));
       list = list.filter((i) =>
         this.markers.some((m) => m.itemId === i.id && allowed.has(m.color)),
       );
@@ -163,7 +162,7 @@ export class MemoryBackend implements BackendPort {
   }
 
   async getItem(id: string): Promise<ClipItem | null> {
-    return this.items.find((i) => i.id === id && !i.trashed) ?? null;
+    return this.items.find((i) => i.id === id && !i.trashedAt) ?? null;
   }
 
   async getMarkers(itemId: string): Promise<readonly Marker[]> {
@@ -201,7 +200,7 @@ export class MemoryBackend implements BackendPort {
   }
 
   private activeItems(): ClipItem[] {
-    return this.items.filter((i) => !i.trashed);
+    return this.items.filter((i) => !i.trashedAt);
   }
 
   private hasNote(id: string): boolean {

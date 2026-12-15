@@ -1,32 +1,56 @@
-# 02. ローカル正本ストレージ ＆ SQLite スキーマ設計
+# 02. ローカル正本ストレージ ＆ SQLite スキーマ設計（v1.1）
 
-関連要件：`REQ-DATA-01`〜`REQ-DATA-06`、`REQ-NFR-01`、`REQ-NFR-03`
+関連要件：`REQ-DATA-01`〜`REQ-DATA-06`、`REQ-NFR-01`〜`REQ-NFR-03`、ADR-01/02/03/08/09
 
-## 1. ディレクトリ構成（既定ルート：`~/Webclip`）
+---
+
+## 1. 正本（SSOT）と投影・派生物の責務境界
+
+| 格納先                                   | 役割                                                                                                                                                          | 正本 / 派生                                                                | 変更時の更新方向                                                                                |
+| ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `catalog.jsonl` ＋ `clips/**`            | クリップ実体ファイル・URL・保存日・サイズ・バンドル子ページ構成                                                                                               | **正本（コンテンツ）**                                                     | 取り込み・タイトル/URL/バンドル変更時に原子更新 → `state.db.items` / `bundle_children` へ投影   |
+| `<slug>_quotation.md` / `<slug>_note.md` | 人間可読な引用（12 色＋引用内メモ）および独立メモ                                                                                                             | **正本（注釈）**                                                           | Viewer 編集・外部エディター編集の双方を SHA-256 監視で相互同期（競合時 ADR-09 退避）            |
+| `state.db`                               | コレクション（システム `unsorted` 含む）・タグ・未読・お気に入り・マーカーアンカー・リンク・論理削除（`trashed_at`）・同期キュー（`sync_outbox`）・競合・設定 | **正本（ローカル状態）** ＋ **読取投影キャッシュ**（`items` コンテンツ列） | 状態変更は `state.db` を直接トランザクション更新。コンテンツ列は `catalog.jsonl` から再投影可能 |
+| `index.db` / `cache/`                    | FTS5 trigram 全文索引・サムネイル WebP・PDF レンダリングキャッシュ                                                                                            | **完全派生物（再構築可能）**                                               | 破損・削除しても `catalog.jsonl` + `clips/**` + `state.db` から 100% 再生成                     |
+
+---
+
+## 2. ディレクトリ構成・ID・ファイル名安定化規約
 
 ```text
 ~/Webclip/
-├─ catalog.jsonl                     # 正本アイテム目録（1行1JSON、UTF-8 LF）
-├─ state.db                          # ローカル状態 SQLite (WAL) — コレクション・タグ・マーカー・リンク・同期メタ・設定
-├─ index.db                          # 派生検索索引 SQLite (WAL + FTS5 trigram) — 正本から100%再構築可能
-├─ inbox/                            # 取り込み監視キュー（外部クリッパー・CLI・ドラッグ＆ドロップ供給先）
+├─ catalog.jsonl                                      # コンテンツ正本目録（UTF-8 LF、1行1JSON）
+├─ state.db                                           # ローカル状態正本＋読取投影 (SQLite WAL)
+├─ index.db                                           # 派生検索索引 (SQLite WAL + FTS5 trigram)
+├─ inbox/                                             # 取り込み監視キュー
 ├─ clips/
-│  └─ YYYY/MM/DD/<id>-<slug>/
-│     ├─ original.html               # 元ファイル (original.{html,pdf,jpg,png,epub,mp4})
-│     ├─ article.md                  # 変換済み Markdown 本文
-│     ├─ assets/                     # 記事内ローカル化画像・リソース
-│     ├─ <title_slug>_quotation.md   # 引用コンパニオン MD
-│     └─ <title_slug>_note.md        # 独立メモコンパニオン MD
-├─ notes/<id>/<title_slug>_note.md   # リンクのみアイテム用メモ
-├─ quotes/<id>/<title_slug>_quotation.md # リンクのみアイテム用引用
-├─ .trash/                           # ソフト削除退避領域（または state.db 論理フラグ）
+│  └─ YYYY/MM/DD/<id>-<slug>/                         # 例: clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/
+│     ├─ original.<ext>                               # 元ファイル (html/pdf/jpg/png/webp/epub/mp4)
+│     ├─ article.md                                   # 変換済み Markdown 本文
+│     ├─ cover.<ext>                                  # 取得済みローカルカバー画像（任意）
+│     ├─ assets/                                      # ローカル化画像・スタイル資産
+│     ├─ pages/                                       # バンドル子ページ格納（bundle 形式のみ）
+│     │  └─ <child_id>.{html,md}
+│     ├─ <file_stem>_quotation.md                     # 引用コンパニオン MD
+│     └─ <file_stem>_note.md                          # 独立メモコンパニオン MD
+├─ notes/<id>/<file_stem>_note.md                     # リンクのみアイテム用メモ
+├─ quotes/<id>/<file_stem>_quotation.md               # リンクのみアイテム用引用
 └─ cache/
-   └─ thumbs/<id>.webp               # 再生成可能なサムネイルキャッシュ
+   └─ thumbs/<id>.webp                                # 再生成可能な一覧サムネイルキャッシュ
 ```
 
-## 2. `catalog.jsonl` スキーマ（v1）
+### ID・Slug・パス不変規約
 
-1 行 1 アイテムの NDJSON。更新時は `.catalog.jsonl.tmp` へ書き出し `sync_all` 後に原子 `rename` する。
+- **アイテム ID**：`wc-YYYYMMDD-HHMM-<4文字base32>`（例：`wc-20261031-0142-a9k2`）。旧 `wc-YYYYMMDD-HHMM` 形式も読取互換とする。
+- **Slug 生成規則**：タイトルを Unicode NFC 正規化 → ファイルシステム禁止文字（`/ \ : * ? " < > |` および制御文字）を `-` へ置換 → 連続ハイフン縮約 → 最大 48 文字で切り詰め → OS 予約名（`CON`, `NUL` 等）回避。
+- **パス不変性**：一度作成した `<id>-<slug>` ディレクトリおよび `<file_stem>` は、ユーザーが後から記事タイトルを変更しても**リネームしない**（Finder 参照・リンク・外部エディター・同期パスの破損を防止）。
+- **ソフト削除の物理配置（論理フラグ一本化）**：ソフト削除中（ゴミ箱内）は物理ディレクトリを移動しない（`.trash/` への物理移動は廃止）。`state.db.items.trashed_at` / `trashed_by` のみで論理削除を表現し、完全削除時のみディレクトリ・SQLite 行・索引・キャッシュを一括消去する。
+
+---
+
+## 3. `catalog.jsonl` スキーマ（v1.1）
+
+更新時は同一ディレクトリに `.catalog.jsonl.tmp` を書き出し `sync_all()` 後に原子 `rename` する。
 
 ```json
 {
@@ -36,11 +60,14 @@
   "url": "https://zenn.dev/example/articles/sqlite-fts5-trigram",
   "host": "zenn.dev",
   "format": "html",
-  "path": "clips/2026/10/31/0142-sqlite-fts5/",
+  "path": "clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/",
+  "file_stem": "sqlite-fts5-trigram",
   "saved_at": "2026-10-31T01:42:00Z",
   "updated_at": "2026-11-02T14:02:00Z",
   "size_bytes": 421888,
   "excerpt": "形態素解析を使わずに、3文字単位の索引で日本語の部分一致を高速に返す構成…",
+  "cover_url": "https://zenn.dev/og/sqlite-fts5.png",
+  "cover_path": "clips/2026/10/31/wc-20261031-0142-a9k2-sqlite-fts5/cover.png",
   "link_only": false,
   "pages": null,
   "duration_sec": null,
@@ -49,32 +76,60 @@
 }
 ```
 
-- バンドル（`format: "bundle"`）の場合、`children` に順序付き配列で子ページメタ（`id`, `title`, `url`, `host`, `file`, `saved_at`, `size_bytes`, `excerpt`, `headings`）を保持する。
+- バンドル（`format: "bundle"`）の場合、`children` に順序付き配列で子ページ正本メタ（`id`, `title`, `url`, `host`, `file_rel_path`, `saved_at`, `updated_at`, `size_bytes`, `excerpt`, `headings`）を保持し、`state.db.bundle_children` へ投影する。
 
-## 3. `state.db` スキーマ（SQLite WAL）
+---
+
+## 4. `state.db` スキーマ（v1.1 — SQLite WAL）
+
+### 4.1 マイグレーション方針
+
+- `PRAGMA user_version` と `schema_migrations(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL, description TEXT NOT NULL)` で管理する。
+- アプリ起動時に現在バージョン `< 最新バージョン` の場合、① `state.db.bak-v<old>-<ts>` を `VACUUM INTO` で自動退避 → ② 単一トランザクション内で前方マイグレーション実行 → ③ 失敗時はロールバックして起動エラー＋復旧案内を表示する。
+
+### 4.2 DDL（v1.1）
 
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  version INTEGER PRIMARY KEY,
+  applied_at TEXT NOT NULL,
+  description TEXT NOT NULL
+);
+
+-- コレクション（システム固定 unsorted ↔ Raindrop Unsorted _id=-1 を含む: ADR-08）
 CREATE TABLE IF NOT EXISTS collections (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
   parent_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
   raindrop_id INTEGER UNIQUE,
   sort_order INTEGER NOT NULL DEFAULT 0,
+  is_system INTEGER NOT NULL DEFAULT 0 CHECK (is_system IN (0, 1)),
   updated_at TEXT NOT NULL
 );
 
+INSERT OR IGNORE INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+VALUES ('unsorted', '未分類', NULL, -1, 0, 1, '1970-01-01T00:00:00Z');
+
+-- アイテム（コンテンツ列＝catalog.jsonl からの読取投影キャッシュ、状態列＝state.db 正本）
 CREATE TABLE IF NOT EXISTS items (
   id TEXT PRIMARY KEY,
+  -- [Projection from catalog.jsonl]
   title TEXT NOT NULL,
   url TEXT NOT NULL DEFAULT '',
+  canonical_url TEXT NOT NULL DEFAULT '',
   host TEXT NOT NULL DEFAULT '',
   format TEXT NOT NULL CHECK (format IN ('html','pdf','image','video','epub','bundle')),
   path TEXT NOT NULL DEFAULT '',
+  file_stem TEXT NOT NULL DEFAULT '',
   excerpt TEXT NOT NULL DEFAULT '',
+  cover_url TEXT,
+  cover_path TEXT,
+  thumb_path TEXT,
+  media_meta_status TEXT NOT NULL DEFAULT 'ready' CHECK (media_meta_status IN ('pending','ready','failed')),
   saved_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   size_bytes INTEGER NOT NULL DEFAULT 0,
@@ -82,7 +137,8 @@ CREATE TABLE IF NOT EXISTS items (
   duration_sec INTEGER,
   dimensions TEXT,
   link_only INTEGER NOT NULL DEFAULT 0,
-  collection_id TEXT REFERENCES collections(id) ON DELETE SET NULL,
+  -- [State SSOT]
+  collection_id TEXT NOT NULL DEFAULT 'unsorted' REFERENCES collections(id) ON DELETE SET DEFAULT,
   unread INTEGER NOT NULL DEFAULT 1,
   fav INTEGER NOT NULL DEFAULT 0,
   has_note INTEGER NOT NULL DEFAULT 0,
@@ -96,6 +152,28 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS idx_items_active_saved ON items(trashed_at, saved_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_collection ON items(collection_id) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_flags ON items(unread, fav, has_note) WHERE trashed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url) WHERE trashed_at IS NULL AND canonical_url <> '';
+
+-- 正規化バンドル子ページ（選択・D&D並替・個別注釈・検索の第一級エンティティ）
+CREATE TABLE IF NOT EXISTS bundle_children (
+  id TEXT PRIMARY KEY,
+  bundle_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  sort_order INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  url TEXT NOT NULL DEFAULT '',
+  host TEXT NOT NULL DEFAULT '',
+  file_rel_path TEXT NOT NULL,
+  excerpt TEXT NOT NULL DEFAULT '',
+  headings_json TEXT NOT NULL DEFAULT '[]',
+  saved_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  unread INTEGER NOT NULL DEFAULT 1,
+  fav INTEGER NOT NULL DEFAULT 0,
+  trashed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_bundle_children_order ON bundle_children(bundle_id, sort_order) WHERE trashed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS tags (
   name TEXT PRIMARY KEY COLLATE NOCASE
@@ -107,12 +185,18 @@ CREATE TABLE IF NOT EXISTS item_tags (
   PRIMARY KEY (item_id, tag_name)
 );
 
+-- マーカー（Raindrop 互換 12 色 + 引用内メモ note: ADR-01 / ADR-02）
 CREATE TABLE IF NOT EXISTS markers (
   id TEXT PRIMARY KEY,
   item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+  child_id TEXT REFERENCES bundle_children(id) ON DELETE CASCADE,
   sort_order REAL NOT NULL,
-  color TEXT NOT NULL CHECK (color IN ('amber','teal','violet','blue')),
+  color TEXT NOT NULL CHECK (color IN (
+    'yellow','orange','red','pink','purple','indigo',
+    'blue','cyan','teal','green','brown','gray'
+  )),
   quote TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
   anchor_kind TEXT NOT NULL CHECK (anchor_kind IN ('text_quote','pdf_rect','epub_cfi','image_region','manual')),
   anchor_json TEXT NOT NULL,
   anchor_label TEXT NOT NULL DEFAULT '',
@@ -136,11 +220,26 @@ CREATE TABLE IF NOT EXISTS item_links (
 
 CREATE INDEX IF NOT EXISTS idx_item_links_target ON item_links(target_id);
 
+-- 永続同期送信キュー（アプリ再起動・429・ネットワーク断からの冪等再開用）
+CREATE TABLE IF NOT EXISTS sync_outbox (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_type TEXT NOT NULL CHECK (entity_type IN ('collection','item','marker','note')),
+  entity_id TEXT NOT NULL,
+  op TEXT NOT NULL CHECK (op IN ('upsert','trash','restore','purge')),
+  payload_json TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sync_outbox_due ON sync_outbox(next_retry_at, id);
+
 CREATE TABLE IF NOT EXISTS sync_conflicts (
   id TEXT PRIMARY KEY,
   item_id TEXT REFERENCES items(id) ON DELETE CASCADE,
   raindrop_id INTEGER,
-  kind TEXT NOT NULL CHECK (kind IN ('field_conflict','remote_deleted')),
+  kind TEXT NOT NULL CHECK (kind IN ('field_conflict','remote_deleted','note_truncated')),
   field_name TEXT,
   local_value TEXT,
   remote_value TEXT,
@@ -162,7 +261,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 ```
 
-## 4. `index.db` スキーマ（再構築可能 FTS5 trigram）
+- **カバー／メディアメタデータ抽出タイミング**：取り込み直後は `media_meta_status = 'pending'` で即一覧表示し、バックグラウンドワーカーが OGP カバー取得・サムネイル WebP 化・画像解像度／PDF ページ数／動画長抽出を完了した時点で `ready`（失敗時は `failed`）へ更新する。
+
+---
+
+## 5. `index.db` スキーマ（v1.1 — 優先順整合済み FTS5 trigram）
+
+一致理由優先順 **`タイトル → URL → 引用 → メモ → 本文 → タグ → 抜粋`** に合わせて、`excerpt` を追加し列順および `bm25()` ウェイトを完全一致させた。バンドル親アイテムの `body` 列には全非削除子ページのタイトル・本文を連結格納する。
 
 ```sql
 PRAGMA journal_mode = WAL;
@@ -173,41 +278,44 @@ CREATE TABLE IF NOT EXISTS doc_corpus (
   item_id TEXT NOT NULL UNIQUE,
   title TEXT NOT NULL,
   url TEXT NOT NULL,
-  tags TEXT NOT NULL,
   quotes TEXT NOT NULL,
   note TEXT NOT NULL,
   body TEXT NOT NULL,
+  tags TEXT NOT NULL,
+  excerpt TEXT NOT NULL,
   content_hash TEXT NOT NULL
 );
 
 CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
   title,
   url,
-  tags,
   quotes,
   note,
   body,
+  tags,
+  excerpt,
   content='doc_corpus',
   content_rowid='doc_rowid',
   tokenize='trigram'
 );
 ```
 
-### 短語（1〜2 文字）検索フォールバック規則
+- `bm25(doc_fts, 10.0, 8.0, 6.0, 5.0, 3.0, 2.0, 1.0)` により、一致理由の優先順とスコア順位を整合させる。
+- `quotes` 列には各マーカーの `quote` 本文と引用内メモ `note` の双方を連結格納する（ADR-02 反映）。
 
-- 自由語トークンを Unicode スカラー値数（`term.chars().count()`）で判定する。
-- `>= 3` 文字：`doc_fts MATCH ?`（FTS5 フレーズエスケープ済み）＋ `bm25(doc_fts, 10.0, 4.0, 5.0, 6.0, 5.0, 1.0)`。
-- `1..2` 文字：`doc_corpus` に対するエスケープ済み `LIKE '%' || ? || '%' ESCAPE '\'` へ自動フォールバックし、30,000 件でも `catalog` 条件と併用して数十ミリ秒以内に応答する。
+---
 
-## 5. コンパニオン Markdown 往復仕様
+## 6. コンパニオン Markdown 往復仕様（v1.1 — 12 色 ＋ 引用内メモ対応）
 
-### `<slug>_quotation.md`
+### `<file_stem>_quotation.md`
 
 ```markdown
 # SQLite FTS5 trigram で日本語全文検索を組む_quotation
 
 > trigram トークナイザーは3文字未満の語を索引しないため、2文字の検索語は LIKE へ切り替える。
-<!-- wc:id=mk-0912 color=amber order=10 anchor=§2「短い語の扱い」 -->
+<!-- wc:id=mk-0912 color=yellow order=10 anchor=§2「短い語の扱い」 -->
+
+短い語は 30,000 件ベンチで優先走査方式を検証する。
 
 ---
 
@@ -215,20 +323,22 @@ CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
 <!-- wc:id=mk-0913 color=teal order=20 anchor=§3「容量」 -->
 ```
 
-- UI クリップボードコピー（`Markdown をコピー`）時は `<!-- wc:... -->` 行を取り除いた純粋 Markdown を出力する。
-- Viewer UI 上では先頭 `# ..._quotation` H1 は非表示とする（`REQ-INSP-03`）。
+- 引用直後の `<!-- wc:... -->` に ID・12 色名・順序・アンカーを保持し、その次の空行を挟んだ非引用段落（次の `---` まで）を **引用内メモ（`markers.note`）** として往復シリアライズする（ADR-02）。
+- `Markdown をコピー` 実行時は `<!-- wc:... -->` メタコメント行を除去した純粋 Markdown をクリップボードへ出力する。
+- 旧 4 色名（`amber` → `yellow`、`violet` → `purple`）は読み込み時に自動正規化する。
 
-### `<slug>_note.md`
+### `<file_stem>_note.md`
 
 ```markdown
 # SQLite FTS5 trigram で日本語全文検索を組む_note
 
 ## 実装メモ
 
-- 2文字以下のクエリは `LIKE` へフォールバックする経路を先に実装
+- 2文字以下のクエリはベンチ結果に基づいて経路選択する
 
 > [!NOTE]
 > 30,000 件規模でも索引サイズはローカルに十分収まる。
 ```
 
-- 先頭 `# ..._note` H1 はファイル保存・コピー時のみ付与し、Viewer の WYSIWYG キャンバス上では非表示とする（`REQ-INSP-04`）。
+- 先頭 `# <title>_note` H1 はファイル保存・コピー時のみ付与し、Viewer の WYSIWYG キャンバス上では非表示とする。
+- Raindrop ブックマーク本体の `note`（最大 10,000 文字）との双方向同期時は、先頭 H1 を除いた本文をやり取りする（ADR-02）。
