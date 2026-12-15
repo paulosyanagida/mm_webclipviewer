@@ -18,6 +18,7 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
   return {
     capabilities: () => base.capabilities(),
     listCollections: () => base.listCollections(),
+    createCollection: (name, parentId) => base.createCollection(name, parentId),
     listKnownTags: () => base.listKnownTags(),
     getNavCounts: () => base.getNavCounts(),
     queryItems: (q) => base.queryItems(q),
@@ -25,6 +26,11 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     getOriginalHtml: (id) => base.getOriginalHtml(id),
     getMarkers: (id) => base.getMarkers(id),
     getNote: (id) => base.getNote(id),
+    getItemLinks: (id) => base.getItemLinks(id),
+    addItemLink: (src, dst) => base.addItemLink(src, dst),
+    removeItemLink: (src, dst) => base.removeItemLink(src, dst),
+    updateItemUrl: (id, url) => base.updateItemUrl(id, url),
+    ingestClip: (input) => base.ingestClip(input),
     getBundleChildren: (id) => base.getBundleChildren(id),
     reorderBundleChildren: (id, childIds) => base.reorderBundleChildren(id, childIds),
     createBundle: (ids, title) => base.createBundle(ids, title),
@@ -38,11 +44,19 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     restoreItems: (ids) => base.restoreItems(ids),
     purgeItems: (ids) => base.purgeItems(ids),
     saveNote: (id, md) => base.saveNote(id, md),
+    checkExternalNoteChange: (id, hash) => base.checkExternalNoteChange(id, hash),
+    resolveNoteConflict: (id, note, res) => base.resolveNoteConflict(id, note, res),
     upsertMarker: (m) => base.upsertMarker(m),
     deleteMarker: (id, mid) => base.deleteMarker(id, mid),
     replaceMarkers: (id, mks) => base.replaceMarkers(id, mks),
     exportPatch: () => base.exportPatch(),
     applyPatch: (patch) => base.applyPatch(patch),
+    getAppSettings: () => base.getAppSettings(),
+    saveAppSettings: (s) => base.saveAppSettings(s),
+    exportBackup: () => base.exportBackup(),
+    clearCache: () => base.clearCache(),
+    openInExternalEditor: (id, kind) => base.openInExternalEditor(id, kind),
+    revealInFileManager: (id) => base.revealInFileManager(id),
     ...overrides,
   };
 }
@@ -790,5 +804,281 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
       );
     });
     expect(await backend.getNote('wc-20261031-0142')).toBe('ローカルで先に進んだ別メモ');
+  });
+});
+
+describe('Phase 3 (v1.0 MVP): 5-Tab Inspector, ADR-09 External Conflict, Manual Ingest, 5-Tab Settings & Shortcuts', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    document.documentElement.dataset.theme = 'Dark';
+    document.documentElement.dataset.readingFont = 'sans';
+    document.documentElement.style.removeProperty('--reading-size');
+    setViewportWidth(1440);
+  });
+
+  it('edits collection, unified tags (t shortcut + ×), and inline URL in Info tab with Z Undo (REQ-INSP-01)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // `t` opens Info tab & reveals searchable/creatable tag combobox
+    fireEvent.keyDown(window, { key: 't' });
+    const tagInput = await screen.findByRole('textbox', { name: 'タグを検索または作成' });
+    fireEvent.change(tagInput, { target: { value: 'v1-mvp' } });
+    fireEvent.keyDown(tagInput, { key: 'Enter' });
+
+    await screen.findByRole('button', { name: '#v1-mvp を削除' });
+
+    // Remove tag via hover-transparent ×, then Undo Z restores it
+    fireEvent.click(screen.getByRole('button', { name: '#v1-mvp を削除' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: '#v1-mvp を削除' })).not.toBeInTheDocument();
+    });
+    fireEvent.keyDown(window, { key: 'z' });
+    await screen.findByRole('button', { name: '#v1-mvp を削除' });
+
+    // Change collection via dropdown & Undo Z
+    const colSelect = screen.getByRole('combobox', { name: 'コレクション' });
+    expect(colSelect).toHaveValue('開発');
+    fireEvent.change(colSelect, { target: { value: '読書' } });
+    await waitFor(() => expect(colSelect).toHaveValue('読書'));
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(() => expect(colSelect).toHaveValue('開発'));
+
+    // Edit URL inline & Undo Z
+    fireEvent.click(screen.getByRole('button', { name: 'URL を編集' }));
+    const urlInput = screen.getByRole('textbox', { name: 'URL を編集' });
+    fireEvent.change(urlInput, {
+      target: { value: 'https://zenn.dev/example/articles/sqlite-fts5-updated' },
+    });
+    fireEvent.keyDown(urlInput, { key: 'Enter' });
+    await waitFor(async () => {
+      expect((await backend.getItem('wc-20261031-0142'))?.url).toBe(
+        'https://zenn.dev/example/articles/sqlite-fts5-updated',
+      );
+    });
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(async () => {
+      expect((await backend.getItem('wc-20261031-0142'))?.url).toBe(
+        'https://zenn.dev/example/articles/sqlite-fts5-trigram',
+      );
+    });
+  });
+
+  it('renders recursive Outline tree (single & Bundle) and manages Links & Backlinks with Undo (REQ-INSP-02/05)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Bundle recursive Outline tree (pages as collapsible parent nodes)
+    fireEvent.click(screen.getByRole('option', { name: /和文組版の行間と字間の基準/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('1. 行送りと行長の基準');
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'アウトラインタブ' }));
+    const tree = screen.getByRole('tree', { name: '文書アウトライン' });
+    expect(tree).toHaveTextContent('1. 行送りと行長の基準');
+    expect(tree).toHaveTextContent('2. 約物と禁則処理の設計');
+
+    // Links & Backlinks tab: shows counts (0 included, never `なし`), adds & removes links with Undo
+    fireEvent.click(
+      screen.getByRole('option', { name: /SQLite FTS5 trigram で日本語全文検索を組む/ }),
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'リンクタブ' }));
+    await screen.findByText('リンク 1');
+    expect(screen.getByText('バックリンク 0')).toBeInTheDocument();
+    expect(screen.queryByText('なし')).not.toBeInTheDocument();
+
+    // Add link to another item via combobox
+    fireEvent.click(screen.getByRole('button', { name: 'リンクを追加' }));
+    const linkSearch = screen.getByRole('textbox', { name: 'リンク先を検索' });
+    fireEvent.change(linkSearch, { target: { value: 'Designing Calm' } });
+    const linkOptions = screen.getByRole('listbox', { name: 'リンク先候補' });
+    fireEvent.click(within(linkOptions).getByRole('option', { name: /Designing Calm Interfaces/ }));
+    await screen.findByText('リンク 2');
+
+    // Remove newly added link via × and Undo Z
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'Designing Calm Interfaces — 2026 edition のリンクを解除',
+      }),
+    );
+    await screen.findByText('リンク 1');
+    fireEvent.keyDown(window, { key: 'z' });
+    await screen.findByText('リンク 2');
+
+    // Navigate via link to target and observe live backlink
+    const linksRegion = screen.getByRole('region', { name: 'リンク' });
+    fireEvent.click(within(linksRegion).getByRole('button', { name: /tauri\.app/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'Tauri 2 のIPCを薄く保つ設計メモ',
+      );
+    });
+    await screen.findByText('バックリンク 1');
+  });
+
+  it('auto-reloads clean external note changes and shows ADR-09 conflict banner when dirty (REQ-INGEST-05)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    fireEvent.click(screen.getByRole('button', { name: 'メモタブ' }));
+    await screen.findByTestId('note-editor-cm6');
+
+    // 1. Clean external change -> auto-reloads seamlessly on menu check
+    await backend.saveNote('wc-20261031-0142', '外部エディターで先に保存された追記');
+    fireEvent.click(screen.getByRole('button', { name: 'メモメニュー' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: '外部変更を確認' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('note-editor-cm6')).toHaveTextContent(
+        '外部エディターで先に保存された追記',
+      );
+    });
+
+    // 2. Concurrent edit: external disk changes again, then Viewer attempts to clear/save -> ADR-09 conflict banner
+    await backend.saveNote('wc-20261031-0142', '外部エディター側の競合テキスト');
+    fireEvent.click(screen.getByRole('button', { name: 'メモメニュー' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'メモをクリア' }));
+
+    const conflictAlert = await screen.findByRole('alert');
+    expect(conflictAlert).toHaveTextContent('外部エディターでメモが更新されました');
+
+    // Resolve by keeping external (backs up viewer draft to _note.conflict-*.md)
+    fireEvent.click(
+      within(conflictAlert).getByRole('button', { name: '外部再読込（Viewer 側を退避）' }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByText('外部エディターでメモが更新されました')).not.toBeInTheDocument();
+      expect(screen.getByTestId('note-editor-cm6')).toHaveTextContent(
+        '外部エディター側の競合テキスト',
+      );
+    });
+  });
+
+  it('supports manual URL ingest, ADR-07 3-way duplicate resolution, and >100MB link-only warning (REQ-INGEST-01..03)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Open ImportDialog from CommandPalette
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    fireEvent.click(screen.getByRole('option', { name: /クリップを取り込む/ }));
+
+    const dialog = screen.getByRole('dialog', { name: 'クリップを取り込む' });
+    fireEvent.change(within(dialog).getByLabelText('URL'), {
+      target: {
+        value: 'HTTPS://ZENN.DEV:443/example/articles/sqlite-fts5-trigram#duplicate-test',
+      },
+    });
+    fireEvent.change(within(dialog).getByLabelText('タイトル'), {
+      target: { value: 'SQLite FTS5 再取得版' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('本文 Markdown / 抜粋'), {
+      target: { value: '## 再取得された本文' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '取り込む' }));
+
+    // ADR-07 duplicate alert with 3 choices
+    const dupAlert = await within(dialog).findByRole('alert');
+    expect(dupAlert).toHaveTextContent('同じ URL のクリップが既に存在します');
+    expect(within(dupAlert).getByRole('button', { name: '既存を開く' })).toBeInTheDocument();
+    expect(
+      within(dupAlert).getByRole('button', { name: '本文を再取得・更新（引用・メモ保持）' }),
+    ).toBeInTheDocument();
+    expect(
+      within(dupAlert).getByRole('button', { name: '別アイテムとして新規保存' }),
+    ).toBeInTheDocument();
+
+    // Update existing body while keeping original markers
+    fireEvent.click(
+      within(dupAlert).getByRole('button', { name: '本文を再取得・更新（引用・メモ保持）' }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'クリップを取り込む' })).not.toBeInTheDocument();
+    });
+    expect(await backend.getMarkers('wc-20261031-0142')).toHaveLength(2);
+    expect((await backend.getItem('wc-20261031-0142'))?.body).toContain('再取得された本文');
+  });
+
+  it('opens 5-category SettingsDialog (⌘,), applies 18px Serif + Backup, runs g-chord/1-3 shortcuts, and creates collections (REQ-MGMT-03, REQ-KBD-01)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // `⌘,` opens 5-category SettingsDialog (NO separate Shortcuts tab!)
+    fireEvent.keyDown(window, { key: ',', metaKey: true });
+    const dialog = screen.getByRole('dialog', { name: '設定' });
+    const tabs = within(dialog).getAllByRole('tab');
+    expect(tabs.map((t) => t.textContent)).toEqual([
+      'コンテンツ',
+      'Raindrop',
+      '自動更新',
+      '表示',
+      'データ',
+    ]);
+
+    // Appearance tab: 18px + 明朝 + Light theme
+    fireEvent.click(within(dialog).getByRole('tab', { name: '表示' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '18px' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: '明朝' }));
+    await waitFor(() => {
+      expect(document.documentElement.style.getPropertyValue('--reading-size')).toBe('18px');
+      expect(document.documentElement.dataset.readingFont).toBe('serif');
+    });
+
+    // Data tab: cache clear + backup export
+    fireEvent.click(within(dialog).getByRole('tab', { name: 'データ' }));
+    fireEvent.click(within(dialog).getByRole('button', { name: 'キャッシュを削除' }));
+    await within(dialog).findByText(/キャッシュを削除しました/);
+
+    // Mock URL.createObjectURL/revokeObjectURL for jsdom download
+    const origCreate = URL.createObjectURL;
+    const origRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => 'blob:mock-backup');
+    URL.revokeObjectURL = vi.fn();
+    try {
+      fireEvent.click(within(dialog).getByRole('button', { name: 'バックアップを書き出す' }));
+      await within(dialog).findByText(/最新バックアップ:/);
+    } finally {
+      URL.createObjectURL = origCreate;
+      URL.revokeObjectURL = origRevoke;
+    }
+
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '設定' })).not.toBeInTheDocument();
+    });
+
+    // `1` / `2` / `3` view mode shortcuts
+    fireEvent.keyDown(window, { key: '2' });
+    await screen.findByTitle('元 HTML（隔離表示）');
+    fireEvent.keyDown(window, { key: '1' });
+    await waitFor(() => {
+      expect(screen.queryByTitle('元 HTML（隔離表示）')).not.toBeInTheDocument();
+    });
+
+    // `g u` navigates to Unread (4 unread seed items), `g a` returns to All
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'u' });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('4');
+    });
+    fireEvent.keyDown(window, { key: 'g' });
+    fireEvent.keyDown(window, { key: 'a' });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // LeftNav `+` creates a new collection
+    fireEvent.click(screen.getByRole('button', { name: 'コレクションを追加' }));
+    const colInput = screen.getByRole('textbox', { name: '新しいコレクション名' });
+    fireEvent.change(colInput, { target: { value: 'リサーチ2026' } });
+    fireEvent.keyDown(colInput, { key: 'Enter' });
+    await screen.findByRole('button', { name: 'リサーチ2026' });
   });
 });

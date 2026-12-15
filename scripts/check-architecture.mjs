@@ -20,6 +20,7 @@ const LAYER_ORDER = [
   { prefix: 'src/core/security', rank: 1, name: 'core/security' },
   { prefix: 'src/core/undo', rank: 1, name: 'core/undo' },
   { prefix: 'src/core/patch', rank: 1, name: 'core/patch' },
+  { prefix: 'src/core/ingest', rank: 1, name: 'core/ingest' },
   { prefix: 'src/core/ports', rank: 2, name: 'core/ports' },
   { prefix: 'src/adapters', rank: 3, name: 'adapters' },
   { prefix: 'src/state', rank: 4, name: 'state' },

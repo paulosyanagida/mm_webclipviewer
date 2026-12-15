@@ -110,6 +110,78 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
             updatedNotes: 1,
             conflicts: [],
           } as T;
+        case 'create_collection':
+          return {
+            id: 'col-new',
+            name: String(args?.name ?? '新規'),
+            children: [],
+          } as T;
+        case 'get_item_links':
+        case 'add_item_link':
+        case 'remove_item_link':
+          return {
+            outgoing: [{ id: 'wc-2', title: '関連', host: 'example.test', format: 'html' }],
+            backlinks: [],
+          } as T;
+        case 'update_item_url':
+          return null as T;
+        case 'ingest_clip':
+          return {
+            status: 'created',
+            canonicalUrl: 'https://example.test/post',
+            item: {
+              id: 'wc-new-1',
+              title: '新規記事',
+              host: 'example.test',
+              url: 'https://example.test/post',
+              format: 'html',
+              saved: '2026-12-15',
+              updated: '2026-12-15',
+              collection: '未分類',
+              tags: [],
+              unread: true,
+              fav: false,
+              path: 'clips/2026/12/15/wc-new-1/',
+              excerpt: '抜粋',
+              size: '1 KB',
+              body: '本文',
+            },
+          } as T;
+        case 'check_external_note_change':
+          return {
+            itemId: 'wc-1',
+            diskNote: '外部メモ',
+            diskHash: '0123456789abcdef',
+            changed: true,
+          } as T;
+        case 'resolve_note_conflict':
+          return {
+            activeNote: '外部メモ',
+            activeHash: '0123456789abcdef',
+            conflictFile: 'wc-1_note.conflict-2026.md',
+          } as T;
+        case 'get_app_settings':
+        case 'save_app_settings':
+          return {
+            theme: 'Dark',
+            readingFontSize: 18,
+            readingFontFamily: 'serif',
+            externalEditorCommand: 'mm_editor',
+            watchDebounceMs: 300,
+            maxImportSizeMb: 100,
+          } as T;
+        case 'export_backup':
+          return {
+            destination: '/tmp/backups/state-2026.sqlite',
+            sizeBytes: 4096,
+            createdAt: '2026-12-15T00:00:00Z',
+          } as T;
+        case 'clear_cache':
+          return undefined as T;
+        case 'open_in_external_editor':
+          return '/tmp/notes/wc-1_note.md' as T;
+        case 'reveal_in_file_manager':
+          return '/tmp/clips/wc-1' as T;
         default:
           throw new Error(`Unexpected command: ${cmd}`);
       }
@@ -189,6 +261,41 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     expect(report.appliedItems).toBe(1);
     expect(report.updatedMarkers).toBe(2);
 
+    // Phase 3 IPC round-trip
+    const createdCol = await backend.createCollection('研究ノート');
+    expect(createdCol.name).toBe('研究ノート');
+    expect((await backend.getItemLinks('wc-1')).outgoing).toHaveLength(1);
+    await backend.addItemLink('wc-1', 'wc-2');
+    await backend.removeItemLink('wc-1', 'wc-2');
+    await backend.updateItemUrl('wc-1', 'https://example.test/updated');
+    const ingested = await backend.ingestClip({
+      title: '新規記事',
+      url: 'https://example.test/post',
+      format: 'html',
+    });
+    expect(ingested.status).toBe('created');
+    expect((await backend.checkExternalNoteChange('wc-1', '0000')).changed).toBe(true);
+    expect(
+      (await backend.resolveNoteConflict('wc-1', 'draft', 'keep_external')).conflictFile,
+    ).toContain('.conflict-');
+    expect((await backend.getAppSettings()).readingFontSize).toBe(18);
+    expect(
+      (
+        await backend.saveAppSettings({
+          theme: 'Dark',
+          readingFontSize: 18,
+          readingFontFamily: 'serif',
+          externalEditorCommand: 'mm_editor',
+          watchDebounceMs: 300,
+          maxImportSizeMb: 100,
+        })
+      ).readingFontFamily,
+    ).toBe('serif');
+    expect((await backend.exportBackup()).sizeBytes).toBe(4096);
+    await backend.clearCache();
+    expect(await backend.openInExternalEditor('wc-1', 'note')).toContain('_note.md');
+    expect(await backend.revealInFileManager('wc-1')).toContain('wc-1');
+
     expect(calls.map((c) => c.cmd)).toEqual([
       'list_collections',
       'list_known_tags',
@@ -215,6 +322,20 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       'restore_items',
       'purge_items',
       'apply_patch',
+      'create_collection',
+      'get_item_links',
+      'add_item_link',
+      'remove_item_link',
+      'update_item_url',
+      'ingest_clip',
+      'check_external_note_change',
+      'resolve_note_conflict',
+      'get_app_settings',
+      'save_app_settings',
+      'export_backup',
+      'clear_cache',
+      'open_in_external_editor',
+      'reveal_in_file_manager',
     ]);
   });
 
@@ -227,6 +348,10 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     await expect(backend.getNote('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getOriginalHtml('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getBundleChildren('wc-b')).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.getItemLinks('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.getAppSettings()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.exportBackup()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.openInExternalEditor('wc-1', 'note')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(
       backend.applyPatch({
         schema: 1,

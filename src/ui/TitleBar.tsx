@@ -11,6 +11,7 @@ export interface TitleBarProps {
   readonly onOpenPalette: () => void;
   readonly onToggleTheme: () => void;
   readonly onOpenPatchDialog: () => void;
+  readonly onOpenSettings: () => void;
 }
 
 /**
@@ -28,6 +29,7 @@ export function TitleBar({
   onOpenPalette,
   onToggleTheme,
   onOpenPatchDialog,
+  onOpenSettings,
 }: TitleBarProps) {
   const leftToggleLabel = isCompactViewport
     ? navDrawerOpen
@@ -90,9 +92,9 @@ export function TitleBar({
       <button
         type="button"
         className="vw-ib"
-        aria-label="設定（コマンドパレットから切替）"
-        title="設定（Phase 3 でモーダル追加・⌘K からテーマ切替可）"
-        onClick={onOpenPalette}
+        aria-label="設定"
+        title="設定（⌘,）"
+        onClick={onOpenSettings}
       >
         <SettingsIcon />
       </button>

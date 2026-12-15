@@ -1,8 +1,16 @@
 import type { BackendPort } from '../../core/ports/backend';
 import type {
+  AppSettings,
+  BackupResult,
   BundleChild,
   ClipItem,
   CollectionNode,
+  ConflictResolution,
+  ConflictResolutionResult,
+  ExternalNoteChange,
+  IngestClipInput,
+  IngestClipResult,
+  ItemLinksData,
   ListEntry,
   ListQuery,
   Marker,
@@ -22,7 +30,7 @@ export interface TauriBackendOptions {
 }
 
 /**
- * Tauri 2 IPC backend adapter (Phase 1A Read + Phase 2A/2B Transactional Writes & Patch Merge).
+ * Tauri 2 IPC backend adapter (Phase 1A–3 full v1.0 MVP contract).
  * This directory (`src/adapters/tauri/`) is the ONLY place allowed to import `@tauri-apps/*`.
  */
 export class TauriBackend implements BackendPort {
@@ -52,6 +60,13 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(
       () => this.ipc.listCollections(),
       () => this.fallback.listCollections(),
+    );
+  }
+
+  async createCollection(name: string, parentId?: string | null): Promise<CollectionNode> {
+    return this.callIpc(
+      () => this.ipc.createCollection(name, parentId),
+      () => this.fallback.createCollection(name, parentId),
     );
   }
 
@@ -101,6 +116,41 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(
       () => this.ipc.getNote(itemId),
       () => this.fallback.getNote(itemId),
+    );
+  }
+
+  async getItemLinks(itemId: string): Promise<ItemLinksData> {
+    return this.callIpc(
+      () => this.ipc.getItemLinks(itemId),
+      () => this.fallback.getItemLinks(itemId),
+    );
+  }
+
+  async addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    return this.callIpc(
+      () => this.ipc.addItemLink(sourceId, targetId),
+      () => this.fallback.addItemLink(sourceId, targetId),
+    );
+  }
+
+  async removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    return this.callIpc(
+      () => this.ipc.removeItemLink(sourceId, targetId),
+      () => this.fallback.removeItemLink(sourceId, targetId),
+    );
+  }
+
+  async updateItemUrl(itemId: string, url: string): Promise<ClipItem | null> {
+    return this.callIpc(
+      () => this.ipc.updateItemUrl(itemId, url),
+      () => this.fallback.updateItemUrl(itemId, url),
+    );
+  }
+
+  async ingestClip(input: IngestClipInput): Promise<IngestClipResult> {
+    return this.callIpc(
+      () => this.ipc.ingestClip(input),
+      () => this.fallback.ingestClip(input),
     );
   }
 
@@ -198,6 +248,27 @@ export class TauriBackend implements BackendPort {
     );
   }
 
+  async checkExternalNoteChange(
+    itemId: string,
+    lastKnownHash: string,
+  ): Promise<ExternalNoteChange> {
+    return this.callIpc(
+      () => this.ipc.checkExternalNoteChange(itemId, lastKnownHash),
+      () => this.fallback.checkExternalNoteChange(itemId, lastKnownHash),
+    );
+  }
+
+  async resolveNoteConflict(
+    itemId: string,
+    viewerNote: string,
+    resolution: ConflictResolution,
+  ): Promise<ConflictResolutionResult> {
+    return this.callIpc(
+      () => this.ipc.resolveNoteConflict(itemId, viewerNote, resolution),
+      () => this.fallback.resolveNoteConflict(itemId, viewerNote, resolution),
+    );
+  }
+
   async upsertMarker(marker: Marker): Promise<Marker> {
     return this.callIpc(
       () => this.ipc.upsertMarker(marker),
@@ -227,6 +298,48 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(
       () => this.ipc.applyPatch(patch),
       () => this.fallback.applyPatch(patch),
+    );
+  }
+
+  async getAppSettings(): Promise<AppSettings> {
+    return this.callIpc(
+      () => this.ipc.getAppSettings(),
+      () => this.fallback.getAppSettings(),
+    );
+  }
+
+  async saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+    return this.callIpc(
+      () => this.ipc.saveAppSettings(settings),
+      () => this.fallback.saveAppSettings(settings),
+    );
+  }
+
+  async exportBackup(): Promise<BackupResult> {
+    return this.callIpc(
+      () => this.ipc.exportBackup(),
+      () => this.fallback.exportBackup(),
+    );
+  }
+
+  async clearCache(): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.clearCache(),
+      () => this.fallback.clearCache(),
+    );
+  }
+
+  async openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string> {
+    return this.callIpc(
+      () => this.ipc.openInExternalEditor(itemId, kind),
+      () => this.fallback.openInExternalEditor(itemId, kind),
+    );
+  }
+
+  async revealInFileManager(itemId: string): Promise<string> {
+    return this.callIpc(
+      () => this.ipc.revealInFileManager(itemId),
+      () => this.fallback.revealInFileManager(itemId),
     );
   }
 

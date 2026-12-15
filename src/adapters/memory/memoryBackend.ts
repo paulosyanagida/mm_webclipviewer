@@ -1,14 +1,33 @@
 import {
+  buildConflictBackupFileName,
+  buildExcerpt,
+  extractHostFromUrl,
+  formatSizeLabel,
+  normalizeCanonicalUrl,
+  sanitizeSvgContent,
+} from '../../core/ingest/ingestLogic';
+import {
   buildWebclipPatch,
+  hashTextDeterministic,
   mergeWebclipPatchInMemory,
   type SnapshotBaseline,
 } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
 import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
 import {
+  type AppSettings,
+  type BackupResult,
   type BundleChild,
   type ClipItem,
   type CollectionNode,
+  type ConflictResolution,
+  type ConflictResolutionResult,
+  DEFAULT_APP_SETTINGS,
+  type ExternalNoteChange,
+  type IngestClipInput,
+  type IngestClipResult,
+  type ItemLinkRef,
+  type ItemLinksData,
   type ListEntry,
   type ListQuery,
   MARKER_COLORS,
@@ -29,6 +48,8 @@ import {
   FIXTURE_NOTES,
 } from './fixtureData';
 
+const SETTINGS_STORAGE_KEY = 'mm-webclipviewer:settings:v1';
+
 function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
   const out: CollectionNode[] = [];
   for (const n of nodes) {
@@ -38,23 +59,74 @@ function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] 
   return out;
 }
 
+function loadStoredSettings(): AppSettings {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_APP_SETTINGS;
+    const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_APP_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    return {
+      theme: parsed.theme === 'Light' ? 'Light' : 'Dark',
+      readingFontSize:
+        parsed.readingFontSize === 16 ||
+        parsed.readingFontSize === 17 ||
+        parsed.readingFontSize === 18
+          ? parsed.readingFontSize
+          : 17,
+      readingFontFamily: parsed.readingFontFamily === 'serif' ? 'serif' : 'sans',
+      externalEditorCommand:
+        typeof parsed.externalEditorCommand === 'string' ? parsed.externalEditorCommand : '',
+      watchDebounceMs:
+        typeof parsed.watchDebounceMs === 'number'
+          ? Math.max(100, Math.min(5000, Math.round(parsed.watchDebounceMs)))
+          : 300,
+      maxImportSizeMb:
+        typeof parsed.maxImportSizeMb === 'number'
+          ? Math.max(1, Math.min(2048, Math.round(parsed.maxImportSizeMb)))
+          : 100,
+    };
+  } catch {
+    return DEFAULT_APP_SETTINGS;
+  }
+}
+
+function persistStoredSettings(settings: AppSettings): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
+    }
+  } catch {
+    // Safari file:// opaque origin — ignore safely
+  }
+}
+
+function cloneCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
+  return nodes.map((n) => ({
+    ...n,
+    children: cloneCollections(n.children),
+  }));
+}
+
 /**
  * Self-contained in-memory / snapshot adapter used by Single-HTML builds and tests.
  * Supports pre-embedded `window.__WEBCLIP_SNAPSHOT__`, normalized bundles, logical soft-delete/purge,
- * and deterministic `.webclip-patch.json` diff export & non-destructive merge (ADR-05).
+ * deterministic `.webclip-patch.json` merge (ADR-05), item links, duplicate-safe ingest (ADR-07),
+ * external edit conflict backup (ADR-09), and portable settings/backup.
  */
 export class MemoryBackend implements BackendPort {
-  private readonly collections: CollectionNode[];
+  private collections: CollectionNode[];
   private items: ClipItem[];
   private readonly bundleChildren: Map<string, BundleChild[]>;
+  private readonly links: Set<string>;
   private markers: Marker[];
   private readonly markersByItem: Map<string, Marker[]>;
   private readonly notes: Map<string, string>;
   private readonly baseline: SnapshotBaseline;
   private readonly conflictFiles: Map<string, string> = new Map();
+  private settings: AppSettings;
 
   constructor(snapshot?: PortableSnapshot) {
-    this.collections = [...(snapshot?.collections ?? FIXTURE_COLLECTIONS)];
+    this.collections = cloneCollections(snapshot?.collections ?? FIXTURE_COLLECTIONS);
     this.items = (snapshot?.items ?? FIXTURE_ITEMS).map((item) => ({
       ...item,
       tags: [...item.tags],
@@ -68,6 +140,10 @@ export class MemoryBackend implements BackendPort {
       ]),
     );
 
+    const initialLinks =
+      snapshot?.links ?? (snapshot ? [] : [['wc-20261031-0142', 'wc-20261030-0911'] as const]);
+    this.links = new Set(initialLinks.map(([s, t]) => `${s}\t${t}`));
+
     this.markers = (snapshot?.markers ?? FIXTURE_MARKERS).map((m) => ({
       ...m,
       color: normalizeMarkerColor(m.color),
@@ -79,6 +155,7 @@ export class MemoryBackend implements BackendPort {
       else this.markersByItem.set(marker.itemId, [marker]);
     }
     this.notes = new Map(Object.entries(snapshot?.notes ?? FIXTURE_NOTES));
+    this.settings = loadStoredSettings();
 
     // Capture immutable baseline for `.webclip-patch.json` diff generation (REQ-DUAL-03a)
     this.baseline = {
@@ -91,7 +168,7 @@ export class MemoryBackend implements BackendPort {
     };
   }
 
-  /** Exposes conflict backup files created during in-memory patch merges (for tests & UI inspection). */
+  /** Exposes conflict backup files created during in-memory patch merges or ADR-09 external conflicts. */
   getConflictFiles(): ReadonlyMap<string, string> {
     return this.conflictFiles;
   }
@@ -520,6 +597,292 @@ export class MemoryBackend implements BackendPort {
       this.conflictFiles.set(file, content);
     }
     return merged.report;
+  }
+
+  async createCollection(name: string, parentId?: string | null): Promise<CollectionNode> {
+    const cleaned = name.trim();
+    const id = `col-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`;
+    const node: CollectionNode = { id, name: cleaned, children: [] };
+
+    if (parentId) {
+      const attach = (list: readonly CollectionNode[]): CollectionNode[] =>
+        list.map((col) =>
+          col.id === parentId
+            ? { ...col, children: [...col.children, node] }
+            : { ...col, children: attach(col.children) },
+        );
+      this.collections = attach(this.collections);
+    } else {
+      this.collections = [...this.collections, node];
+    }
+    return node;
+  }
+
+  async getItemLinks(itemId: string): Promise<ItemLinksData> {
+    const activeById = new Map(this.activeItems().map((it) => [it.id, it]));
+    const outgoing: ItemLinkRef[] = [];
+    const backlinks: ItemLinkRef[] = [];
+
+    for (const pair of this.links) {
+      const [src, dst] = pair.split('\t');
+      if (src === itemId && dst) {
+        const target = activeById.get(dst);
+        if (target) {
+          outgoing.push({
+            id: target.id,
+            title: target.title,
+            host: target.host,
+            format: target.format,
+          });
+        }
+      } else if (dst === itemId && src) {
+        const source = activeById.get(src);
+        if (source) {
+          backlinks.push({
+            id: source.id,
+            title: source.title,
+            host: source.host,
+            format: source.format,
+          });
+        }
+      }
+    }
+    return { outgoing, backlinks };
+  }
+
+  async addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    if (sourceId && targetId && sourceId !== targetId) {
+      this.links.add(`${sourceId}\t${targetId}`);
+    }
+    return this.getItemLinks(sourceId);
+  }
+
+  async removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    this.links.delete(`${sourceId}\t${targetId}`);
+    return this.getItemLinks(sourceId);
+  }
+
+  async updateItemUrl(itemId: string, url: string): Promise<ClipItem | null> {
+    const idx = this.items.findIndex((i) => i.id === itemId);
+    if (idx < 0) return null;
+    const prev = this.items[idx];
+    if (!prev) return null;
+    const trimmed = url.trim();
+    const next: ClipItem = {
+      ...prev,
+      url: trimmed,
+      host: extractHostFromUrl(trimmed),
+      updated: new Date().toISOString().slice(0, 10),
+    };
+    this.items[idx] = next;
+    return next;
+  }
+
+  async ingestClip(input: IngestClipInput): Promise<IngestClipResult> {
+    const canonicalUrl = normalizeCanonicalUrl(input.url);
+    const today = new Date().toISOString().slice(0, 10);
+    const maxBytes = this.settings.maxImportSizeMb * 1024 * 1024;
+    const rawHtml =
+      input.originalHtml && input.fileName?.toLowerCase().endsWith('.svg')
+        ? sanitizeSvgContent(input.originalHtml)
+        : input.originalHtml;
+    const body = input.body ?? '';
+    const sizeBytes = input.sizeBytes ?? Math.max(body.length, rawHtml?.length ?? 0);
+
+    let warning = input.failureReason;
+    const linkOnly = Boolean(input.linkOnly) || sizeBytes > maxBytes;
+    if (sizeBytes > maxBytes && !warning) {
+      warning = `ファイルサイズが上限（${this.settings.maxImportSizeMb} MB）を超えたためリンクのみ保存しました`;
+    }
+
+    const policy = input.duplicatePolicy ?? 'detect';
+    if (canonicalUrl) {
+      const existingIdx = this.items.findIndex(
+        (it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl,
+      );
+      if (existingIdx >= 0) {
+        const existing = this.items[existingIdx];
+        if (existing) {
+          if (policy === 'detect') {
+            return {
+              status: 'duplicate_found',
+              item: existing,
+              canonicalUrl,
+              ...(warning ? { warning } : {}),
+            };
+          }
+          if (policy === 'update') {
+            const mergedTags = [...new Set([...existing.tags, ...(input.tags ?? [])])];
+            const updated: ClipItem = {
+              ...existing,
+              title: input.title.trim() || existing.title,
+              tags: mergedTags,
+              updated: today,
+              body: body || existing.body,
+              ...(rawHtml !== undefined ? { originalHtml: rawHtml } : {}),
+              excerpt: input.excerpt?.trim() || (body ? buildExcerpt(body) : existing.excerpt),
+              size: sizeBytes > 0 ? formatSizeLabel(sizeBytes) : existing.size,
+            };
+            this.items[existingIdx] = updated;
+            return {
+              status: 'updated',
+              item: updated,
+              canonicalUrl,
+              ...(warning ? { warning } : {}),
+            };
+          }
+        }
+      }
+    }
+
+    const nowStamp = new Date().toISOString().replace(/[-:T]/g, '').slice(0, 12);
+    const id = `wc-${nowStamp}-${Math.random().toString(36).slice(2, 6)}`;
+    const title =
+      input.title.trim() || input.fileName?.trim() || input.url.trim() || '無題のクリップ';
+    const host = extractHostFromUrl(input.url);
+    const excerpt =
+      input.excerpt?.trim() ||
+      (warning ? `リンクのみ保存（${warning}）` : buildExcerpt(body || rawHtml || title));
+
+    const item: ClipItem = {
+      id,
+      title,
+      host,
+      url: input.url.trim(),
+      format: input.format,
+      saved: today,
+      updated: today,
+      collection: input.collection?.trim() || '未分類',
+      tags: [...new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean))],
+      unread: true,
+      fav: false,
+      path: linkOnly ? '' : `clips/${today.replace(/-/g, '/')}/${id}/`,
+      fileStem: id,
+      excerpt,
+      size: formatSizeLabel(sizeBytes),
+      body: linkOnly ? excerpt : body || excerpt,
+      ...(rawHtml && !linkOnly ? { originalHtml: rawHtml } : {}),
+      ...(linkOnly ? { linkOnly: true } : {}),
+    };
+
+    this.items = [item, ...this.items];
+    return {
+      status: 'created',
+      item,
+      canonicalUrl,
+      ...(warning ? { warning } : {}),
+    };
+  }
+
+  async checkExternalNoteChange(
+    itemId: string,
+    lastKnownHash: string,
+  ): Promise<ExternalNoteChange> {
+    const diskNote = this.notes.get(itemId) ?? '';
+    const diskHash = hashTextDeterministic(diskNote);
+    return {
+      itemId,
+      diskNote,
+      diskHash,
+      changed: Boolean(lastKnownHash) && diskHash !== lastKnownHash,
+    };
+  }
+
+  async resolveNoteConflict(
+    itemId: string,
+    viewerNote: string,
+    resolution: ConflictResolution,
+  ): Promise<ConflictResolutionResult> {
+    const item = this.items.find((i) => i.id === itemId);
+    const stem = item?.fileStem || itemId;
+    const externalNote = this.notes.get(itemId) ?? '';
+    const cleanedViewer = viewerNote.trim();
+    const conflictFile = buildConflictBackupFileName(stem);
+
+    const winner = resolution === 'keep_external' ? externalNote : cleanedViewer;
+    const loser = resolution === 'keep_external' ? cleanedViewer : externalNote;
+    this.conflictFiles.set(conflictFile, loser);
+
+    if (winner) this.notes.set(itemId, winner);
+    else this.notes.delete(itemId);
+
+    return {
+      activeNote: winner,
+      activeHash: hashTextDeterministic(winner),
+      conflictFile,
+    };
+  }
+
+  async getAppSettings(): Promise<AppSettings> {
+    return { ...this.settings };
+  }
+
+  async saveAppSettings(settings: AppSettings): Promise<AppSettings> {
+    const next: AppSettings = {
+      theme: settings.theme === 'Light' ? 'Light' : 'Dark',
+      readingFontSize:
+        settings.readingFontSize === 16 ||
+        settings.readingFontSize === 17 ||
+        settings.readingFontSize === 18
+          ? settings.readingFontSize
+          : 17,
+      readingFontFamily: settings.readingFontFamily === 'serif' ? 'serif' : 'sans',
+      externalEditorCommand: settings.externalEditorCommand.trim(),
+      watchDebounceMs: Math.max(100, Math.min(5000, Math.round(settings.watchDebounceMs))),
+      maxImportSizeMb: Math.max(1, Math.min(2048, Math.round(settings.maxImportSizeMb))),
+    };
+    this.settings = next;
+    persistStoredSettings(next);
+    return { ...next };
+  }
+
+  async exportBackup(): Promise<BackupResult> {
+    const createdAt = new Date().toISOString();
+    const bundleChildrenObj: Record<string, readonly BundleChild[]> = {};
+    for (const [bundleId, children] of this.bundleChildren.entries()) {
+      bundleChildrenObj[bundleId] = children;
+    }
+    const notesObj: Record<string, string> = {};
+    for (const [id, text] of this.notes.entries()) {
+      notesObj[id] = text;
+    }
+    const linksArr: [string, string][] = [...this.links].map((pair) => {
+      const [s, t] = pair.split('\t');
+      return [s ?? '', t ?? ''];
+    });
+    const snapshot: PortableSnapshot = {
+      schema: 1,
+      exportedAt: createdAt,
+      collections: this.collections,
+      items: this.items,
+      bundleChildren: bundleChildrenObj,
+      links: linksArr,
+      markers: this.markers,
+      notes: notesObj,
+    };
+    const snapshotJson = JSON.stringify(snapshot, null, 2);
+    const stamp = createdAt.slice(0, 10).replace(/-/g, '');
+    return {
+      destination: `mm-webclipviewer-backup-${stamp}.json`,
+      sizeBytes: new TextEncoder().encode(snapshotJson).length,
+      createdAt,
+      snapshotJson,
+    };
+  }
+
+  async clearCache(): Promise<void> {
+    // Disposable UI cache reset (never mutates items, notes, or markers)
+  }
+
+  async openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string> {
+    const item = this.items.find((i) => i.id === itemId);
+    const stem = item?.fileStem || itemId;
+    return `${stem}_${kind}.md`;
+  }
+
+  async revealInFileManager(itemId: string): Promise<string> {
+    const item = this.items.find((i) => i.id === itemId);
+    return item?.path || '';
   }
 
   private rebuildMarkerBucket(itemId: string): void {

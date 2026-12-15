@@ -1,7 +1,15 @@
 import type {
+  AppSettings,
+  BackupResult,
   BundleChild,
   ClipItem,
   CollectionNode,
+  ConflictResolution,
+  ConflictResolutionResult,
+  ExternalNoteChange,
+  IngestClipInput,
+  IngestClipResult,
+  ItemLinksData,
   ListEntry,
   ListQuery,
   Marker,
@@ -17,6 +25,7 @@ import type {
 export interface BackendPort {
   capabilities(): RuntimeCapabilities;
   listCollections(): Promise<readonly CollectionNode[]>;
+  createCollection(name: string, parentId?: string | null): Promise<CollectionNode>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
   queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
@@ -24,6 +33,11 @@ export interface BackendPort {
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
+  getItemLinks(itemId: string): Promise<ItemLinksData>;
+  addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
+  removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
+  updateItemUrl(itemId: string, url: string): Promise<ClipItem | null>;
+  ingestClip(input: IngestClipInput): Promise<IngestClipResult>;
   getBundleChildren(bundleId: string): Promise<readonly BundleChild[]>;
   reorderBundleChildren(
     bundleId: string,
@@ -40,9 +54,21 @@ export interface BackendPort {
   restoreItems(ids: readonly string[]): Promise<void>;
   purgeItems(ids: readonly string[]): Promise<void>;
   saveNote(itemId: string, markdown: string): Promise<void>;
+  checkExternalNoteChange(itemId: string, lastKnownHash: string): Promise<ExternalNoteChange>;
+  resolveNoteConflict(
+    itemId: string,
+    viewerNote: string,
+    resolution: ConflictResolution,
+  ): Promise<ConflictResolutionResult>;
   upsertMarker(marker: Marker): Promise<Marker>;
   deleteMarker(itemId: string, markerId: string): Promise<void>;
   replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
   exportPatch(): Promise<WebclipPatch>;
   applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
+  getAppSettings(): Promise<AppSettings>;
+  saveAppSettings(settings: AppSettings): Promise<AppSettings>;
+  exportBackup(): Promise<BackupResult>;
+  clearCache(): Promise<void>;
+  openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
+  revealInFileManager(itemId: string): Promise<string>;
 }

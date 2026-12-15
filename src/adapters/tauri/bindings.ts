@@ -1,8 +1,16 @@
 import { invoke } from '@tauri-apps/api/core';
 import {
+  type AppSettings,
+  type BackupResult,
   type BundleChild,
   type ClipItem,
   type CollectionNode,
+  type ConflictResolution,
+  type ConflictResolutionResult,
+  type ExternalNoteChange,
+  type IngestClipInput,
+  type IngestClipResult,
+  type ItemLinksData,
   type ListEntry,
   type ListQuery,
   type Marker,
@@ -13,7 +21,7 @@ import {
 } from '../../core/types/clip';
 
 /**
- * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + 2A + 2B).
+ * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + 2A + 2B + 3).
  *
  * Strategy (docs/exec-plans/active/00-master-development-plan.md):
  * - Mirrors `src-tauri/src/commands.rs` 1:1 (camelCase wire DTOs from `webclip-core::model`).
@@ -28,6 +36,7 @@ export type BundleChildDto = BundleChild;
 export interface TauriIpcBindings {
   ping(): Promise<string>;
   listCollections(): Promise<readonly CollectionNode[]>;
+  createCollection(name: string, parentId?: string | null): Promise<CollectionNode>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
   queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
@@ -35,6 +44,11 @@ export interface TauriIpcBindings {
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
+  getItemLinks(itemId: string): Promise<ItemLinksData>;
+  addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
+  removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
+  updateItemUrl(itemId: string, url: string): Promise<ClipItem | null>;
+  ingestClip(input: IngestClipInput): Promise<IngestClipResult>;
   getBundleChildren(bundleId: string): Promise<readonly BundleChild[]>;
   reorderBundleChildren(
     bundleId: string,
@@ -51,10 +65,22 @@ export interface TauriIpcBindings {
   restoreItems(ids: readonly string[]): Promise<void>;
   purgeItems(ids: readonly string[]): Promise<void>;
   saveNote(itemId: string, markdown: string): Promise<void>;
+  checkExternalNoteChange(itemId: string, lastKnownHash: string): Promise<ExternalNoteChange>;
+  resolveNoteConflict(
+    itemId: string,
+    viewerNote: string,
+    resolution: ConflictResolution,
+  ): Promise<ConflictResolutionResult>;
   upsertMarker(marker: Marker): Promise<Marker>;
   deleteMarker(itemId: string, markerId: string): Promise<void>;
   replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
   applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
+  getAppSettings(): Promise<AppSettings>;
+  saveAppSettings(settings: AppSettings): Promise<AppSettings>;
+  exportBackup(): Promise<BackupResult>;
+  clearCache(): Promise<void>;
+  openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
+  revealInFileManager(itemId: string): Promise<string>;
 }
 
 /** @deprecated Alias kept for backward compatibility with Phase 1A imports. */
@@ -89,6 +115,57 @@ function assertPatchReport(val: unknown): PatchApplyReport {
   return val as PatchApplyReport;
 }
 
+function assertItemLinks(val: unknown): ItemLinksData {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected ItemLinksData object');
+  }
+  const obj = val as Record<string, unknown>;
+  if (!Array.isArray(obj.outgoing) || !Array.isArray(obj.backlinks)) {
+    throw new Error('[IPC-CONTRACT] Malformed ItemLinksData payload');
+  }
+  return val as ItemLinksData;
+}
+
+function assertAppSettings(val: unknown): AppSettings {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected AppSettings object');
+  }
+  const obj = val as Record<string, unknown>;
+  if (typeof obj.theme !== 'string' || typeof obj.readingFontSize !== 'number') {
+    throw new Error('[IPC-CONTRACT] Malformed AppSettings payload');
+  }
+  return val as AppSettings;
+}
+
+function assertIngestResult(val: unknown): IngestClipResult {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected IngestClipResult object');
+  }
+  const obj = val as Record<string, unknown>;
+  if (typeof obj.status !== 'string' || !obj.item || typeof obj.item !== 'object') {
+    throw new Error('[IPC-CONTRACT] Malformed IngestClipResult payload');
+  }
+  return val as IngestClipResult;
+}
+
+function assertBackupResult(val: unknown): BackupResult {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected BackupResult object');
+  }
+  const obj = val as Record<string, unknown>;
+  if (typeof obj.destination !== 'string' || typeof obj.sizeBytes !== 'number') {
+    throw new Error('[IPC-CONTRACT] Malformed BackupResult payload');
+  }
+  return val as BackupResult;
+}
+
+function assertString(val: unknown, label: string): string {
+  if (typeof val !== 'string') {
+    throw new Error(`[IPC-CONTRACT] ${label} must return string`);
+  }
+  return val;
+}
+
 function normalizeMarker(val: unknown, label: string): Marker {
   if (!val || typeof val !== 'object') {
     throw new Error(`[IPC-CONTRACT] Expected Marker object for ${label}`);
@@ -111,15 +188,23 @@ function normalizeMarkers(val: unknown, label: string): readonly Marker[] {
 export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcBindings {
   return {
     async ping() {
-      const res = await invoker<unknown>('ping');
-      if (typeof res !== 'string') throw new Error('[IPC-CONTRACT] ping must return string');
-      return res;
+      return assertString(await invoker<unknown>('ping'), 'ping');
     },
     async listCollections() {
       return assertArray<CollectionNode>(
         await invoker<unknown>('list_collections'),
         'list_collections',
       );
+    },
+    async createCollection(name: string, parentId?: string | null) {
+      const res = await invoker<unknown>('create_collection', {
+        name,
+        ...(parentId !== undefined ? { parentId } : {}),
+      });
+      if (!res || typeof res !== 'object' || typeof (res as CollectionNode).id !== 'string') {
+        throw new Error('[IPC-CONTRACT] Malformed CollectionNode payload');
+      }
+      return res as CollectionNode;
     },
     async listKnownTags() {
       return assertArray<string>(await invoker<unknown>('list_known_tags'), 'list_known_tags');
@@ -140,18 +225,29 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     async getOriginalHtml(itemId: string) {
       const res = await invoker<unknown>('get_original_html', { itemId });
       if (res === null || res === undefined) return null;
-      if (typeof res !== 'string') {
-        throw new Error('[IPC-CONTRACT] get_original_html must return string | null');
-      }
-      return res;
+      return assertString(res, 'get_original_html');
     },
     async getMarkers(itemId: string) {
       return normalizeMarkers(await invoker<unknown>('get_markers', { itemId }), 'get_markers');
     },
     async getNote(itemId: string) {
-      const res = await invoker<unknown>('get_note', { itemId });
-      if (typeof res !== 'string') throw new Error('[IPC-CONTRACT] get_note must return string');
-      return res;
+      return assertString(await invoker<unknown>('get_note', { itemId }), 'get_note');
+    },
+    async getItemLinks(itemId: string) {
+      return assertItemLinks(await invoker<unknown>('get_item_links', { itemId }));
+    },
+    async addItemLink(sourceId: string, targetId: string) {
+      return assertItemLinks(await invoker<unknown>('add_item_link', { sourceId, targetId }));
+    },
+    async removeItemLink(sourceId: string, targetId: string) {
+      return assertItemLinks(await invoker<unknown>('remove_item_link', { sourceId, targetId }));
+    },
+    async updateItemUrl(itemId: string, url: string) {
+      const res = await invoker<ClipItem | null>('update_item_url', { itemId, url });
+      return res ?? null;
+    },
+    async ingestClip(input: IngestClipInput) {
+      return assertIngestResult(await invoker<unknown>('ingest_clip', { input }));
     },
     async getBundleChildren(bundleId: string) {
       return assertArray<BundleChild>(
@@ -204,6 +300,32 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     async saveNote(itemId: string, markdown: string) {
       await invoker<void>('save_note', { itemId, markdown });
     },
+    async checkExternalNoteChange(itemId: string, lastKnownHash: string) {
+      const res = await invoker<unknown>('check_external_note_change', { itemId, lastKnownHash });
+      if (
+        !res ||
+        typeof res !== 'object' ||
+        typeof (res as ExternalNoteChange).changed !== 'boolean'
+      ) {
+        throw new Error('[IPC-CONTRACT] Malformed ExternalNoteChange payload');
+      }
+      return res as ExternalNoteChange;
+    },
+    async resolveNoteConflict(itemId: string, viewerNote: string, resolution: ConflictResolution) {
+      const res = await invoker<unknown>('resolve_note_conflict', {
+        itemId,
+        viewerNote,
+        resolution,
+      });
+      if (
+        !res ||
+        typeof res !== 'object' ||
+        typeof (res as ConflictResolutionResult).conflictFile !== 'string'
+      ) {
+        throw new Error('[IPC-CONTRACT] Malformed ConflictResolutionResult payload');
+      }
+      return res as ConflictResolutionResult;
+    },
     async upsertMarker(marker: Marker) {
       const normalized: Marker = {
         ...marker,
@@ -229,6 +351,30 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     },
     async applyPatch(patch: WebclipPatch) {
       return assertPatchReport(await invoker<unknown>('apply_patch', { patch }));
+    },
+    async getAppSettings() {
+      return assertAppSettings(await invoker<unknown>('get_app_settings'));
+    },
+    async saveAppSettings(settings: AppSettings) {
+      return assertAppSettings(await invoker<unknown>('save_app_settings', { settings }));
+    },
+    async exportBackup() {
+      return assertBackupResult(await invoker<unknown>('export_backup'));
+    },
+    async clearCache() {
+      await invoker<void>('clear_cache');
+    },
+    async openInExternalEditor(itemId: string, kind: 'note' | 'quotation') {
+      return assertString(
+        await invoker<unknown>('open_in_external_editor', { itemId, kind }),
+        'open_in_external_editor',
+      );
+    },
+    async revealInFileManager(itemId: string) {
+      return assertString(
+        await invoker<unknown>('reveal_in_file_manager', { itemId }),
+        'reveal_in_file_manager',
+      );
     },
   };
 }

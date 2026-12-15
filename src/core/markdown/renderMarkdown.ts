@@ -1,10 +1,19 @@
-import { type Marker, normalizeMarkerColor } from '../types/clip';
+import { type BundleChild, type Marker, normalizeMarkerColor } from '../types/clip';
 import { type ObsidianCalloutKind, parseNoteBlocks } from './companion';
 
 export interface OutlineHeading {
   readonly id: string;
   readonly level: 1 | 2 | 3;
   readonly text: string;
+}
+
+export interface OutlineTreeNode {
+  readonly id: string;
+  readonly targetId: string;
+  readonly level: 1 | 2 | 3;
+  readonly text: string;
+  readonly bundleChildId?: string;
+  readonly children: readonly OutlineTreeNode[];
 }
 
 export interface RenderedTextSegment {
@@ -35,7 +44,11 @@ export type RenderedDocBlock =
 /**
  * Extracts deterministic H1 + H2/H3 outline entries for the Outline inspector tab (REQ-INSP-02).
  */
-export function extractMarkdownOutline(title: string, bodyMarkdown: string): OutlineHeading[] {
+export function extractMarkdownOutline(
+  title: string,
+  bodyMarkdown: string,
+  idPrefix = 'doc-h',
+): OutlineHeading[] {
   const out: OutlineHeading[] = [{ id: 'doc-h1', level: 1, text: title }];
   const blocks = parseNoteBlocks(bodyMarkdown);
   let headingIdx = 0;
@@ -43,7 +56,7 @@ export function extractMarkdownOutline(title: string, bodyMarkdown: string): Out
     if (block.kind === 'heading') {
       headingIdx += 1;
       out.push({
-        id: `doc-h-${headingIdx}`,
+        id: `${idPrefix}-${headingIdx}`,
         level: block.level,
         text: block.text,
       });
@@ -52,10 +65,96 @@ export function extractMarkdownOutline(title: string, bodyMarkdown: string): Out
   return out;
 }
 
+function nestBodyHeadings(
+  bodyMarkdown: string,
+  idPrefix: string,
+  bundleChildId?: string,
+): OutlineTreeNode[] {
+  const blocks = parseNoteBlocks(bodyMarkdown);
+  const top: {
+    id: string;
+    targetId: string;
+    level: 2 | 3;
+    text: string;
+    bundleChildId?: string;
+    children: OutlineTreeNode[];
+  }[] = [];
+  let headingIdx = 0;
+
+  for (const block of blocks) {
+    if (block.kind !== 'heading') continue;
+    headingIdx += 1;
+    const anchor = `${idPrefix}-${headingIdx}`;
+    const node = {
+      id: anchor,
+      targetId: anchor,
+      level: block.level,
+      text: block.text,
+      ...(bundleChildId ? { bundleChildId } : {}),
+      children: [] as OutlineTreeNode[],
+    };
+    if (block.level === 3 && top.length > 0 && top[top.length - 1]?.level === 2) {
+      top[top.length - 1]?.children.push(node);
+    } else {
+      top.push(node);
+    }
+  }
+
+  return top;
+}
+
+/**
+ * Builds the recursive outline tree for both single HTML/MD items (`<h1>` root -> `<h2>` -> `<h3>`)
+ * and Bundle parents (each child sheet as a collapsible parent node with its headings as children)
+ * per REQ-INSP-02.
+ */
+export function buildOutlineTree(
+  title: string,
+  bodyMarkdown: string,
+  bundleChildren?: readonly BundleChild[],
+): OutlineTreeNode[] {
+  if (bundleChildren && bundleChildren.length > 0) {
+    return bundleChildren.map((child, idx) => {
+      const prefix = `sheet-${child.id}-h`;
+      const parsedChildren = nestBodyHeadings(child.body || child.excerpt, prefix, child.id);
+      const fallbackChildren: OutlineTreeNode[] =
+        parsedChildren.length === 0 && child.headings.length > 0
+          ? child.headings.map((h, hIdx) => ({
+              id: `sheet-${child.id}-meta-${hIdx}`,
+              targetId: `sheet-${child.id}`,
+              level: 2,
+              text: h,
+              bundleChildId: child.id,
+              children: [],
+            }))
+          : parsedChildren;
+
+      return {
+        id: `outline-sheet-${child.id}`,
+        targetId: idx === 0 ? 'doc-h1' : `sheet-${child.id}`,
+        level: 1,
+        text: child.title,
+        bundleChildId: child.id,
+        children: fallbackChildren,
+      };
+    });
+  }
+
+  return [
+    {
+      id: 'outline-root',
+      targetId: 'doc-h1',
+      level: 1,
+      text: title,
+      children: nestBodyHeadings(bodyMarkdown, 'doc-h'),
+    },
+  ];
+}
+
 /**
  * Parses document Markdown into safe structured blocks with stable heading anchor IDs.
  */
-export function parseDocumentBlocks(bodyMarkdown: string): RenderedDocBlock[] {
+export function parseDocumentBlocks(bodyMarkdown: string, idPrefix = 'doc-h'): RenderedDocBlock[] {
   const blocks = parseNoteBlocks(bodyMarkdown);
   let headingIdx = 0;
   return blocks.map((block): RenderedDocBlock => {
@@ -63,7 +162,7 @@ export function parseDocumentBlocks(bodyMarkdown: string): RenderedDocBlock[] {
       headingIdx += 1;
       return {
         kind: 'heading',
-        id: `doc-h-${headingIdx}`,
+        id: `${idPrefix}-${headingIdx}`,
         level: block.level,
         text: block.text,
       };

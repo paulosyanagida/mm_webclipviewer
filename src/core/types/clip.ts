@@ -213,12 +213,93 @@ export interface PatchApplyReport {
   readonly conflicts: readonly PatchConflict[];
 }
 
+export interface ItemLinkRef {
+  readonly id: string;
+  readonly title: string;
+  readonly host: string;
+  readonly format: ClipFormat;
+}
+
+export interface ItemLinksData {
+  readonly outgoing: readonly ItemLinkRef[];
+  readonly backlinks: readonly ItemLinkRef[];
+}
+
+export type ReadingFontSize = 16 | 17 | 18;
+export type ReadingFontFamily = 'sans' | 'serif';
+
+export interface AppSettings {
+  readonly theme: ThemeMode;
+  readonly readingFontSize: ReadingFontSize;
+  readonly readingFontFamily: ReadingFontFamily;
+  readonly externalEditorCommand: string;
+  readonly watchDebounceMs: number;
+  readonly maxImportSizeMb: number;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  theme: 'Dark',
+  readingFontSize: 17,
+  readingFontFamily: 'sans',
+  externalEditorCommand: '',
+  watchDebounceMs: 300,
+  maxImportSizeMb: 100,
+};
+
+export type DuplicatePolicy = 'detect' | 'update' | 'create_new';
+
+export interface IngestClipInput {
+  readonly title: string;
+  readonly url: string;
+  readonly format: ClipFormat;
+  readonly collection?: string;
+  readonly tags?: readonly string[];
+  readonly body?: string;
+  readonly originalHtml?: string;
+  readonly excerpt?: string;
+  readonly sizeBytes?: number;
+  readonly fileName?: string;
+  readonly linkOnly?: boolean;
+  readonly failureReason?: string;
+  readonly duplicatePolicy?: DuplicatePolicy;
+}
+
+export interface IngestClipResult {
+  readonly status: 'created' | 'updated' | 'duplicate_found';
+  readonly item: ClipItem;
+  readonly canonicalUrl: string;
+  readonly warning?: string;
+}
+
+export interface ExternalNoteChange {
+  readonly itemId: string;
+  readonly diskNote: string;
+  readonly diskHash: string;
+  readonly changed: boolean;
+}
+
+export type ConflictResolution = 'keep_external' | 'keep_viewer';
+
+export interface ConflictResolutionResult {
+  readonly activeNote: string;
+  readonly activeHash: string;
+  readonly conflictFile: string;
+}
+
+export interface BackupResult {
+  readonly destination: string;
+  readonly sizeBytes: number;
+  readonly createdAt: string;
+  readonly snapshotJson?: string;
+}
+
 export interface PortableSnapshot {
   readonly schema: 1;
   readonly exportedAt: string;
   readonly collections: readonly CollectionNode[];
   readonly items: readonly ClipItem[];
   readonly bundleChildren?: Readonly<Record<string, readonly BundleChild[]>>;
+  readonly links?: readonly (readonly [string, string])[];
   readonly markers: readonly Marker[];
   readonly notes: Readonly<Record<string, string>>;
 }

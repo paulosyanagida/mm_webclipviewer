@@ -16,6 +16,7 @@ export interface NoteEditorProps {
   readonly itemId: string;
   readonly value: string;
   readonly onSave: (itemId: string, markdownText: string, options?: SaveNoteOptions) => void;
+  readonly onDraftChange?: (draft: string, isDirty: boolean) => void;
 }
 
 const CALLOUT_RE = /^>\s*\[!(NOTE|TIP|WARNING|CAUTION)\]/i;
@@ -159,10 +160,11 @@ const neutralTheme = EditorView.theme({
  * CodeMirror 6 Live-Preview Markdown canvas for `<file_stem>_note.md` (REQ-INSP-04, Phase 0.5 Spike 3).
  * Lossless Markdown source with live decorations for headings, lists, blockquotes, and Obsidian 4 callouts.
  */
-export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
+export function NoteEditor({ itemId, value, onSave, onDraftChange }: NoteEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const onSaveRef = useRef(onSave);
+  const onDraftChangeRef = useRef(onDraftChange);
   const itemIdRef = useRef(itemId);
   const initialValueRef = useRef(value);
   const lastCommittedRef = useRef(value);
@@ -170,6 +172,7 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
   const debounceRef = useRef<number | null>(null);
 
   onSaveRef.current = onSave;
+  onDraftChangeRef.current = onDraftChange;
   itemIdRef.current = itemId;
 
   useEffect(() => {
@@ -179,6 +182,7 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
     const initialDoc = initialValueRef.current;
     sessionStartRef.current = initialDoc;
     lastCommittedRef.current = initialDoc;
+    onDraftChangeRef.current?.(initialDoc, false);
 
     const flushSave = (recordUndo: boolean) => {
       if (debounceRef.current !== null) {
@@ -196,6 +200,7 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
           });
           sessionStartRef.current = current;
           lastCommittedRef.current = current;
+          onDraftChangeRef.current?.(current, false);
         }
       } else if (current !== lastCommittedRef.current) {
         lastCommittedRef.current = current;
@@ -218,6 +223,8 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
         }),
         EditorView.updateListener.of((update) => {
           if (!update.docChanged) return;
+          const draft = update.state.doc.toString();
+          onDraftChangeRef.current?.(draft, draft.trim() !== sessionStartRef.current.trim());
           if (update.view.composing) return;
           if (debounceRef.current !== null) {
             window.clearTimeout(debounceRef.current);
@@ -254,7 +261,7 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
     };
   }, []);
 
-  // Synchronize external updates (e.g. Undo `Z` or `メモをクリア`) without disrupting active edits
+  // Synchronize external updates (e.g. Undo `Z`, conflict resolution, or `メモをクリア`)
   useEffect(() => {
     const view = viewRef.current;
     if (!view) return;
@@ -265,6 +272,7 @@ export function NoteEditor({ itemId, value, onSave }: NoteEditorProps) {
       });
       lastCommittedRef.current = value;
       sessionStartRef.current = value;
+      onDraftChangeRef.current?.(value, false);
     }
   }, [value]);
 

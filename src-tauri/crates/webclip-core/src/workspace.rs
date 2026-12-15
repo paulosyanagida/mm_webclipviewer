@@ -8,12 +8,14 @@ use crate::companion::{
 };
 use crate::index::SearchIndex;
 use crate::model::{
-    BundleChild, ClipItem, CollectionNode, IndexDocument, ListEntry, ListQuery, Marker,
+    AppSettings, BackupResult, BundleChild, CatalogRecord, ClipItem, CollectionNode,
+    ConflictResolution, ConflictResolutionResult, DuplicatePolicy, ExternalNoteChange,
+    IndexDocument, IngestClipInput, IngestClipResult, ItemLinksData, ListEntry, ListQuery, Marker,
     MarkerColor, NavCounts,
 };
 use crate::patch::{PatchApplyReport, PatchConflict, WebclipPatch, hash_text_deterministic};
 use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
-use crate::state::StateStore;
+use crate::state::{StateStore, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
 
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
@@ -551,6 +553,392 @@ impl LibraryWorkspace {
         })
     }
 
+    pub fn create_collection(
+        &mut self,
+        name: &str,
+        parent_id: Option<&str>,
+        now_iso: &str,
+    ) -> CoreResult<CollectionNode> {
+        let slug = sanitize_slug(name);
+        let stamp = now_iso.replace(['-', ':', 'T', 'Z', '.'], "");
+        let suffix = &stamp[stamp.len().saturating_sub(6)..];
+        let id = format!("col-{slug}-{suffix}");
+        self.state.create_collection(&id, name, parent_id, now_iso)
+    }
+
+    pub fn get_item_links(&self, item_id: &str) -> CoreResult<ItemLinksData> {
+        self.state.get_item_links(item_id)
+    }
+
+    pub fn add_item_link(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        now_iso: &str,
+    ) -> CoreResult<ItemLinksData> {
+        self.state.add_item_link(source_id, target_id, now_iso)
+    }
+
+    pub fn remove_item_link(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+    ) -> CoreResult<ItemLinksData> {
+        self.state.remove_item_link(source_id, target_id)
+    }
+
+    pub fn update_item_url(
+        &mut self,
+        item_id: &str,
+        url: &str,
+        now_iso: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        let host = extract_host(url);
+        let updated = self.state.update_item_url(item_id, url, &host, now_iso)?;
+        if updated.is_some() {
+            self.sync_item_index(item_id)?;
+        }
+        Ok(updated)
+    }
+
+    /// Manual URL / local file ingest with ADR-07 duplicate URL detection & non-destructive update.
+    pub fn ingest_clip(
+        &mut self,
+        input: &IngestClipInput,
+        now_iso: &str,
+    ) -> CoreResult<IngestClipResult> {
+        let canonical = normalize_canonical_url(&input.url);
+        let settings = self.state.get_app_settings()?;
+        let max_bytes = u64::from(settings.max_import_size_mb) * 1024 * 1024;
+        let size_bytes = input.size_bytes.unwrap_or_else(|| {
+            input
+                .body
+                .as_deref()
+                .map_or(0, |b| b.len() as u64)
+                .max(input.original_html.as_deref().map_or(0, |h| h.len() as u64))
+        });
+
+        let mut warning = input.failure_reason.clone();
+        let link_only = input.link_only.unwrap_or(false) || size_bytes > max_bytes;
+        if size_bytes > max_bytes && warning.is_none() {
+            warning = Some(format!(
+                "ファイルサイズが上限（{} MB）を超えたためリンクのみ保存しました",
+                settings.max_import_size_mb
+            ));
+        }
+
+        if !canonical.is_empty()
+            && let Some(existing) = self.state.find_active_by_canonical_url(&canonical)?
+        {
+            match input.duplicate_policy {
+                DuplicatePolicy::Detect => {
+                    return Ok(IngestClipResult {
+                        status: "duplicate_found".into(),
+                        item: existing,
+                        canonical_url: canonical,
+                        warning,
+                    });
+                }
+                DuplicatePolicy::Update => {
+                    let body = input.body.as_deref().unwrap_or("");
+                    let excerpt = input
+                        .excerpt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| build_excerpt(body));
+                    if !link_only && !existing.path.is_empty() {
+                        let item_dir = self.safe_join(&existing.path)?;
+                        fs::create_dir_all(&item_dir)?;
+                        if !body.is_empty() {
+                            write_text_atomic(&item_dir.join("article.md"), body)?;
+                        }
+                        if let Some(ref html) = input.original_html
+                            && !html.is_empty()
+                        {
+                            write_text_atomic(&item_dir.join("original.html"), html)?;
+                        }
+                    }
+                    let next_title = if input.title.trim().is_empty() {
+                        existing.title.as_str()
+                    } else {
+                        input.title.trim()
+                    };
+                    let updated = self
+                        .state
+                        .update_item_content_projection(
+                            &existing.id,
+                            next_title,
+                            &excerpt,
+                            size_bytes,
+                            now_iso,
+                        )?
+                        .unwrap_or(existing);
+                    if let Some(ref tags) = input.tags {
+                        for tag in tags {
+                            self.state
+                                .bulk_add_tag(std::slice::from_ref(&updated.id), tag)?;
+                        }
+                    }
+                    self.sync_item_index(&updated.id)?;
+                    let refreshed = self.get_item(&updated.id)?.unwrap_or(updated);
+                    return Ok(IngestClipResult {
+                        status: "updated".into(),
+                        item: refreshed,
+                        canonical_url: canonical,
+                        warning,
+                    });
+                }
+                DuplicatePolicy::CreateNew => {}
+            }
+        }
+
+        let date_part = now_iso.get(..10).unwrap_or("2026-12-15");
+        let ymd: Vec<&str> = date_part.split('-').collect();
+        let (yyyy, mm, dd) = (
+            ymd.first().copied().unwrap_or("2026"),
+            ymd.get(1).copied().unwrap_or("12"),
+            ymd.get(2).copied().unwrap_or("15"),
+        );
+        let hhmm = now_iso.get(11..16).unwrap_or("00:00").replace(':', "");
+        let entropy = hash_text_deterministic(&format!("{now_iso}|{}|{}", input.url, input.title));
+        let suffix = &entropy[..4];
+        let id = format!("wc-{yyyy}{mm}{dd}-{hhmm}-{suffix}");
+        let slug = sanitize_slug(if input.title.trim().is_empty() {
+            "clip"
+        } else {
+            input.title.trim()
+        });
+        let rel_path = if link_only {
+            String::new()
+        } else {
+            format!("clips/{yyyy}/{mm}/{dd}/{id}-{slug}/")
+        };
+
+        let body = input.body.as_deref().unwrap_or("");
+        let excerpt = input
+            .excerpt
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| {
+                if let Some(ref reason) = warning {
+                    format!("リンクのみ保存（{reason}）")
+                } else {
+                    build_excerpt(body)
+                }
+            });
+
+        if !rel_path.is_empty() {
+            let item_dir = self.safe_join(&rel_path)?;
+            fs::create_dir_all(&item_dir)?;
+            if !body.is_empty() {
+                write_text_atomic(&item_dir.join("article.md"), body)?;
+            }
+            if let Some(ref html) = input.original_html
+                && !html.is_empty()
+            {
+                write_text_atomic(&item_dir.join("original.html"), html)?;
+            }
+        }
+
+        let title = if input.title.trim().is_empty() {
+            input.url.trim().to_string()
+        } else {
+            input.title.trim().to_string()
+        };
+        let host = extract_host(&input.url);
+        let rec = CatalogRecord {
+            schema: 1,
+            id: id.clone(),
+            title,
+            url: input.url.trim().to_string(),
+            host,
+            format: input.format,
+            path: rel_path,
+            file_stem: slug,
+            saved_at: now_iso.to_string(),
+            updated_at: now_iso.to_string(),
+            size_bytes,
+            excerpt,
+            cover_url: None,
+            cover_path: None,
+            link_only,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        };
+
+        let catalog_path = self.root.join("catalog.jsonl");
+        let mut records = if catalog_path.exists() {
+            read_catalog_jsonl(&catalog_path)?
+        } else {
+            Vec::new()
+        };
+        records.push(rec.clone());
+        write_catalog_jsonl_atomic(&catalog_path, &records)?;
+        self.state.project_catalog(&[rec])?;
+
+        if let Some(ref col) = input.collection
+            && !col.trim().is_empty()
+        {
+            self.move_items_to_collection(std::slice::from_ref(&id), col)?;
+        }
+        if let Some(ref tags) = input.tags {
+            for tag in tags {
+                self.state.bulk_add_tag(std::slice::from_ref(&id), tag)?;
+            }
+        }
+
+        self.sync_item_index(&id)?;
+        let created = self
+            .get_item(&id)?
+            .ok_or_else(|| CoreError::NotFound("failed to read ingested clip".into()))?;
+        Ok(IngestClipResult {
+            status: "created".into(),
+            item: created,
+            canonical_url: canonical,
+            warning,
+        })
+    }
+
+    /// Checks whether `<file_stem>_note.md` on disk changed externally relative to `last_known_hash` (ADR-09).
+    pub fn check_external_note_change(
+        &self,
+        item_id: &str,
+        last_known_hash: &str,
+    ) -> CoreResult<ExternalNoteChange> {
+        let disk_note = self.get_note(item_id)?;
+        let disk_hash = hash_text_deterministic(&disk_note);
+        let changed = !last_known_hash.is_empty() && disk_hash != last_known_hash;
+        Ok(ExternalNoteChange {
+            item_id: item_id.to_string(),
+            disk_note,
+            disk_hash,
+            changed,
+        })
+    }
+
+    /// Resolves an external editor vs Viewer note conflict non-destructively (ADR-09):
+    /// ALWAYS saves the losing side atomically to `<file_stem>_note.conflict-<ts>.md`.
+    pub fn resolve_note_conflict(
+        &mut self,
+        item_id: &str,
+        viewer_note: &str,
+        resolution: ConflictResolution,
+        now_iso: &str,
+    ) -> CoreResult<ConflictResolutionResult> {
+        let item = self
+            .state
+            .get_item_including_trashed(item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item not found: {item_id}")))?;
+        let external_note = self.get_note(item_id)?;
+        let cleaned_viewer = strip_note_disk_header(viewer_note);
+        let stamp = now_iso.replace([':', '.'], "-");
+        let stem = item
+            .file_stem
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.id);
+        let conflict_file = format!("{stem}_note.conflict-{stamp}.md");
+
+        let (winner, loser) = match resolution {
+            ConflictResolution::KeepExternal => (external_note.clone(), cleaned_viewer),
+            ConflictResolution::KeepViewer => (cleaned_viewer, external_note),
+        };
+
+        if let Some(note_path) = self.resolve_note_path(&item)? {
+            let conflict_path = note_path.with_file_name(&conflict_file);
+            let loser_disk = format_note_for_disk(&item.title, &loser);
+            write_text_atomic(&conflict_path, &loser_disk)?;
+        }
+
+        self.save_note(item_id, &winner)?;
+        let active_hash = hash_text_deterministic(&winner);
+        Ok(ConflictResolutionResult {
+            active_note: winner,
+            active_hash,
+            conflict_file,
+        })
+    }
+
+    pub fn get_app_settings(&self) -> CoreResult<AppSettings> {
+        self.state.get_app_settings()
+    }
+
+    pub fn save_app_settings(&mut self, settings: &AppSettings) -> CoreResult<AppSettings> {
+        self.state.save_app_settings(settings)
+    }
+
+    /// Creates a consistent SQLite `VACUUM INTO` snapshot inside `<root>/backups/` (REQ-NFR-02).
+    pub fn export_backup(&self, now_iso: &str) -> CoreResult<BackupResult> {
+        let stamp = now_iso.replace([':', '.'], "-");
+        let backups_dir = self.root.join("backups");
+        let dest = backups_dir.join(format!("state-{stamp}.db"));
+        self.state.backup_to(&dest)?;
+        let size_bytes = fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        Ok(BackupResult {
+            destination: dest.to_string_lossy().into_owned(),
+            size_bytes,
+            created_at: now_iso.to_string(),
+            snapshot_json: None,
+        })
+    }
+
+    /// Clears disposable `cache/` directory safely without touching SSOT assets (REQ-MGMT-03).
+    pub fn clear_cache(&mut self) -> CoreResult<()> {
+        let cache_dir = self.safe_join("cache")?;
+        if cache_dir.exists() {
+            let canon_root = fs::canonicalize(&self.root)?;
+            let canon_cache = fs::canonicalize(&cache_dir)?;
+            if canon_cache.starts_with(&canon_root) && canon_cache != canon_root {
+                fs::remove_dir_all(&canon_cache)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensures companion `_note.md` or `_quotation.md` exists and returns its safe absolute path.
+    pub fn ensure_companion_file(&self, item_id: &str, kind: &str) -> CoreResult<PathBuf> {
+        let item = self
+            .state
+            .get_item_including_trashed(item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item not found: {item_id}")))?;
+        let path_opt = if kind == "quotation" {
+            self.resolve_quotation_path(&item)?
+        } else {
+            self.resolve_note_path(&item)?
+        };
+        let path = path_opt.ok_or_else(|| CoreError::PathTraversal {
+            path: item.path.clone(),
+        })?;
+        if !path.exists() {
+            let initial = if kind == "quotation" {
+                format!("# {}_quotation\n\n", item.title)
+            } else {
+                format_note_for_disk(&item.title, "")
+            };
+            write_text_atomic(&path, &initial)?;
+        }
+        Ok(path)
+    }
+
+    /// Resolves the clip directory or companion note directory safely within workspace root for Finder reveal.
+    pub fn resolve_reveal_path(&self, item_id: &str) -> CoreResult<PathBuf> {
+        let item = self
+            .state
+            .get_item_including_trashed(item_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("item not found: {item_id}")))?;
+        if !item.path.is_empty() {
+            let dir = self.safe_join(&item.path)?;
+            if dir.exists() {
+                return Ok(dir);
+            }
+        }
+        Ok(self.root.clone())
+    }
+
     /// Atomically saves `<file_stem>_note.md`, updates `state.db.items.has_note`, and refreshes `index.db`.
     pub fn save_note(&mut self, item_id: &str, body_markdown: &str) -> CoreResult<()> {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
@@ -773,6 +1161,57 @@ fn mime_type_for_path(path: &Path) -> &'static str {
         Some("woff") => "font/woff",
         Some("pdf") => "application/pdf",
         _ => "application/octet-stream",
+    }
+}
+
+fn extract_host(raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return String::new();
+    };
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase()
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        "clip".into()
+    } else {
+        trimmed
+    }
+}
+
+fn build_excerpt(body: &str) -> String {
+    let plain = body
+        .replace(['#', '*', '`', '>'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = plain.chars();
+    let head: String = chars.by_ref().take(140).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }
 
@@ -1343,5 +1782,189 @@ mod tests {
             .expect("reorder");
         assert_eq!(reordered[0].id, reversed_ids[0]);
         assert_eq!(reordered[1].id, reversed_ids[1]);
+    }
+
+    #[test]
+    fn handles_phase3_links_url_edit_ingest_duplicates_external_conflict_settings_and_backup_in_tempdir()
+     {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        // 1. Create custom collection & ingest 2 clips
+        let col = ws
+            .create_collection("設計ノート", None, "2026-12-15T10:00:00Z")
+            .expect("create collection");
+        assert_eq!(col.name, "設計ノート");
+
+        let first = ws
+            .ingest_clip(
+                &IngestClipInput {
+                    title: "Rust Async Patterns".into(),
+                    url: "https://Example.TEST/async/#section".into(),
+                    format: ClipFormat::Html,
+                    collection: Some("設計ノート".into()),
+                    tags: Some(vec!["rust".into()]),
+                    body: Some("## Tokio\n非同期ランタイムの設計メモ。".into()),
+                    original_html: Some("<article><h1>Rust Async Patterns</h1></article>".into()),
+                    excerpt: None,
+                    size_bytes: None,
+                    file_name: None,
+                    link_only: None,
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::Detect,
+                },
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("ingest first");
+        assert_eq!(first.status, "created");
+        assert_eq!(first.canonical_url, "https://example.test/async");
+
+        // Save companion note & marker on first item before testing duplicate update
+        ws.save_note(&first.item.id, "初期メモ本文")
+            .expect("save note");
+
+        // 2. Duplicate URL detection -> returns duplicate_found without mutating
+        let dup = ws
+            .ingest_clip(
+                &IngestClipInput {
+                    title: "Updated Async Patterns".into(),
+                    url: "https://example.test:443/async/".into(),
+                    format: ClipFormat::Html,
+                    collection: None,
+                    tags: Some(vec!["async".into()]),
+                    body: Some("## Updated Body".into()),
+                    original_html: None,
+                    excerpt: None,
+                    size_bytes: None,
+                    file_name: None,
+                    link_only: None,
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::Detect,
+                },
+                "2026-12-15T10:02:00Z",
+            )
+            .expect("detect dup");
+        assert_eq!(dup.status, "duplicate_found");
+        assert_eq!(dup.item.id, first.item.id);
+
+        // Duplicate Update preserves existing note while updating body & tags
+        let updated = ws
+            .ingest_clip(
+                &IngestClipInput {
+                    title: "Updated Async Patterns".into(),
+                    url: "https://example.test/async".into(),
+                    format: ClipFormat::Html,
+                    collection: None,
+                    tags: Some(vec!["async".into()]),
+                    body: Some("## Updated Body".into()),
+                    original_html: None,
+                    excerpt: None,
+                    size_bytes: None,
+                    file_name: None,
+                    link_only: None,
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::Update,
+                },
+                "2026-12-15T10:03:00Z",
+            )
+            .expect("update dup");
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.item.title, "Updated Async Patterns");
+        assert!(updated.item.tags.contains(&"async".to_string()));
+        assert_eq!(ws.get_note(&first.item.id).expect("note"), "初期メモ本文");
+
+        // 3. Ingest second clip, add link -> verify outgoing & backlinks -> remove link
+        let second = ws
+            .ingest_clip(
+                &IngestClipInput {
+                    title: "SQLite WAL Notes".into(),
+                    url: "https://sqlite.org/wal.html".into(),
+                    format: ClipFormat::Html,
+                    collection: None,
+                    tags: None,
+                    body: Some("WAL mode details".into()),
+                    original_html: None,
+                    excerpt: None,
+                    size_bytes: None,
+                    file_name: None,
+                    link_only: None,
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::Detect,
+                },
+                "2026-12-15T10:04:00Z",
+            )
+            .expect("ingest second");
+        let links_first = ws
+            .add_item_link(&first.item.id, &second.item.id, "2026-12-15T10:05:00Z")
+            .expect("add link");
+        assert_eq!(links_first.outgoing.len(), 1);
+        assert_eq!(links_first.outgoing[0].id, second.item.id);
+        let links_second = ws.get_item_links(&second.item.id).expect("backlinks");
+        assert_eq!(links_second.backlinks.len(), 1);
+        assert_eq!(links_second.backlinks[0].id, first.item.id);
+
+        // 4. Inline URL edit updates canonical URL & host
+        let edited = ws
+            .update_item_url(
+                &second.item.id,
+                "https://docs.sqlite.example/wal",
+                "2026-12-15T10:06:00Z",
+            )
+            .expect("url edit")
+            .expect("some item");
+        assert_eq!(edited.host, "docs.sqlite.example");
+
+        // 5. External editor change detection & ADR-09 non-destructive conflict resolution
+        let base_hash = hash_text_deterministic("初期メモ本文");
+        let note_file = ws
+            .ensure_companion_file(&first.item.id, "note")
+            .expect("companion path");
+        write_text_atomic(
+            &note_file,
+            &format_note_for_disk(&updated.item.title, "外部エディターで編集した内容"),
+        )
+        .expect("simulate external edit");
+
+        let change = ws
+            .check_external_note_change(&first.item.id, &base_hash)
+            .expect("check ext");
+        assert!(change.changed);
+        assert_eq!(change.disk_note, "外部エディターで編集した内容");
+
+        let resolved = ws
+            .resolve_note_conflict(
+                &first.item.id,
+                "Viewer で編集中だった内容",
+                ConflictResolution::KeepViewer,
+                "2026-12-15T10:07:00Z",
+            )
+            .expect("resolve conflict");
+        assert_eq!(resolved.active_note, "Viewer で編集中だった内容");
+        let backup_path = note_file.with_file_name(&resolved.conflict_file);
+        assert!(backup_path.exists());
+        assert!(
+            fs::read_to_string(&backup_path)
+                .expect("read conflict backup")
+                .contains("外部エディターで編集した内容")
+        );
+
+        // 6. Settings persistence + VACUUM INTO backup
+        let saved_settings = ws
+            .save_app_settings(&AppSettings {
+                theme: "Light".into(),
+                reading_font_size: 18,
+                reading_font_family: "serif".into(),
+                external_editor_command: "mm_editor".into(),
+                watch_debounce_ms: 300,
+                max_import_size_mb: 100,
+            })
+            .expect("save settings");
+        assert_eq!(ws.get_app_settings().expect("get settings"), saved_settings);
+
+        let backup = ws
+            .export_backup("2026-12-15T10:08:00Z")
+            .expect("export backup");
+        assert!(Path::new(&backup.destination).exists());
+        assert!(backup.size_bytes > 0);
     }
 }

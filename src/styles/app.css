@@ -898,12 +898,16 @@ button {
 }
 
 .vw-doc-article {
-  max-width: calc(var(--typescale-reading-body-size, 16px) * 40);
+  max-width: calc(var(--reading-size, var(--typescale-reading-body-size, 17px)) * 40);
   margin: 0 auto;
   padding: 28px 24px 64px;
-  font-size: var(--typescale-reading-body-size, 16px);
+  font-size: var(--reading-size, var(--typescale-reading-body-size, 17px));
   line-height: 1.75;
   color: var(--text-secondary);
+}
+
+[data-reading-font="serif"] .vw-doc-article {
+  font-family: var(--font-serif);
 }
 
 .vw-doc-article h1 {
@@ -2450,6 +2454,536 @@ dialog.vw-alert-dialog::backdrop {
   margin: 0;
   padding-left: 18px;
   color: var(--status-warning);
+}
+
+/* Phase 3: LeftNav Collection Creation, 5-Tab Inspector Upgrades, ADR-09 Conflict, Settings & Import */
+.vw-nav-heading-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+
+.vw-nav-heading-row .vw-nav-heading {
+  flex: 1;
+}
+
+.vw-nav-add-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-grid;
+  place-items: center;
+  opacity: 0.35;
+}
+
+.vw-nav-add-btn:focus-visible,
+.vw-nav-add-btn:hover,
+.vw-nav-heading-row:hover .vw-nav-add-btn {
+  opacity: 1;
+  background: var(--state-hover-on-base);
+  color: var(--text-primary);
+}
+
+.vw-nav-create-form {
+  padding: 4px 6px 6px;
+}
+
+.vw-inline-input,
+.vw-select {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-field);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-input-num {
+  width: 110px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.vw-info-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 12px;
+}
+
+.vw-info-field-label {
+  font-size: var(--typescale-ui-panel-heading-size, 10px);
+  font-weight: 700;
+  color: var(--text-faint);
+}
+
+.vw-info-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  border-radius: var(--radius-full, 999px);
+  background: var(--chip-adaptive);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-caption-size, 12px);
+}
+
+.vw-tag-del,
+.vw-link-del {
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-full, 999px);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-grid;
+  place-items: center;
+  opacity: 0.45;
+}
+
+.vw-tag-del:hover,
+.vw-tag-del:focus-visible,
+.vw-link-del:hover,
+.vw-link-del:focus-visible {
+  opacity: 1;
+  background: transparent;
+  color: var(--text-primary);
+}
+
+/* REQ-INSP-01: 24x24px circular dashed `+` button */
+.vw-tag-add-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px dashed var(--border-control);
+  border-radius: var(--radius-full, 999px);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-grid;
+  place-items: center;
+}
+
+.vw-tag-add-btn:hover {
+  border-color: var(--text-primary);
+  color: var(--text-primary);
+  background: var(--state-hover-on-base);
+}
+
+.vw-inline-combo {
+  margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vw-combo-list {
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-3);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vw-combo-item {
+  width: 100%;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+}
+
+.vw-combo-item:hover {
+  background: var(--state-hover-on-elevated);
+}
+
+.vw-combo-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-combo-sub {
+  flex: none;
+  font-size: var(--typescale-ui-badge-size, 10px);
+  color: var(--text-faint);
+}
+
+.vw-info-dt {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vw-info-url-row,
+.vw-info-path-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* REQ-INSP-02: Recursive Outline rows & independent chevrons */
+.vw-toc-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.vw-toc-chevron {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-faint);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+.vw-toc-chevron:hover {
+  background: var(--state-hover-on-base);
+  color: var(--text-primary);
+}
+
+.vw-toc-spacer {
+  width: 20px;
+  flex: none;
+}
+
+/* REQ-INSP-05: Links & Backlinks */
+.vw-links-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.vw-links-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vw-link-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: var(--radius);
+}
+
+.vw-link-row:hover {
+  background: var(--state-hover-on-base);
+}
+
+.vw-link-nav {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 6px;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  text-align: left;
+}
+
+.vw-link-title {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-link-host {
+  font-size: var(--typescale-ui-badge-size, 10px);
+  color: var(--text-faint);
+}
+
+/* ADR-09 / ADR-07 Conflict & Warning Banner */
+.vw-conflict-banner {
+  margin: 8px 10px 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-medium, 6px);
+  border: 1px solid var(--status-warning);
+  background: var(--state-bg-warning);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vw-patch-body .vw-conflict-banner {
+  margin: 0;
+}
+
+.vw-conflict-title {
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  font-weight: 700;
+  color: var(--status-warning);
+}
+
+.vw-conflict-desc {
+  margin: 0;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.vw-conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* REQ-MGMT-03: 5-Category Settings Modal */
+.vw-settings-dialog {
+  position: relative;
+  z-index: 1;
+  width: min(640px, calc(100vw - 32px));
+  max-height: calc(100vh - 64px);
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-overlay, 12px);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-5);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.vw-settings-layout {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  min-height: 340px;
+  max-height: calc(100vh - 120px);
+}
+
+.vw-settings-nav {
+  padding: 10px 8px;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.vw-settings-tab {
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  text-align: left;
+}
+
+.vw-settings-tab:hover {
+  background: var(--state-hover-on-raised);
+  color: var(--text-primary);
+}
+
+.vw-settings-tab[aria-selected="true"] {
+  background: var(--state-selected);
+  color: var(--text-selected);
+  font-weight: 600;
+}
+
+.vw-settings-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vw-settings-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.vw-settings-row,
+.vw-settings-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vw-settings-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vw-settings-label {
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.vw-settings-desc {
+  margin: 0;
+  font-size: var(--typescale-ui-caption-size, 12px);
+  line-height: 1.5;
+  color: var(--text-muted);
+}
+
+.vw-settings-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.vw-settings-inline .vw-inline-input {
+  flex: 1;
+  min-width: 160px;
+}
+
+.vw-seg-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  width: fit-content;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-base);
+}
+
+.vw-seg-btn {
+  height: 26px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-seg-btn:hover {
+  color: var(--text-primary);
+}
+
+.vw-seg-btn[aria-pressed="true"],
+.vw-seg-btn[aria-selected="true"] {
+  background: var(--state-selected);
+  color: var(--text-selected);
+  font-weight: 600;
+}
+
+.vw-btn-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vw-settings-feedback {
+  display: block;
+  padding: 6px 10px;
+  border-radius: var(--radius);
+  background: var(--state-bg-info);
+  color: var(--status-info);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+/* Import Dialog & Global File Drop Overlay */
+.vw-dropzone {
+  padding: 16px;
+  border: 1px dashed var(--border-control);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-base);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.vw-dropzone.is-drag-over {
+  border-color: var(--border-focus);
+  background: var(--state-bg-info);
+}
+
+.vw-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.vw-form-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.vw-form-row-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+.vw-check-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.vw-drop-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: var(--layer-toast, 50);
+  background: var(--surface-scrim);
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+
+.vw-drop-overlay-card {
+  padding: 20px 28px;
+  border-radius: var(--radius-overlay, 12px);
+  border: 2px dashed var(--border-focus);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-size, 13px);
+  font-weight: 600;
+  box-shadow: var(--elevation-5);
 }
 
 /* Compact & Touch Responsive Rules (REQ-SHELL-05b) */

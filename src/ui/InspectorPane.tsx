@@ -3,16 +3,37 @@ import {
   serializeQuotationMarkdown,
   stripQuotationMetaForClipboard,
 } from '../core/markdown/companion';
-import { extractMarkdownOutline } from '../core/markdown/renderMarkdown';
+import { buildOutlineTree, type OutlineTreeNode } from '../core/markdown/renderMarkdown';
+import { normalizeSearchText } from '../core/query/search';
 import {
+  type BundleChild,
   type ClipItem,
+  type CollectionNode,
+  type ConflictResolution,
   type InspectorTab,
+  type ItemLinksData,
+  type ListEntry,
   MARKER_COLORS,
   type Marker,
   type MarkerColor,
+  type RuntimeCapabilities,
 } from '../core/types/clip';
-import type { CreateMarkerInput, SaveNoteOptions } from '../state/useViewerController';
-import { CloseIcon, ExternalLinkIcon, MoreHorizontalIcon, PlusIcon } from './icons';
+import type {
+  CreateMarkerInput,
+  ExternalNoteConflict,
+  SaveNoteOptions,
+} from '../state/useViewerController';
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  CloseIcon,
+  ExternalLinkIcon,
+  FolderIcon,
+  InfoIcon,
+  LinkIcon,
+  MoreHorizontalIcon,
+  PlusIcon,
+} from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { NoteEditor } from './NoteEditor';
 
@@ -27,12 +48,41 @@ const FORMAT_LABELS: Readonly<Record<ClipItem['format'], string>> = {
   bundle: 'バンドル',
 };
 
+interface FlatCollectionOption {
+  readonly id: string;
+  readonly name: string;
+  readonly label: string;
+}
+
+function flattenCollections(nodes: readonly CollectionNode[], prefix = ''): FlatCollectionOption[] {
+  const out: FlatCollectionOption[] = [];
+  for (const node of nodes) {
+    out.push({
+      id: node.id,
+      name: node.name,
+      label: prefix ? `${prefix}${node.name}` : node.name,
+    });
+    if (node.children.length > 0) {
+      out.push(...flattenCollections(node.children, `${prefix}└ `));
+    }
+  }
+  return out;
+}
+
 export interface InspectorPaneProps {
   readonly tab: InspectorTab;
   readonly item: ClipItem;
+  readonly collections: readonly CollectionNode[];
+  readonly knownTags: readonly string[];
+  readonly allEntries: readonly ListEntry[];
+  readonly bundleChildren: readonly BundleChild[];
   readonly markers: readonly Marker[];
   readonly note: string;
+  readonly links: ItemLinksData;
+  readonly externalNoteConflict: ExternalNoteConflict | null;
+  readonly capabilities: RuntimeCapabilities | null;
   readonly focusedMarkerId: string | null;
+  readonly focusTagInputSeq: number;
   readonly onClose: () => void;
   readonly onCreateMarker: (input: CreateMarkerInput) => Promise<Marker | null>;
   readonly onUpdateMarkerColor: (
@@ -44,6 +94,22 @@ export interface InspectorPaneProps {
   readonly onDeleteMarker: (itemId: string, markerId: string) => Promise<void>;
   readonly onDeleteAllMarkers: (itemId: string) => Promise<void>;
   readonly onSaveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => void;
+  readonly onMoveCollection: (itemId: string, collectionName: string) => Promise<void>;
+  readonly onAddTag: (itemId: string, tag: string) => Promise<void>;
+  readonly onRemoveTag: (itemId: string, tag: string) => Promise<void>;
+  readonly onUpdateUrl: (itemId: string, nextUrl: string) => Promise<void>;
+  readonly onAddLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly onRemoveLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly onSelectItem: (itemId: string) => void;
+  readonly onSelectBundleChild: (childId: string) => void;
+  readonly onCheckExternalNoteChange: (
+    itemId: string,
+    viewerDraft: string,
+    isDirty: boolean,
+  ) => Promise<void>;
+  readonly onResolveExternalConflict: (resolution: ConflictResolution) => Promise<void>;
+  readonly onOpenExternalEditor: (itemId: string, kind: 'note' | 'quotation') => Promise<void>;
+  readonly onRevealInFinder: (itemId: string) => Promise<void>;
   readonly onCopyText: (text: string, label: string) => void;
 }
 
@@ -183,18 +249,30 @@ function QuoteCard({
 }
 
 /**
- * Nested 5-tab Right Inspector (REQ-INSP-01..05, ADR-01/02):
+ * Nested 5-tab Right Inspector (REQ-INSP-01..05, ADR-01/02/09):
+ * - Info: Collection dropdown, unified Tag chips + 24x24 dashed `+` combobox, inline URL editor,
+ *   Editor-style icon-only left-aligned metadata, Finder reveal (zero redundant Title/Delete).
+ * - Outline: Common recursive tree (`.vw-toc-tree` + 0.5px `.vw-indent-guides` + independent chevrons)
+ *   for both single HTML/MD and Bundle parents.
  * - Quotes (`引用 N`): 32px surface/raised header + full surface/base canvas, 12-color palette,
- *   restored inline quote notes, hover/keyboard `+` manual inserter, instant `Z` Undo.
- * - Note (`メモ`): 32px surface/raised header + full-height CodeMirror 6 Live-Preview Markdown canvas.
- * - Info / Outline / Links: clean baseline views ready for Phase 3 advanced editing.
+ *   restored inline quote notes, hover/keyboard `+` manual inserter, external editor & Finder actions.
+ * - Note (`メモ`): 32px surface/raised header + ADR-09 external conflict banner + CodeMirror 6 canvas.
+ * - Links: `リンク N` (`+` searchable combobox + hover-transparent `×`) & `バックリンク N` (zero `なし`).
  */
 export function InspectorPane({
   tab,
   item,
+  collections,
+  knownTags,
+  allEntries,
+  bundleChildren,
   markers,
   note,
+  links,
+  externalNoteConflict,
+  capabilities,
   focusedMarkerId,
+  focusTagInputSeq,
   onClose,
   onCreateMarker,
   onUpdateMarkerColor,
@@ -202,6 +280,18 @@ export function InspectorPane({
   onDeleteMarker,
   onDeleteAllMarkers,
   onSaveNote,
+  onMoveCollection,
+  onAddTag,
+  onRemoveTag,
+  onUpdateUrl,
+  onAddLink,
+  onRemoveLink,
+  onSelectItem,
+  onSelectBundleChild,
+  onCheckExternalNoteChange,
+  onResolveExternalConflict,
+  onOpenExternalEditor,
+  onRevealInFinder,
   onCopyText,
 }: InspectorPaneProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -209,7 +299,29 @@ export function InspectorPane({
   const [draftQuote, setDraftQuote] = useState('');
   const [draftColor, setDraftColor] = useState<MarkerColor>('yellow');
   const [draftShowAllColors, setDraftShowAllColors] = useState(false);
+
+  // Info tab inline editing state (REQ-INSP-01)
+  const [tagPickerOpen, setTagPickerOpen] = useState(() => tab === 'info' && focusTagInputSeq > 0);
+  const [tagQuery, setTagQuery] = useState('');
+  const [editingUrl, setEditingUrl] = useState(false);
+  const [urlDraft, setUrlDraft] = useState(item.url);
+
+  // Outline tab collapse state (REQ-INSP-02)
+  const [collapsedOutlineIds, setCollapsedOutlineIds] = useState<Readonly<Record<string, boolean>>>(
+    {},
+  );
+
+  // Links tab combobox state (REQ-INSP-05)
+  const [linkPickerOpen, setLinkPickerOpen] = useState(false);
+  const [linkQuery, setLinkQuery] = useState('');
+
+  // Live Note editor draft tracking for ADR-09 external conflict detection
+  const liveNoteDraftRef = useRef({ draft: note, isDirty: false });
   const menuRef = useRef<HTMLDivElement>(null);
+  const tagInputRef = useRef<HTMLInputElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const linkInputRef = useRef<HTMLInputElement>(null);
+
   const panelKey = `${tab}:${item.id}`;
   const prevPanelKeyRef = useRef(panelKey);
   if (prevPanelKeyRef.current !== panelKey) {
@@ -217,7 +329,64 @@ export function InspectorPane({
     if (menuOpen) setMenuOpen(false);
     if (insertAt !== null) setInsertAt(null);
     if (draftQuote) setDraftQuote('');
+    if (editingUrl) setEditingUrl(false);
+    if (linkPickerOpen) setLinkPickerOpen(false);
+    if (linkQuery) setLinkQuery('');
+    if (tagPickerOpen && tab !== 'info') setTagPickerOpen(false);
   }
+
+  useEffect(() => {
+    setUrlDraft(item.url);
+  }, [item.url]);
+
+  useEffect(() => {
+    liveNoteDraftRef.current = { draft: note, isDirty: false };
+  }, [note]);
+
+  // Open & focus tag combobox when `t` shortcut triggers `focusTagInputSeq`
+  const prevFocusTagSeqRef = useRef(0);
+  useEffect(() => {
+    if (focusTagInputSeq !== prevFocusTagSeqRef.current && tab === 'info') {
+      prevFocusTagSeqRef.current = focusTagInputSeq;
+      setTagPickerOpen(true);
+      window.setTimeout(() => tagInputRef.current?.focus(), 0);
+    }
+  }, [focusTagInputSeq, tab]);
+
+  useEffect(() => {
+    if (tagPickerOpen) {
+      window.setTimeout(() => tagInputRef.current?.focus(), 0);
+    }
+  }, [tagPickerOpen]);
+
+  useEffect(() => {
+    if (editingUrl) {
+      window.setTimeout(() => {
+        urlInputRef.current?.focus();
+        urlInputRef.current?.select();
+      }, 0);
+    }
+  }, [editingUrl]);
+
+  useEffect(() => {
+    if (linkPickerOpen) {
+      window.setTimeout(() => linkInputRef.current?.focus(), 0);
+    }
+  }, [linkPickerOpen]);
+
+  // Check for external _note.md changes when returning focus to the app while Note tab is active (ADR-09)
+  useEffect(() => {
+    if (tab !== 'note') return;
+    const onFocus = () => {
+      void onCheckExternalNoteChange(
+        item.id,
+        liveNoteDraftRef.current.draft,
+        liveNoteDraftRef.current.isDirty,
+      );
+    };
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [item.id, onCheckExternalNoteChange, tab]);
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -237,10 +406,38 @@ export function InspectorPane({
     };
   }, [menuOpen]);
 
-  const outline = useMemo(
-    () => extractMarkdownOutline(item.title, item.body),
-    [item.body, item.title],
+  const flatCollections = useMemo(() => flattenCollections(collections), [collections]);
+
+  const outlineTree = useMemo(
+    () =>
+      buildOutlineTree(
+        item.title,
+        item.body,
+        item.format === 'bundle' ? bundleChildren : undefined,
+      ),
+    [bundleChildren, item.body, item.format, item.title],
   );
+
+  const tagSuggestions = useMemo(() => {
+    const existing = new Set(item.tags);
+    const norm = normalizeSearchText(tagQuery.trim().replace(/^#/, ''));
+    return knownTags
+      .filter((t) => !existing.has(t))
+      .filter((t) => !norm || normalizeSearchText(t).includes(norm))
+      .slice(0, 8);
+  }, [item.tags, knownTags, tagQuery]);
+
+  const linkCandidates = useMemo(() => {
+    const excluded = new Set<string>([item.id, ...links.outgoing.map((r) => r.id)]);
+    const norm = normalizeSearchText(linkQuery.trim());
+    return allEntries
+      .filter((entry) => !excluded.has(entry.item.id) && !entry.item.trashedAt)
+      .filter(
+        (entry) =>
+          !norm || normalizeSearchText(`${entry.item.title} ${entry.item.host}`).includes(norm),
+      )
+      .slice(0, 10);
+  }, [allEntries, item.id, linkQuery, links.outgoing]);
 
   const openInserterAt = (index: number) => {
     setInsertAt(index);
@@ -272,6 +469,75 @@ export function InspectorPane({
       manual: true,
     });
   };
+
+  const commitTag = async (raw: string) => {
+    const cleaned = raw.trim().replace(/^#/, '');
+    if (!cleaned) return;
+    setTagQuery('');
+    setTagPickerOpen(false);
+    await onAddTag(item.id, cleaned);
+  };
+
+  const commitUrl = async () => {
+    const trimmed = urlDraft.trim();
+    setEditingUrl(false);
+    if (!trimmed || trimmed === item.url) {
+      setUrlDraft(item.url);
+      return;
+    }
+    await onUpdateUrl(item.id, trimmed);
+  };
+
+  const toggleOutlineCollapse = (nodeId: string) => {
+    setCollapsedOutlineIds((prev) => ({ ...prev, [nodeId]: !prev[nodeId] }));
+  };
+
+  const jumpToOutlineNode = (node: OutlineTreeNode) => {
+    if (node.bundleChildId) {
+      onSelectBundleChild(node.bundleChildId);
+    }
+    window.setTimeout(() => {
+      const target = document.getElementById(node.targetId);
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    }, 0);
+  };
+
+  const renderOutlineNodes = (nodes: readonly OutlineTreeNode[]) =>
+    nodes.map((node) => {
+      const hasChildren = node.children.length > 0;
+      const isExpanded = !collapsedOutlineIds[node.id];
+      return (
+        <Fragment key={node.id}>
+          <div className={`vw-toc-row is-l${node.level}`}>
+            {hasChildren ? (
+              <button
+                type="button"
+                className="vw-toc-chevron"
+                aria-expanded={isExpanded}
+                aria-label={`${node.text}を${isExpanded ? '折りたたむ' : '展開'}`}
+                onClick={() => toggleOutlineCollapse(node.id)}
+              >
+                {isExpanded ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
+              </button>
+            ) : (
+              <span className="vw-toc-spacer" aria-hidden="true" />
+            )}
+            <button
+              type="button"
+              className={`vw-toc-item is-l${node.level}`}
+              onClick={() => jumpToOutlineNode(node)}
+            >
+              {node.text}
+            </button>
+          </div>
+          {hasChildren && isExpanded && (
+            <div className="vw-indent-guides">{renderOutlineNodes(node.children)}</div>
+          )}
+        </Fragment>
+      );
+    });
 
   const renderManualInserter = (slotIndex: number) => {
     if (insertAt === slotIndex) {
@@ -365,6 +631,14 @@ export function InspectorPane({
             ? 'アウトライン'
             : 'リンク';
 
+  const activeConflict =
+    externalNoteConflict && externalNoteConflict.itemId === item.id ? externalNoteConflict : null;
+  const cleanedTagQuery = tagQuery.trim().replace(/^#/, '');
+  const canCreateTag =
+    cleanedTagQuery.length > 0 &&
+    !item.tags.includes(cleanedTagQuery) &&
+    !knownTags.includes(cleanedTagQuery);
+
   return (
     <aside className="vw-pane vw-insp-pane" aria-label={`インスペクター: ${headerTitle}`}>
       {/* 32px fixed surface/raised header band (REQ-INSP-03a / REQ-INSP-04) */}
@@ -397,6 +671,19 @@ export function InspectorPane({
                 >
                   <span>手動引用を追加</span>
                 </button>
+                {capabilities?.canOpenExternalEditor && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vw-menu-row"
+                    onClick={() => {
+                      void onOpenExternalEditor(item.id, 'quotation');
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <span>エディターで開く</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -411,6 +698,19 @@ export function InspectorPane({
                 >
                   <span>Markdown をコピー</span>
                 </button>
+                {capabilities?.canRevealInFileManager && item.path && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vw-menu-row"
+                    onClick={() => {
+                      void onRevealInFinder(item.id);
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <span>Finder で表示</span>
+                  </button>
+                )}
                 {markers.length > 0 && (
                   <>
                     <hr className="vw-menu-sep" />
@@ -431,6 +731,19 @@ export function InspectorPane({
             )}
             {menuOpen && tab === 'note' && (
               <div className="vw-menu" role="menu" aria-label="メモメニュー">
+                {capabilities?.canOpenExternalEditor && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vw-menu-row"
+                    onClick={() => {
+                      void onOpenExternalEditor(item.id, 'note');
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <span>エディターで開く</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   role="menuitem"
@@ -441,6 +754,34 @@ export function InspectorPane({
                   }}
                 >
                   <span>Markdown をコピー</span>
+                </button>
+                {capabilities?.canRevealInFileManager && item.path && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="vw-menu-row"
+                    onClick={() => {
+                      void onRevealInFinder(item.id);
+                      setMenuOpen(false);
+                    }}
+                  >
+                    <span>Finder で表示</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="vw-menu-row"
+                  onClick={() => {
+                    void onCheckExternalNoteChange(
+                      item.id,
+                      liveNoteDraftRef.current.draft,
+                      liveNoteDraftRef.current.isDirty,
+                    );
+                    setMenuOpen(false);
+                  }}
+                >
+                  <span>外部変更を確認</span>
                 </button>
                 {note.trim().length > 0 && (
                   <>
@@ -473,7 +814,7 @@ export function InspectorPane({
         </button>
       </div>
 
-      {/* Tab Body — clean surface/base canvas */}
+      {/* Quotes Tab */}
       {tab === 'quotes' && (
         <div className="vw-scroll vw-insp-canvas">
           {renderManualInserter(0)}
@@ -494,104 +835,379 @@ export function InspectorPane({
         </div>
       )}
 
+      {/* Note Tab + ADR-09 External Conflict Protection Banner */}
       {tab === 'note' && (
         <div className="vw-insp-note-wrap">
-          <NoteEditor key={item.id} itemId={item.id} value={note} onSave={onSaveNote} />
+          {activeConflict && (
+            <div className="vw-conflict-banner" role="alert">
+              <div className="vw-conflict-title">外部エディターでメモが更新されました</div>
+              <p className="vw-conflict-desc">
+                どちらを残しても、もう一方は <code>_note.conflict-*.md</code> へ安全に退避します。
+              </p>
+              <div className="vw-conflict-actions">
+                <button
+                  type="button"
+                  className="vw-btn"
+                  onClick={() => void onResolveExternalConflict('keep_external')}
+                >
+                  外部再読込（Viewer 側を退避）
+                </button>
+                <button
+                  type="button"
+                  className="vw-btn"
+                  onClick={() => void onResolveExternalConflict('keep_viewer')}
+                >
+                  Viewer で上書き（外部側を退避）
+                </button>
+              </div>
+            </div>
+          )}
+          <NoteEditor
+            key={item.id}
+            itemId={item.id}
+            value={note}
+            onSave={onSaveNote}
+            onDraftChange={(draft, isDirty) => {
+              liveNoteDraftRef.current = { draft, isDirty };
+            }}
+          />
         </div>
       )}
 
+      {/* Info Tab (REQ-INSP-01): Collection dropdown, unified tags, inline URL, left-aligned metadata */}
       {tab === 'info' && (
         <div className="vw-scroll vw-insp-info">
+          <div className="vw-info-sec">
+            <label className="vw-info-field-label" htmlFor="vw-info-col-select">
+              コレクション
+            </label>
+            <select
+              id="vw-info-col-select"
+              aria-label="コレクション"
+              className="vw-select"
+              value={item.collection}
+              onChange={(e) => void onMoveCollection(item.id, e.target.value)}
+            >
+              {!flatCollections.some((c) => c.name === item.collection) && (
+                <option value={item.collection}>{item.collection}</option>
+              )}
+              {flatCollections.map((col) => (
+                <option key={col.id} value={col.name}>
+                  {col.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="vw-info-sec">
+            <span className="vw-info-field-label">タグ</span>
+            <div className="vw-info-tags">
+              {item.tags.map((tag) => (
+                <span key={tag} className="vw-info-tag">
+                  <span>#{tag}</span>
+                  <button
+                    type="button"
+                    className="vw-tag-del"
+                    aria-label={`#${tag} を削除`}
+                    onClick={() => void onRemoveTag(item.id, tag)}
+                  >
+                    <CloseIcon size={9} />
+                  </button>
+                </span>
+              ))}
+              <button
+                type="button"
+                className="vw-tag-add-btn"
+                aria-label="タグを追加"
+                aria-expanded={tagPickerOpen}
+                title="タグを追加（t）"
+                onClick={() => setTagPickerOpen((v) => !v)}
+              >
+                <PlusIcon size={11} />
+              </button>
+            </div>
+            {tagPickerOpen && (
+              <div className="vw-inline-combo">
+                <input
+                  ref={tagInputRef}
+                  type="text"
+                  className="vw-inline-input"
+                  aria-label="タグを検索または作成"
+                  placeholder="タグ名を入力して Enter…"
+                  value={tagQuery}
+                  onChange={(e) => setTagQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const first = cleanedTagQuery || tagSuggestions[0];
+                      if (first) void commitTag(first);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setTagPickerOpen(false);
+                      setTagQuery('');
+                    }
+                  }}
+                />
+                {(tagSuggestions.length > 0 || canCreateTag) && (
+                  <div className="vw-combo-list" role="listbox" aria-label="タグ候補">
+                    {canCreateTag && (
+                      <button
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        className="vw-combo-item"
+                        onClick={() => void commitTag(cleanedTagQuery)}
+                      >
+                        「#{cleanedTagQuery}」を新規作成
+                      </button>
+                    )}
+                    {tagSuggestions.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        className="vw-combo-item"
+                        onClick={() => void commitTag(tag)}
+                      >
+                        #{tag}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          <hr className="vw-menu-sep" />
+
+          {/* Editor-style icon-only left-aligned metadata (no redundant Title or Delete) */}
           <dl className="vw-info-dl">
             <div className="vw-info-row">
-              <dt>コレクション</dt>
-              <dd>{item.collection}</dd>
-            </div>
-            <div className="vw-info-row">
-              <dt>タグ</dt>
-              <dd className="vw-info-tags">
-                {item.tags.map((tag) => (
-                  <span key={tag} className="vw-chip">
-                    #{tag}
-                  </span>
-                ))}
-              </dd>
-            </div>
-            <div className="vw-info-row">
-              <dt>URL</dt>
+              <dt className="vw-info-dt">
+                <LinkIcon size={11} />
+                <span>URL</span>
+              </dt>
               <dd className="vw-info-url">
-                {/^https?:\/\//i.test(item.url) ? (
-                  <a href={item.url} target="_blank" rel="noopener noreferrer">
-                    <span>{item.url}</span>
-                    <ExternalLinkIcon size={11} />
-                  </a>
+                {editingUrl ? (
+                  <input
+                    ref={urlInputRef}
+                    type="url"
+                    className="vw-inline-input"
+                    aria-label="URL を編集"
+                    value={urlDraft}
+                    onChange={(e) => setUrlDraft(e.target.value)}
+                    onBlur={() => void commitUrl()}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        void commitUrl();
+                      } else if (e.key === 'Escape') {
+                        e.preventDefault();
+                        setUrlDraft(item.url);
+                        setEditingUrl(false);
+                      }
+                    }}
+                  />
                 ) : (
-                  <span>{item.url}</span>
+                  <div className="vw-info-url-row">
+                    {/^https?:\/\//i.test(item.url) ? (
+                      <a href={item.url} target="_blank" rel="noopener noreferrer">
+                        <span>{item.url}</span>
+                        <ExternalLinkIcon size={11} />
+                      </a>
+                    ) : (
+                      <span>{item.url || '—'}</span>
+                    )}
+                    <button
+                      type="button"
+                      className="vw-qcard-mini-btn"
+                      aria-label="URL を編集"
+                      onClick={() => {
+                        setUrlDraft(item.url);
+                        setEditingUrl(true);
+                      }}
+                    >
+                      編集
+                    </button>
+                  </div>
                 )}
               </dd>
             </div>
             <div className="vw-info-row">
-              <dt>形式</dt>
-              <dd>{FORMAT_LABELS[item.format]}</dd>
+              <dt className="vw-info-dt">
+                <InfoIcon size={11} />
+                <span>形式</span>
+              </dt>
+              <dd>
+                {FORMAT_LABELS[item.format]}
+                {item.linkOnly ? '（リンクのみ）' : ''}
+              </dd>
             </div>
             {item.dimensions && (
               <div className="vw-info-row">
-                <dt>解像度</dt>
+                <dt className="vw-info-dt">解像度</dt>
                 <dd className="vw-mono">{item.dimensions}</dd>
               </div>
             )}
             <div className="vw-info-row">
-              <dt>保存日</dt>
+              <dt className="vw-info-dt">保存日</dt>
               <dd className="vw-mono">{item.saved}</dd>
             </div>
             <div className="vw-info-row">
-              <dt>更新日</dt>
+              <dt className="vw-info-dt">更新日</dt>
               <dd className="vw-mono">{item.updated}</dd>
             </div>
             <div className="vw-info-row">
-              <dt>サイズ</dt>
+              <dt className="vw-info-dt">サイズ</dt>
               <dd className="vw-mono">{item.size}</dd>
             </div>
             {item.path && (
               <div className="vw-info-row">
-                <dt>パス</dt>
-                <dd className="vw-mono vw-info-path">{item.path}</dd>
+                <dt className="vw-info-dt">
+                  <FolderIcon size={11} />
+                  <span>パス</span>
+                </dt>
+                <dd className="vw-info-path-row">
+                  <span className="vw-mono vw-info-path">{item.path}</span>
+                  {capabilities?.canRevealInFileManager && (
+                    <button
+                      type="button"
+                      className="vw-qcard-mini-btn"
+                      onClick={() => void onRevealInFinder(item.id)}
+                    >
+                      Finder で表示
+                    </button>
+                  )}
+                </dd>
               </div>
             )}
           </dl>
         </div>
       )}
 
+      {/* Outline Tab (REQ-INSP-02): Common recursive tree with 0.5px indent guides & independent chevrons */}
       {tab === 'outline' && (
         <div className="vw-scroll vw-insp-outline">
-          <div className="vw-toc-tree">
-            {outline.map((heading) => (
-              <button
-                key={heading.id}
-                type="button"
-                className={`vw-toc-item is-l${heading.level}`}
-                onClick={() => {
-                  const target = document.getElementById(heading.id);
-                  if (target && typeof target.scrollIntoView === 'function') {
-                    target.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                  }
-                }}
-              >
-                {heading.text}
-              </button>
-            ))}
+          <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン">
+            {renderOutlineNodes(outlineTree)}
           </div>
         </div>
       )}
 
+      {/* Links & Backlinks Tab (REQ-INSP-05): always show 0 counts, zero `なし` placeholders */}
       {tab === 'links' && (
         <div className="vw-scroll vw-insp-info">
-          <div className="vw-links-sec">
-            <div className="vw-links-head">リンク 0</div>
-          </div>
-          <div className="vw-links-sec">
-            <div className="vw-links-head">バックリンク 0</div>
-          </div>
+          <section className="vw-links-sec" aria-label="リンク">
+            <div className="vw-links-head-row">
+              <span className="vw-links-head">リンク {links.outgoing.length}</span>
+              <button
+                type="button"
+                className="vw-ib"
+                aria-label="リンクを追加"
+                aria-expanded={linkPickerOpen}
+                onClick={() => setLinkPickerOpen((v) => !v)}
+              >
+                <PlusIcon size={12} />
+              </button>
+            </div>
+
+            {linkPickerOpen && (
+              <div className="vw-inline-combo">
+                <input
+                  ref={linkInputRef}
+                  type="text"
+                  className="vw-inline-input"
+                  aria-label="リンク先を検索"
+                  placeholder="記事タイトル・ホストで検索…"
+                  value={linkQuery}
+                  onChange={(e) => setLinkQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') {
+                      e.preventDefault();
+                      setLinkPickerOpen(false);
+                      setLinkQuery('');
+                    } else if (e.key === 'Enter' && linkCandidates[0]) {
+                      e.preventDefault();
+                      const chosen = linkCandidates[0];
+                      setLinkPickerOpen(false);
+                      setLinkQuery('');
+                      void onAddLink(item.id, chosen.item.id);
+                    }
+                  }}
+                />
+                {linkCandidates.length > 0 && (
+                  <div className="vw-combo-list" role="listbox" aria-label="リンク先候補">
+                    {linkCandidates.map((entry) => (
+                      <button
+                        key={entry.item.id}
+                        type="button"
+                        role="option"
+                        aria-selected={false}
+                        className="vw-combo-item"
+                        onClick={() => {
+                          setLinkPickerOpen(false);
+                          setLinkQuery('');
+                          void onAddLink(item.id, entry.item.id);
+                        }}
+                      >
+                        <span className="vw-combo-title">{entry.item.title}</span>
+                        {entry.item.host && <span className="vw-combo-sub">{entry.item.host}</span>}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {links.outgoing.length > 0 && (
+              <ul className="vw-links-list">
+                {links.outgoing.map((ref) => (
+                  <li key={ref.id} className="vw-link-row">
+                    <button
+                      type="button"
+                      className="vw-link-nav"
+                      onClick={() => onSelectItem(ref.id)}
+                    >
+                      <span className="vw-link-title">{ref.title}</span>
+                      {ref.host && <span className="vw-link-host">{ref.host}</span>}
+                    </button>
+                    <button
+                      type="button"
+                      className="vw-link-del"
+                      aria-label={`${ref.title} のリンクを解除`}
+                      title="リンクを解除（Z で元に戻す）"
+                      onClick={() => void onRemoveLink(item.id, ref.id)}
+                    >
+                      <CloseIcon size={10} />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="vw-links-sec" aria-label="バックリンク">
+            <div className="vw-links-head-row">
+              <span className="vw-links-head">バックリンク {links.backlinks.length}</span>
+            </div>
+            {links.backlinks.length > 0 && (
+              <ul className="vw-links-list">
+                {links.backlinks.map((ref) => (
+                  <li key={ref.id} className="vw-link-row">
+                    <button
+                      type="button"
+                      className="vw-link-nav"
+                      onClick={() => onSelectItem(ref.id)}
+                    >
+                      <span className="vw-link-title">{ref.title}</span>
+                      {ref.host && <span className="vw-link-host">{ref.host}</span>}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
         </div>
       )}
     </aside>

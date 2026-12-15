@@ -79,6 +79,7 @@ export interface DocViewerPaneProps {
   readonly onCreateMarkerFromSelection: (quote: string, color: MarkerColor) => void;
   readonly onUndo: () => void;
   readonly onCopyUrl: (url: string) => void;
+  readonly onRevealInFinder?: (itemId: string) => void;
 }
 
 interface SelectionPopover {
@@ -254,6 +255,7 @@ export function DocViewerPane({
   onCreateMarkerFromSelection,
   onUndo,
   onCopyUrl,
+  onRevealInFinder,
 }: DocViewerPaneProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
@@ -314,7 +316,7 @@ export function DocViewerPane({
       isBundle
         ? bundleChildren.map((child) => ({
             child,
-            blocks: parseDocumentBlocks(child.body || child.excerpt),
+            blocks: parseDocumentBlocks(child.body || child.excerpt, `sheet-${child.id}-h`),
           }))
         : [],
     [bundleChildren, isBundle],
@@ -839,6 +841,19 @@ export function DocViewerPane({
                   >
                     <span>URL をコピー</span>
                   </button>
+                  {capabilities?.canRevealInFileManager && item.path && onRevealInFinder && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="vw-menu-row"
+                      onClick={() => {
+                        onRevealInFinder(item.id);
+                        setMoreOpen(false);
+                      }}
+                    >
+                      <span>Finder で表示</span>
+                    </button>
+                  )}
                   <hr className="vw-menu-sep" />
                   {item.trashedAt ? (
                     <>

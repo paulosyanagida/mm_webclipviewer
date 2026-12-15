@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createBackend } from '../adapters/runtime';
-import { parseWebclipPatch } from '../core/patch/patchMerge';
+import { hashTextDeterministic, parseWebclipPatch } from '../core/patch/patchMerge';
 import type { BackendPort } from '../core/ports/backend';
 import { parseSearchQuery, removeSearchOperatorToken } from '../core/query/search';
 import {
+  type AppSettings,
+  type BackupResult,
   type BundleChild,
   type ClipFormat,
   type ClipItem,
   type CollectionNode,
+  type ConflictResolution,
+  DEFAULT_APP_SETTINGS,
   type DocViewMode,
+  type IngestClipInput,
+  type IngestClipResult,
   type InspectorTab,
+  type ItemLinksData,
   type ListEntry,
   type ListViewMode,
   type Marker,
@@ -109,12 +116,19 @@ export interface SaveNoteOptions {
   readonly previousNote?: string;
 }
 
+export interface ExternalNoteConflict {
+  readonly itemId: string;
+  readonly externalNote: string;
+  readonly viewerDraft: string;
+}
+
 export interface ViewerState {
   readonly ready: boolean;
   readonly isLoading: boolean;
   readonly errorMessage: string | null;
   readonly capabilities: RuntimeCapabilities | null;
   readonly theme: ThemeMode;
+  readonly settings: AppSettings;
   readonly leftStage: LeftStage;
   readonly navDrawerOpen: boolean;
   readonly mobilePane: 'list' | 'doc';
@@ -127,11 +141,14 @@ export interface ViewerState {
   readonly viewMode: ListViewMode;
   readonly docViewMode: DocViewMode;
   readonly inspectorTab: InspectorTab | null;
+  readonly focusTagInputSeq: number;
   readonly imageZoom: number;
   readonly filterFormats: readonly ClipFormat[];
   readonly filterTags: readonly string[];
   readonly filterColors: readonly MarkerColor[];
   readonly paletteOpen: boolean;
+  readonly settingsOpen: boolean;
+  readonly importDialogOpen: boolean;
   readonly collections: readonly CollectionNode[];
   readonly knownTags: readonly string[];
   readonly navCounts: NavCounts | null;
@@ -139,6 +156,9 @@ export interface ViewerState {
   readonly selectedId: string | null;
   readonly selectedMarkers: readonly Marker[];
   readonly selectedNote: string;
+  readonly selectedNoteBaseHash: string;
+  readonly externalNoteConflict: ExternalNoteConflict | null;
+  readonly selectedLinks: ItemLinksData;
   readonly selectedOriginalHtml: string | null;
   readonly focusedMarkerId: string | null;
   readonly expandedBundleIds: readonly string[];
@@ -148,6 +168,7 @@ export interface ViewerState {
   readonly purgeDialogItems: readonly ClipItem[] | null;
   readonly patchDialogOpen: boolean;
   readonly lastPatchReport: PatchApplyReport | null;
+  readonly lastBackup: BackupResult | null;
   readonly undoCount: number;
   readonly statusAnnouncement: string;
 }
@@ -162,7 +183,11 @@ export interface ViewerActions {
   readonly resetPaneWidths: () => void;
   readonly toggleTheme: () => void;
   readonly setTheme: (theme: ThemeMode) => void;
+  readonly updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  readonly setSettingsOpen: (open: boolean) => void;
+  readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
+  readonly createCollection: (name: string, parentId?: string | null) => Promise<void>;
   readonly setSearchInput: (value: string, isComposing?: boolean) => void;
   readonly commitSearch: (value: string) => void;
   readonly removeSearchChip: (chipToken: string) => void;
@@ -173,6 +198,7 @@ export interface ViewerActions {
   readonly setDocViewMode: (mode: DocViewMode) => void;
   readonly toggleInspectorTab: (tab: InspectorTab) => void;
   readonly setInspectorTab: (tab: InspectorTab | null) => void;
+  readonly openInfoTagFocus: () => void;
   readonly adjustImageZoom: (delta: number) => void;
   readonly resetImageZoom: () => void;
   readonly focusMarker: (markerId: string | null) => void;
@@ -199,6 +225,13 @@ export interface ViewerActions {
   readonly bulkAddTag: (tag: string) => Promise<void>;
   readonly bulkMoveCollection: (collectionNameOrId: string) => Promise<void>;
   readonly bulkToggleRead: () => Promise<void>;
+  readonly addItemTag: (itemId: string, tag: string) => Promise<void>;
+  readonly removeItemTag: (itemId: string, tag: string) => Promise<void>;
+  readonly moveItemCollection: (itemId: string, collectionNameOrId: string) => Promise<void>;
+  readonly updateItemUrl: (itemId: string, nextUrl: string) => Promise<void>;
+  readonly addItemLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly removeItemLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly ingestClip: (input: IngestClipInput) => Promise<IngestClipResult | null>;
   readonly trashItems: (ids: readonly string[]) => Promise<void>;
   readonly restoreItems: (ids: readonly string[]) => Promise<void>;
   readonly requestPurgeItems: (ids: readonly string[]) => void;
@@ -219,6 +252,17 @@ export interface ViewerActions {
   readonly deleteMarker: (itemId: string, markerId: string) => Promise<void>;
   readonly deleteAllMarkers: (itemId: string) => Promise<void>;
   readonly saveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => Promise<void>;
+  readonly checkExternalNoteChange: (
+    itemId: string,
+    viewerDraft: string,
+    isDirty: boolean,
+  ) => Promise<void>;
+  readonly resolveExternalConflict: (resolution: ConflictResolution) => Promise<void>;
+  readonly dismissExternalConflict: () => void;
+  readonly exportBackup: () => Promise<BackupResult | null>;
+  readonly clearCache: () => Promise<void>;
+  readonly openExternalEditor: (itemId: string, kind: 'note' | 'quotation') => Promise<void>;
+  readonly revealInFinder: (itemId: string) => Promise<void>;
   readonly undo: () => Promise<void>;
   readonly clearUndoHistory: () => void;
   readonly announce: (message: string) => void;
@@ -234,7 +278,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   actions: ViewerActions;
 } {
   const [backend, setBackend] = useState<BackendPort | null>(injectedBackend ?? null);
-  const [theme, setTheme] = useState<ThemeMode>('Dark');
+  const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [leftStage, setLeftStage] = useState<LeftStage>(2);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'list' | 'doc'>('list');
@@ -246,11 +290,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [viewMode, setViewMode] = useState<ListViewMode>('list');
   const [docViewMode, setDocViewModeState] = useState<DocViewMode>('md');
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
+  const [focusTagInputSeq, setFocusTagInputSeq] = useState(0);
   const [imageZoom, setImageZoom] = useState(100);
   const [filterFormats, setFilterFormats] = useState<readonly ClipFormat[]>([]);
   const [filterTags, setFilterTags] = useState<readonly string[]>([]);
   const [filterColors, setFilterColors] = useState<readonly MarkerColor[]>([]);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
   const [collections, setCollections] = useState<readonly CollectionNode[]>([]);
   const [knownTags, setKnownTags] = useState<readonly string[]>([]);
   const [navCounts, setNavCounts] = useState<NavCounts | null>(null);
@@ -258,6 +305,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedMarkers, setSelectedMarkers] = useState<readonly Marker[]>([]);
   const [selectedNote, setSelectedNote] = useState('');
+  const [selectedNoteBaseHash, setSelectedNoteBaseHash] = useState(() => hashTextDeterministic(''));
+  const [externalNoteConflict, setExternalNoteConflict] = useState<ExternalNoteConflict | null>(
+    null,
+  );
+  const [selectedLinks, setSelectedLinks] = useState<ItemLinksData>({
+    outgoing: [],
+    backlinks: [],
+  });
   const [selectedOriginalHtml, setSelectedOriginalHtml] = useState<string | null>(null);
   const [focusedMarkerId, setFocusedMarkerId] = useState<string | null>(null);
   const [expandedBundleIds, setExpandedBundleIds] = useState<readonly string[]>([]);
@@ -269,6 +324,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [purgeDialogItems, setPurgeDialogItems] = useState<readonly ClipItem[] | null>(null);
   const [patchDialogOpen, setPatchDialogOpen] = useState(false);
   const [lastPatchReport, setLastPatchReport] = useState<PatchApplyReport | null>(null);
+  const [lastBackup, setLastBackup] = useState<BackupResult | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [undoCount, setUndoCount] = useState(0);
@@ -276,11 +332,19 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const requestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const selectedIdRef = useRef<string | null>(null);
+  const selectedNoteBaseHashRef = useRef<string>(hashTextDeterministic(''));
+  const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const lastCheckedIdRef = useRef<string | null>(null);
+
+  const theme = settings.theme;
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
   }, [selectedId]);
+
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
 
   useEffect(() => {
     if (injectedBackend) {
@@ -296,9 +360,29 @@ export function useViewerController(injectedBackend?: BackendPort): {
     };
   }, [injectedBackend]);
 
+  // Load persisted AppSettings when backend initializes
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    if (!backend) return;
+    let active = true;
+    void backend
+      .getAppSettings()
+      .then((loaded) => {
+        if (active) setSettings(loaded);
+      })
+      .catch(() => {
+        // Fallback safely to DEFAULT_APP_SETTINGS
+      });
+    return () => {
+      active = false;
+    };
+  }, [backend]);
+
+  // Apply theme, reading font size (16/17/18px), and font family (sans/serif) to document root
+  useEffect(() => {
+    document.documentElement.dataset.theme = settings.theme;
+    document.documentElement.style.setProperty('--reading-size', `${settings.readingFontSize}px`);
+    document.documentElement.dataset.readingFont = settings.readingFontFamily;
+  }, [settings.readingFontFamily, settings.readingFontSize, settings.theme]);
 
   useEffect(() => {
     saveStoredPaneWidths(paneWidths);
@@ -379,15 +463,20 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
       if (!backend) return;
-      const [mks, note, html, children] = await Promise.all([
+      const [mks, note, html, children, links] = await Promise.all([
         backend.getMarkers(itemId),
         backend.getNote(itemId),
         backend.getOriginalHtml(itemId),
         backend.getBundleChildren(itemId),
+        backend.getItemLinks(itemId),
       ]);
       if (selectedIdRef.current !== itemId) return;
+      const noteHash = hashTextDeterministic(note);
+      selectedNoteBaseHashRef.current = noteHash;
       setSelectedMarkers(mks);
       setSelectedNote(note);
+      setSelectedNoteBaseHash(noteHash);
+      setSelectedLinks(links);
       setSelectedOriginalHtml(html);
       if (children.length > 0) {
         setBundleChildrenById((prev) => ({ ...prev, [itemId]: children }));
@@ -403,8 +492,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   useEffect(() => {
     if (!backend || !selectedId) {
+      const emptyHash = hashTextDeterministic('');
+      selectedNoteBaseHashRef.current = emptyHash;
       setSelectedMarkers([]);
       setSelectedNote('');
+      setSelectedNoteBaseHash(emptyHash);
+      setExternalNoteConflict(null);
+      setSelectedLinks({ outgoing: [], backlinks: [] });
       setSelectedOriginalHtml(null);
       setActiveBundleChildId(null);
       setFocusedMarkerId(null);
@@ -412,17 +506,23 @@ export function useViewerController(injectedBackend?: BackendPort): {
     }
     let active = true;
     setFocusedMarkerId(null);
+    setExternalNoteConflict(null);
     setImageZoom(100);
     void Promise.all([
       backend.getMarkers(selectedId),
       backend.getNote(selectedId),
       backend.getOriginalHtml(selectedId),
       backend.getBundleChildren(selectedId),
+      backend.getItemLinks(selectedId),
     ])
-      .then(([mks, note, html, children]) => {
+      .then(([mks, note, html, children, links]) => {
         if (!active) return;
+        const noteHash = hashTextDeterministic(note);
+        selectedNoteBaseHashRef.current = noteHash;
         setSelectedMarkers(mks);
         setSelectedNote(note);
+        setSelectedNoteBaseHash(noteHash);
+        setSelectedLinks(links);
         setSelectedOriginalHtml(html);
         if (children.length > 0) {
           setBundleChildrenById((prev) => ({ ...prev, [selectedId]: children }));
@@ -435,8 +535,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
       })
       .catch(() => {
         if (!active) return;
+        const emptyHash = hashTextDeterministic('');
+        selectedNoteBaseHashRef.current = emptyHash;
         setSelectedMarkers([]);
         setSelectedNote('');
+        setSelectedNoteBaseHash(emptyHash);
+        setSelectedLinks({ outgoing: [], backlinks: [] });
         setSelectedOriginalHtml(null);
         setActiveBundleChildId(null);
       });
@@ -480,9 +584,31 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setPaneWidths({ nav: PANE_BOUNDS.nav.default, list: PANE_BOUNDS.list.default });
   }, []);
 
+  const updateSettings = useCallback(
+    async (patch: Partial<AppSettings>) => {
+      const next: AppSettings = { ...settingsRef.current, ...patch };
+      settingsRef.current = next;
+      setSettings(next);
+      if (backend) {
+        const saved = await backend.saveAppSettings(next);
+        settingsRef.current = saved;
+        setSettings(saved);
+      }
+    },
+    [backend],
+  );
+
+  const setTheme = useCallback(
+    (nextTheme: ThemeMode) => {
+      void updateSettings({ theme: nextTheme });
+    },
+    [updateSettings],
+  );
+
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === 'Dark' ? 'Light' : 'Dark'));
-  }, []);
+    const nextTheme: ThemeMode = settingsRef.current.theme === 'Dark' ? 'Light' : 'Dark';
+    void updateSettings({ theme: nextTheme });
+  }, [updateSettings]);
 
   const setNav = useCallback((nextNav: NavFilter) => {
     setNavState(nextNav);
@@ -491,6 +617,18 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setCheckedIds([]);
     lastCheckedIdRef.current = null;
   }, []);
+
+  const createCollection = useCallback(
+    async (name: string, parentId?: string | null) => {
+      if (!backend) return;
+      const trimmed = name.trim();
+      if (!trimmed) return;
+      const created = await backend.createCollection(trimmed, parentId ?? null);
+      await refreshList();
+      setStatusAnnouncement(`コレクションを作成しました: ${created.name}`);
+    },
+    [backend, refreshList],
+  );
 
   const setSearchInput = useCallback((value: string, isComposing = false) => {
     setSearchInputState(value);
@@ -752,19 +890,41 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const saveNote = useCallback(
     async (itemId: string, markdown: string, options: SaveNoteOptions = {}) => {
       if (!backend) return;
-      const prevNote = options.previousNote ?? (await backend.getNote(itemId));
       const trimmed = markdown.trim();
-      await backend.saveNote(itemId, trimmed);
       if (selectedIdRef.current === itemId) {
+        const extCheck = await backend.checkExternalNoteChange(
+          itemId,
+          selectedNoteBaseHashRef.current,
+        );
+        if (extCheck.changed && extCheck.diskNote.trim() !== trimmed) {
+          setExternalNoteConflict({
+            itemId,
+            externalNote: extCheck.diskNote,
+            viewerDraft: trimmed,
+          });
+          setStatusAnnouncement('外部エディターとのメモ競合を検知しました');
+          return;
+        }
+      }
+      const prevNote = options.previousNote ?? (await backend.getNote(itemId));
+      await backend.saveNote(itemId, trimmed);
+      const nextHash = hashTextDeterministic(trimmed);
+      if (selectedIdRef.current === itemId) {
+        selectedNoteBaseHashRef.current = nextHash;
         setSelectedNote(trimmed);
+        setSelectedNoteBaseHash(nextHash);
+        setExternalNoteConflict(null);
       }
       if (options.recordUndo && prevNote.trim() !== trimmed) {
         pushUndo({
           label: 'メモ編集',
           undo: async () => {
             await backend.saveNote(itemId, prevNote);
+            const prevHash = hashTextDeterministic(prevNote);
             if (selectedIdRef.current === itemId) {
+              selectedNoteBaseHashRef.current = prevHash;
               setSelectedNote(prevNote);
+              setSelectedNoteBaseHash(prevHash);
             }
             await refreshList();
           },
@@ -1065,6 +1225,250 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [backend, refreshList, reloadSelectedDetail],
   );
 
+  const openInfoTagFocus = useCallback(() => {
+    setInspectorTab('info');
+    setFocusTagInputSeq((prev) => prev + 1);
+  }, []);
+
+  const addItemTag = useCallback(
+    async (itemId: string, tag: string) => {
+      if (!backend) return;
+      const cleaned = tag.trim().replace(/^#/, '');
+      if (!cleaned) return;
+      const current = entries.find((e) => e.item.id === itemId)?.item;
+      if (current?.tags.includes(cleaned)) return;
+
+      await backend.addTagToItems([itemId], cleaned);
+      pushUndo({
+        label: `タグ #${cleaned} を追加`,
+        undo: async () => {
+          await backend.removeTagFromItems([itemId], cleaned);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`タグ #${cleaned} を追加しました`);
+    },
+    [backend, entries, pushUndo, refreshList],
+  );
+
+  const removeItemTag = useCallback(
+    async (itemId: string, tag: string) => {
+      if (!backend) return;
+      const cleaned = tag.trim().replace(/^#/, '');
+      if (!cleaned) return;
+
+      await backend.removeTagFromItems([itemId], cleaned);
+      pushUndo({
+        label: `タグ #${cleaned} を削除`,
+        undo: async () => {
+          await backend.addTagToItems([itemId], cleaned);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`タグ #${cleaned} を削除しました`);
+    },
+    [backend, pushUndo, refreshList],
+  );
+
+  const moveItemCollection = useCallback(
+    async (itemId: string, collectionNameOrId: string) => {
+      if (!backend) return;
+      const current = entries.find((e) => e.item.id === itemId)?.item;
+      const prevCol = current?.collection;
+      if (!prevCol || prevCol === collectionNameOrId) return;
+
+      await backend.moveItemsToCollection([itemId], collectionNameOrId);
+      pushUndo({
+        label: 'コレクション変更',
+        undo: async () => {
+          await backend.moveItemsToCollection([itemId], prevCol);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement(`コレクションを ${collectionNameOrId} に変更しました`);
+    },
+    [backend, entries, pushUndo, refreshList],
+  );
+
+  const updateItemUrl = useCallback(
+    async (itemId: string, nextUrl: string) => {
+      if (!backend) return;
+      const trimmed = nextUrl.trim();
+      const current = entries.find((e) => e.item.id === itemId)?.item;
+      const prevUrl = current?.url ?? '';
+      if (!trimmed || trimmed === prevUrl) return;
+
+      await backend.updateItemUrl(itemId, trimmed);
+      pushUndo({
+        label: 'URL 編集',
+        undo: async () => {
+          await backend.updateItemUrl(itemId, prevUrl);
+          await refreshList();
+        },
+      });
+      await refreshList();
+      setStatusAnnouncement('URL を更新しました');
+    },
+    [backend, entries, pushUndo, refreshList],
+  );
+
+  const addItemLink = useCallback(
+    async (sourceId: string, targetId: string) => {
+      if (!backend || sourceId === targetId) return;
+      const updated = await backend.addItemLink(sourceId, targetId);
+      if (selectedIdRef.current === sourceId) {
+        setSelectedLinks(updated);
+      }
+      pushUndo({
+        label: 'リンクを追加',
+        undo: async () => {
+          const reverted = await backend.removeItemLink(sourceId, targetId);
+          if (selectedIdRef.current === sourceId) {
+            setSelectedLinks(reverted);
+          } else if (selectedIdRef.current) {
+            await reloadSelectedDetail(selectedIdRef.current);
+          }
+        },
+      });
+      setStatusAnnouncement('リンクを追加しました');
+    },
+    [backend, pushUndo, reloadSelectedDetail],
+  );
+
+  const removeItemLink = useCallback(
+    async (sourceId: string, targetId: string) => {
+      if (!backend) return;
+      const updated = await backend.removeItemLink(sourceId, targetId);
+      if (selectedIdRef.current === sourceId) {
+        setSelectedLinks(updated);
+      }
+      pushUndo({
+        label: 'リンクを解除',
+        undo: async () => {
+          const restored = await backend.addItemLink(sourceId, targetId);
+          if (selectedIdRef.current === sourceId) {
+            setSelectedLinks(restored);
+          } else if (selectedIdRef.current) {
+            await reloadSelectedDetail(selectedIdRef.current);
+          }
+        },
+      });
+      setStatusAnnouncement('リンクを解除しました');
+    },
+    [backend, pushUndo, reloadSelectedDetail],
+  );
+
+  const ingestClip = useCallback(
+    async (input: IngestClipInput): Promise<IngestClipResult | null> => {
+      if (!backend) return null;
+      const result = await backend.ingestClip(input);
+      if (result.status === 'created' || result.status === 'updated') {
+        await refreshList();
+        setSelectedId(result.item.id);
+        await reloadSelectedDetail(result.item.id);
+        const verb = result.status === 'created' ? '取り込みました' : '本文を更新しました';
+        const warn = result.warning ? `（${result.warning}）` : '';
+        setStatusAnnouncement(`${result.item.title} を${verb}${warn}`);
+      }
+      return result;
+    },
+    [backend, refreshList, reloadSelectedDetail],
+  );
+
+  const checkExternalNoteChange = useCallback(
+    async (itemId: string, viewerDraft: string, isDirty: boolean) => {
+      if (!backend) return;
+      const check = await backend.checkExternalNoteChange(itemId, selectedNoteBaseHashRef.current);
+      if (!check.changed) return;
+      if (selectedIdRef.current !== itemId) return;
+
+      if (!isDirty) {
+        selectedNoteBaseHashRef.current = check.diskHash;
+        setSelectedNote(check.diskNote);
+        setSelectedNoteBaseHash(check.diskHash);
+        setExternalNoteConflict(null);
+        await refreshList();
+        setStatusAnnouncement('外部エディターでの変更を再読込しました');
+      } else {
+        setExternalNoteConflict({
+          itemId,
+          externalNote: check.diskNote,
+          viewerDraft,
+        });
+        setStatusAnnouncement('外部エディターとのメモ競合を検知しました');
+      }
+    },
+    [backend, refreshList],
+  );
+
+  const resolveExternalConflict = useCallback(
+    async (resolution: ConflictResolution) => {
+      if (!backend || !externalNoteConflict) return;
+      const { itemId, viewerDraft } = externalNoteConflict;
+      const resolved = await backend.resolveNoteConflict(itemId, viewerDraft, resolution);
+      selectedNoteBaseHashRef.current = resolved.activeHash;
+      setExternalNoteConflict(null);
+      if (selectedIdRef.current === itemId) {
+        setSelectedNote(resolved.activeNote);
+        setSelectedNoteBaseHash(resolved.activeHash);
+      }
+      await refreshList();
+      setStatusAnnouncement(`メモ競合を解決しました（退避: ${resolved.conflictFile}）`);
+    },
+    [backend, externalNoteConflict, refreshList],
+  );
+
+  const dismissExternalConflict = useCallback(() => {
+    setExternalNoteConflict(null);
+  }, []);
+
+  const exportBackup = useCallback(async (): Promise<BackupResult | null> => {
+    if (!backend) return null;
+    const result = await backend.exportBackup();
+    setLastBackup(result);
+    setStatusAnnouncement(`バックアップを書き出しました: ${result.destination}`);
+    return result;
+  }, [backend]);
+
+  const clearCache = useCallback(async () => {
+    if (!backend) return;
+    await backend.clearCache();
+    setStatusAnnouncement('キャッシュを削除しました');
+  }, [backend]);
+
+  const openExternalEditor = useCallback(
+    async (itemId: string, kind: 'note' | 'quotation') => {
+      if (!backend) return;
+      try {
+        const opened = await backend.openInExternalEditor(itemId, kind);
+        setStatusAnnouncement(`外部エディターで開きました: ${opened}`);
+      } catch (err) {
+        setStatusAnnouncement(
+          `外部エディター起動に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+    [backend],
+  );
+
+  const revealInFinder = useCallback(
+    async (itemId: string) => {
+      if (!backend) return;
+      try {
+        const revealed = await backend.revealInFileManager(itemId);
+        setStatusAnnouncement(`ファイルマネージャーで表示しました: ${revealed}`);
+      } catch (err) {
+        setStatusAnnouncement(
+          `ファイル表示に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    },
+    [backend],
+  );
+
   const undo = useCallback(async () => {
     const popped = popUndoEntry(undoStackRef.current);
     if (!popped.entry) return;
@@ -1087,6 +1491,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       errorMessage,
       capabilities,
       theme,
+      settings,
       leftStage,
       navDrawerOpen,
       mobilePane,
@@ -1099,11 +1504,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
       viewMode,
       docViewMode,
       inspectorTab,
+      focusTagInputSeq,
       imageZoom,
       filterFormats,
       filterTags,
       filterColors,
       paletteOpen,
+      settingsOpen,
+      importDialogOpen,
       collections,
       knownTags,
       navCounts,
@@ -1111,6 +1519,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
       selectedId,
       selectedMarkers,
       selectedNote,
+      selectedNoteBaseHash,
+      externalNoteConflict,
+      selectedLinks,
       selectedOriginalHtml,
       focusedMarkerId,
       expandedBundleIds,
@@ -1120,6 +1531,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       purgeDialogItems,
       patchDialogOpen,
       lastPatchReport,
+      lastBackup,
       undoCount,
       statusAnnouncement,
     },
@@ -1133,7 +1545,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
       resetPaneWidths,
       toggleTheme,
       setTheme,
+      updateSettings,
+      setSettingsOpen,
+      setImportDialogOpen,
       setNav,
+      createCollection,
       setSearchInput,
       commitSearch,
       removeSearchChip,
@@ -1144,6 +1560,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setDocViewMode,
       toggleInspectorTab,
       setInspectorTab,
+      openInfoTagFocus,
       adjustImageZoom,
       resetImageZoom,
       focusMarker,
@@ -1167,6 +1584,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
       bulkAddTag,
       bulkMoveCollection,
       bulkToggleRead,
+      addItemTag,
+      removeItemTag,
+      moveItemCollection,
+      updateItemUrl,
+      addItemLink,
+      removeItemLink,
+      ingestClip,
       trashItems,
       restoreItems,
       requestPurgeItems,
@@ -1183,6 +1607,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
       deleteMarker,
       deleteAllMarkers,
       saveNote,
+      checkExternalNoteChange,
+      resolveExternalConflict,
+      dismissExternalConflict,
+      exportBackup,
+      clearCache,
+      openExternalEditor,
+      revealInFinder,
       undo,
       clearUndoHistory,
       announce,

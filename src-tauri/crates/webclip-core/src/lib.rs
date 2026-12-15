@@ -25,6 +25,8 @@ pub enum CoreError {
     ProtectedSystemCollection,
     #[error("Rejected unsafe path outside workspace root: {path}")]
     PathTraversal { path: String },
+    #[error("Entity not found: {0}")]
+    NotFound(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

@@ -29,6 +29,9 @@ export interface CommandPaletteProps {
   readonly onToggleReadSelected: () => void;
   readonly onTrashSelected: () => void;
   readonly onOpenPatchDialog: () => void;
+  readonly onOpenSettings: () => void;
+  readonly onOpenImportDialog: () => void;
+  readonly onOpenInfoTagFocus: () => void;
   readonly onFocusSearch: () => void;
 }
 
@@ -53,6 +56,9 @@ export function CommandPalette({
   onToggleReadSelected,
   onTrashSelected,
   onOpenPatchDialog,
+  onOpenSettings,
+  onOpenImportDialog,
+  onOpenInfoTagFocus,
   onFocusSearch,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState('');
@@ -73,6 +79,7 @@ export function CommandPalette({
         id: 'nav-all',
         group: '移動',
         label: 'すべてを表示',
+        shortcut: 'g a',
         keywords: 'all ライブラリ',
         run: () => onSelectNav('all'),
       },
@@ -80,6 +87,7 @@ export function CommandPalette({
         id: 'nav-unread',
         group: '移動',
         label: '未読へ移動',
+        shortcut: 'g u',
         keywords: 'unread',
         run: () => onSelectNav('unread'),
       },
@@ -87,6 +95,7 @@ export function CommandPalette({
         id: 'nav-fav',
         group: '移動',
         label: 'お気に入りへ移動',
+        shortcut: 'g s',
         keywords: 'favorite star',
         run: () => onSelectNav('fav'),
       },
@@ -94,6 +103,7 @@ export function CommandPalette({
         id: 'nav-noted',
         group: '移動',
         label: 'メモ付きへ移動',
+        shortcut: 'g n',
         keywords: 'note memo',
         run: () => onSelectNav('noted'),
       },
@@ -101,6 +111,7 @@ export function CommandPalette({
         id: 'nav-trash',
         group: '移動',
         label: 'ゴミ箱を開く',
+        shortcut: 'g t',
         keywords: 'trash 削除',
         run: () => onSelectNav('trash'),
       },
@@ -127,6 +138,21 @@ export function CommandPalette({
         run: () => onSetViewMode(viewMode === 'list' ? 'card' : 'list'),
       },
       {
+        id: 'act-import',
+        group: '操作',
+        label: 'クリップを取り込む（URL / ファイル）',
+        keywords: 'import add url file drop 取り込み',
+        run: onOpenImportDialog,
+      },
+      {
+        id: 'act-settings',
+        group: '操作',
+        label: '設定を開く',
+        shortcut: '⌘,',
+        keywords: 'settings preferences config theme font backup 設定',
+        run: onOpenSettings,
+      },
+      {
         id: 'act-search',
         group: '操作',
         label: '検索欄へフォーカス',
@@ -150,6 +176,14 @@ export function CommandPalette({
       },
       ...(selectedId
         ? [
+            {
+              id: 'act-tag',
+              group: '操作' as const,
+              label: '選択中の記事にタグを追加（情報タブ）',
+              shortcut: 't',
+              keywords: 'tag info label タグ 情報',
+              run: onOpenInfoTagFocus,
+            },
             {
               id: 'act-read',
               group: '操作' as const,
@@ -192,7 +226,10 @@ export function CommandPalette({
     onClearFilters,
     onCycleLeftStage,
     onFocusSearch,
+    onOpenImportDialog,
+    onOpenInfoTagFocus,
     onOpenPatchDialog,
+    onOpenSettings,
     onSelectItem,
     onSelectNav,
     onSetViewMode,

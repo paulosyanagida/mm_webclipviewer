@@ -487,5 +487,103 @@ for (const target of TARGETS) {
         expect(externalRequests).toEqual([]);
       }
     });
+
+    test('Phase 3 Exit Gate: Info editing, Outline & Links, Import ADR-07 duplicate, and 5-tab Settings (18px Serif + Backup)', async ({
+      page,
+    }) => {
+      const consoleErrors: string[] = [];
+      const externalRequests: string[] = [];
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => consoleErrors.push(String(err)));
+      page.on('request', (req) => {
+        const u = req.url();
+        if (target.requireZeroNetwork && /^https?:\/\//i.test(u)) {
+          externalRequests.push(u);
+        }
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toContainText(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+
+      // 1. Info tab: `t` shortcut opens Info tab & focuses tag input -> add tag -> Undo `z`
+      await page.keyboard.press('t');
+      const tagInput = page.getByRole('textbox', { name: 'タグを検索または作成' });
+      await expect(tagInput).toBeVisible();
+      await tagInput.fill('phase3-tag');
+      await tagInput.press('Enter');
+      await expect(page.getByRole('button', { name: '#phase3-tag を削除' })).toBeVisible();
+      await page.keyboard.press('z');
+      await expect(page.getByRole('button', { name: '#phase3-tag を削除' })).toHaveCount(0);
+
+      // 2. Recursive Outline tree on Bundle parent
+      await page.getByRole('option', { name: /和文組版の行間と字間の基準/ }).click();
+      await page.getByRole('button', { name: 'アウトラインタブ' }).click();
+      const outlineTree = page.getByRole('tree', { name: '文書アウトライン' });
+      await expect(outlineTree).toContainText('1. 行送りと行長の基準');
+      await expect(outlineTree).toContainText('2. 約物と禁則処理の設計');
+
+      // 3. Links & Backlinks navigation
+      await page
+        .getByRole('option', { name: /SQLite FTS5 trigram で日本語全文検索を組む/ })
+        .click();
+      await page.getByRole('button', { name: 'リンクタブ' }).click();
+      await expect(page.getByText('リンク 1')).toBeVisible();
+      await page
+        .getByRole('region', { name: 'リンク' })
+        .getByRole('button', { name: /tauri\.app/ })
+        .click();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText(
+        'Tauri 2 のIPCを薄く保つ設計メモ',
+      );
+      await expect(page.getByText('バックリンク 1')).toBeVisible();
+
+      // 4. Settings modal via header gear button: 5 categories (no shortcuts tab), 18px Serif, Backup
+      await page.getByRole('button', { name: '設定' }).click();
+      const settingsDialog = page.getByRole('dialog', { name: '設定' });
+      await expect(settingsDialog).toBeVisible();
+      await expect(settingsDialog.getByRole('tab')).toHaveCount(5);
+
+      await settingsDialog.getByRole('tab', { name: '表示' }).click();
+      await settingsDialog.getByRole('button', { name: '18px' }).click();
+      await settingsDialog.getByRole('button', { name: '明朝' }).click();
+      const rootAttrs = await page.evaluate(() => ({
+        readingSize: document.documentElement.style.getPropertyValue('--reading-size'),
+        readingFont: document.documentElement.dataset.readingFont,
+      }));
+      expect(rootAttrs.readingSize).toBe('18px');
+      expect(rootAttrs.readingFont).toBe('serif');
+
+      await settingsDialog.getByRole('tab', { name: 'データ' }).click();
+      await settingsDialog.getByRole('button', { name: 'バックアップを書き出す' }).click();
+      await expect(settingsDialog.getByRole('status').first()).toContainText('バックアップ');
+
+      // 5. Open ImportDialog from Settings コンテンツ tab & test ADR-07 duplicate URL resolution
+      await settingsDialog.getByRole('tab', { name: 'コンテンツ' }).click();
+      await settingsDialog.getByRole('button', { name: 'URL・ファイルを取り込む…' }).click();
+
+      const importDialog = page.getByRole('dialog', { name: 'クリップを取り込む' });
+      await expect(importDialog).toBeVisible();
+      await importDialog
+        .getByLabel('URL')
+        .fill('HTTPS://ZENN.DEV:443/example/articles/sqlite-fts5-trigram#dup');
+      await importDialog.getByLabel('タイトル').fill('重複チェック記事');
+      await importDialog.getByRole('button', { name: '取り込む' }).click();
+      await expect(importDialog.getByRole('alert')).toContainText(
+        '同じ URL のクリップが既に存在します',
+      );
+      await importDialog.getByRole('button', { name: '別アイテムとして新規保存' }).click();
+      await expect(importDialog).not.toBeVisible();
+      await expect(page.getByRole('status', { name: '件数' })).toHaveText('7');
+
+      expect(consoleErrors).toEqual([]);
+      if (target.requireZeroNetwork) {
+        expect(externalRequests).toEqual([]);
+      }
+    });
   });
 }

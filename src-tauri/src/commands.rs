@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Mutex;
 
 use tauri::State;
 use webclip_core::model::{
-    BundleChild, ClipItem, CollectionNode, ListEntry, ListQuery, Marker, NavCounts,
+    AppSettings, BackupResult, BundleChild, ClipItem, CollectionNode, ConflictResolution,
+    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinksData,
+    ListEntry, ListQuery, Marker, NavCounts,
 };
 use webclip_core::patch::{PatchApplyReport, WebclipPatch};
 use webclip_core::workspace::LibraryWorkspace;
@@ -291,4 +294,205 @@ pub fn apply_patch(
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     ws.apply_patch(&patch, &now_iso_timestamp())
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn create_collection(
+    state: State<'_, WorkspaceState>,
+    name: String,
+    parent_id: Option<String>,
+) -> Result<CollectionNode, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.create_collection(&name, parent_id.as_deref(), &now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_item_links(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+) -> Result<ItemLinksData, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.get_item_links(&item_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn add_item_link(
+    state: State<'_, WorkspaceState>,
+    source_id: String,
+    target_id: String,
+) -> Result<ItemLinksData, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.add_item_link(&source_id, &target_id, &now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn remove_item_link(
+    state: State<'_, WorkspaceState>,
+    source_id: String,
+    target_id: String,
+) -> Result<ItemLinksData, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.remove_item_link(&source_id, &target_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn update_item_url(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    url: String,
+) -> Result<Option<ClipItem>, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.update_item_url(&item_id, &url, &now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn ingest_clip(
+    state: State<'_, WorkspaceState>,
+    input: IngestClipInput,
+) -> Result<IngestClipResult, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.ingest_clip(&input, &now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn check_external_note_change(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    last_known_hash: String,
+) -> Result<ExternalNoteChange, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.check_external_note_change(&item_id, &last_known_hash)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn resolve_note_conflict(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    viewer_note: String,
+    resolution: ConflictResolution,
+) -> Result<ConflictResolutionResult, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.resolve_note_conflict(&item_id, &viewer_note, resolution, &now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_app_settings(state: State<'_, WorkspaceState>) -> Result<AppSettings, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.get_app_settings().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_app_settings(
+    state: State<'_, WorkspaceState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.save_app_settings(&settings).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn export_backup(state: State<'_, WorkspaceState>) -> Result<BackupResult, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.export_backup(&now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn clear_cache(state: State<'_, WorkspaceState>) -> Result<(), String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.clear_cache().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn open_in_external_editor(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    kind: String,
+) -> Result<String, String> {
+    let (file_path, editor_cmd) = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        let path = ws
+            .ensure_companion_file(&item_id, &kind)
+            .map_err(|e| e.to_string())?;
+        let settings = ws.get_app_settings().map_err(|e| e.to_string())?;
+        (path, settings.external_editor_command)
+    };
+    let path_str = file_path.to_string_lossy().into_owned();
+    let trimmed_cmd = editor_cmd.trim();
+    if !trimmed_cmd.is_empty() {
+        let mut parts = trimmed_cmd.split_whitespace();
+        if let Some(bin) = parts.next() {
+            let args: Vec<&str> = parts.collect();
+            Command::new(bin)
+                .args(args)
+                .arg(&file_path)
+                .spawn()
+                .map_err(|e| format!("外部エディター起動に失敗しました ({bin}): {e}"))?;
+            return Ok(path_str);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&file_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&file_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", &path_str])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(path_str)
+}
+
+#[tauri::command]
+pub fn reveal_in_file_manager(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+) -> Result<String, String> {
+    let dir_path = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        ws.resolve_reveal_path(&item_id)
+            .map_err(|e| e.to_string())?
+    };
+    let path_str = dir_path.to_string_lossy().into_owned();
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &path_str])
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("xdg-open")
+            .arg(&dir_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&dir_path)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+    }
+    Ok(path_str)
 }

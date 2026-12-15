@@ -3,12 +3,14 @@ import type { BackendPort } from '../core/ports/backend';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
 import { CommandPalette } from './CommandPalette';
 import { DocViewerPane } from './DocViewerPane';
+import { ImportDialog } from './ImportDialog';
 import { InspectorPane } from './InspectorPane';
 import { LeftNav } from './LeftNav';
 import { ListPane } from './ListPane';
 import { PaneResizer } from './PaneResizer';
 import { PatchDialog } from './PatchDialog';
 import { PermanentDeleteDialog } from './PermanentDeleteDialog';
+import { SettingsDialog } from './SettingsDialog';
 import { TitleBar } from './TitleBar';
 
 type ViewportTier = 'wide' | 'medium' | 'narrow';
@@ -37,13 +39,55 @@ export interface AppProps {
 export function App({ backend }: AppProps) {
   const { state, actions } = useViewerController(backend);
   const [viewport, setViewport] = useState<ViewportTier>(() => getViewportTier());
+  const [droppedFile, setDroppedFile] = useState<File | null>(null);
+  const [fileDragOverlay, setFileDragOverlay] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
+  const gChordTimerRef = useRef<number | null>(null);
+  const gChordArmedRef = useRef(false);
 
   useEffect(() => {
     const onResize = () => setViewport(getViewportTier());
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
   }, []);
+
+  // Global local file Drag & Drop ingest (REQ-INGEST-01)
+  useEffect(() => {
+    const hasFiles = (e: DragEvent): boolean =>
+      Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes('Files'));
+
+    const onDragOver = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setFileDragOverlay(true);
+    };
+
+    const onDragLeave = (e: DragEvent) => {
+      if (e.relatedTarget === null) {
+        setFileDragOverlay(false);
+      }
+    };
+
+    const onDrop = (e: DragEvent) => {
+      if (!hasFiles(e)) return;
+      e.preventDefault();
+      setFileDragOverlay(false);
+      const file = e.dataTransfer?.files?.[0];
+      if (file) {
+        setDroppedFile(file);
+        actions.setImportDialogOpen(true);
+      }
+    };
+
+    window.addEventListener('dragover', onDragOver);
+    window.addEventListener('dragleave', onDragLeave);
+    window.addEventListener('drop', onDrop);
+    return () => {
+      window.removeEventListener('dragover', onDragOver);
+      window.removeEventListener('dragleave', onDragLeave);
+      window.removeEventListener('drop', onDrop);
+    };
+  }, [actions]);
 
   const activeEntry =
     state.entries.find((e) => e.item.id === state.selectedId) ?? state.entries[0] ?? null;
@@ -77,23 +121,61 @@ export function App({ backend }: AppProps) {
     [actions],
   );
 
-  // Global keyboard shortcuts (REQ-KBD-01, REQ-KBD-02, REQ-MGMT-04)
+  // Global keyboard shortcuts (REQ-KBD-01, REQ-KBD-02, REQ-MGMT-03/04)
   useEffect(() => {
+    const clearGChord = () => {
+      gChordArmedRef.current = false;
+      if (gChordTimerRef.current !== null) {
+        window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = null;
+      }
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
+        clearGChord();
         actions.setPaletteOpen(!state.paletteOpen);
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key === ',') {
+        e.preventDefault();
+        clearGChord();
+        actions.setSettingsOpen(!state.settingsOpen);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
+        clearGChord();
         if (viewport === 'wide') actions.cycleLeftStage();
         else actions.toggleNavDrawer();
         return;
       }
+      if (e.altKey && !e.metaKey && !e.ctrlKey && !isEditableElement(e.target)) {
+        if (e.key === 'ArrowLeft') {
+          e.preventDefault();
+          actions.selectRelative(-1);
+          return;
+        }
+        if (e.key === 'ArrowRight') {
+          e.preventDefault();
+          actions.selectRelative(1);
+          return;
+        }
+      }
       if (e.key === 'Escape') {
+        clearGChord();
         if (state.purgeDialogItems) {
           actions.cancelPurge();
+          return;
+        }
+        if (state.importDialogOpen) {
+          actions.setImportDialogOpen(false);
+          setDroppedFile(null);
+          return;
+        }
+        if (state.settingsOpen) {
+          actions.setSettingsOpen(false);
           return;
         }
         if (state.patchDialogOpen) {
@@ -116,6 +198,8 @@ export function App({ backend }: AppProps) {
 
       if (
         state.paletteOpen ||
+        state.settingsOpen ||
+        state.importDialogOpen ||
         state.patchDialogOpen ||
         state.purgeDialogItems !== null ||
         isEditableElement(e.target) ||
@@ -126,6 +210,51 @@ export function App({ backend }: AppProps) {
       ) {
         return;
       }
+
+      // `g` chord navigation: g a (all) / g u (unread) / g n (noted) / g s (fav) / g t (trash)
+      if (gChordArmedRef.current) {
+        clearGChord();
+        const k = e.key.toLowerCase();
+        if (k === 'a') {
+          e.preventDefault();
+          actions.setNav('all');
+          return;
+        }
+        if (k === 'u') {
+          e.preventDefault();
+          actions.setNav('unread');
+          return;
+        }
+        if (k === 'n') {
+          e.preventDefault();
+          actions.setNav('noted');
+          return;
+        }
+        if (k === 's') {
+          e.preventDefault();
+          actions.setNav('fav');
+          return;
+        }
+        if (k === 't') {
+          e.preventDefault();
+          actions.setNav('trash');
+          return;
+        }
+      }
+
+      if (e.key === 'g') {
+        e.preventDefault();
+        gChordArmedRef.current = true;
+        if (gChordTimerRef.current !== null) window.clearTimeout(gChordTimerRef.current);
+        gChordTimerRef.current = window.setTimeout(() => {
+          gChordArmedRef.current = false;
+          gChordTimerRef.current = null;
+        }, 800);
+        return;
+      }
+
+      const isHtmlCapable =
+        activeEntry?.item.format === 'html' || activeEntry?.item.format === 'bundle';
 
       if (e.key === '?') {
         e.preventDefault();
@@ -139,12 +268,24 @@ export function App({ backend }: AppProps) {
       } else if (e.key === 'k') {
         e.preventDefault();
         actions.selectRelative(-1);
+      } else if (e.key === '1' && isHtmlCapable) {
+        e.preventDefault();
+        actions.setDocViewMode('md');
+      } else if (e.key === '2' && isHtmlCapable) {
+        e.preventDefault();
+        actions.setDocViewMode('html');
+      } else if (e.key === '3' && isHtmlCapable) {
+        e.preventDefault();
+        actions.setDocViewMode('split');
       } else if (e.key === 'e' && activeEntry) {
         e.preventDefault();
         void actions.toggleRead(activeEntry.item.id);
       } else if (e.key === 'f' && activeEntry) {
         e.preventDefault();
         void actions.toggleFav(activeEntry.item.id);
+      } else if (e.key === 't' && activeEntry) {
+        e.preventDefault();
+        actions.openInfoTagFocus();
       } else if (e.key === 'm' && activeEntry) {
         e.preventDefault();
         actions.toggleInspectorTab('note');
@@ -158,16 +299,21 @@ export function App({ backend }: AppProps) {
     };
 
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      clearGChord();
+    };
   }, [
     actions,
     activeEntry,
     focusSearch,
     state.checkedIds.length,
+    state.importDialogOpen,
     state.navDrawerOpen,
     state.paletteOpen,
     state.patchDialogOpen,
     state.purgeDialogItems,
+    state.settingsOpen,
     viewport,
   ]);
 
@@ -202,6 +348,50 @@ export function App({ backend }: AppProps) {
     }
   };
 
+  const inspectorProps =
+    state.inspectorTab && activeEntry
+      ? {
+          tab: state.inspectorTab,
+          item: activeEntry.item,
+          collections: state.collections,
+          knownTags: state.knownTags,
+          allEntries: state.entries,
+          bundleChildren: activeBundleChildren,
+          markers: state.selectedMarkers,
+          note: state.selectedNote,
+          links: state.selectedLinks,
+          externalNoteConflict: state.externalNoteConflict,
+          capabilities: state.capabilities,
+          focusedMarkerId: state.focusedMarkerId,
+          focusTagInputSeq: state.focusTagInputSeq,
+          onClose: () => actions.setInspectorTab(null),
+          onCreateMarker: actions.createMarker,
+          onUpdateMarkerColor: actions.updateMarkerColor,
+          onUpdateMarkerNote: actions.updateMarkerNote,
+          onDeleteMarker: actions.deleteMarker,
+          onDeleteAllMarkers: actions.deleteAllMarkers,
+          onSaveNote: (
+            itemId: string,
+            md: string,
+            opts?: { recordUndo?: boolean; previousNote?: string },
+          ) => void actions.saveNote(itemId, md, opts),
+          onMoveCollection: actions.moveItemCollection,
+          onAddTag: actions.addItemTag,
+          onRemoveTag: actions.removeItemTag,
+          onUpdateUrl: actions.updateItemUrl,
+          onAddLink: actions.addItemLink,
+          onRemoveLink: actions.removeItemLink,
+          onSelectItem: (id: string) => actions.selectItem(id, isNarrow),
+          onSelectBundleChild: (childId: string) =>
+            actions.selectBundleChild(activeEntry.item.id, childId),
+          onCheckExternalNoteChange: actions.checkExternalNoteChange,
+          onResolveExternalConflict: actions.resolveExternalConflict,
+          onOpenExternalEditor: actions.openExternalEditor,
+          onRevealInFinder: actions.revealInFinder,
+          onCopyText: copyText,
+        }
+      : null;
+
   return (
     <div
       className="vw-app"
@@ -218,6 +408,7 @@ export function App({ backend }: AppProps) {
         onOpenPalette={() => actions.setPaletteOpen(true)}
         onToggleTheme={actions.toggleTheme}
         onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
+        onOpenSettings={() => actions.setSettingsOpen(true)}
       />
 
       <main className={mainClassName}>
@@ -229,6 +420,7 @@ export function App({ backend }: AppProps) {
               knownTags={state.knownTags}
               navCounts={state.navCounts}
               onSelectNav={actions.setNav}
+              onCreateCollection={(name) => actions.createCollection(name)}
             />
             <PaneResizer
               label="左ナビの幅を調整"
@@ -361,31 +553,16 @@ export function App({ backend }: AppProps) {
               }}
               onUndo={() => void actions.undo()}
               onCopyUrl={(url) => copyText(url, 'URL')}
+              onRevealInFinder={(itemId) => void actions.revealInFinder(itemId)}
             />
 
-            {showInspector && state.inspectorTab && activeEntry && !isNarrow && (
-              <InspectorPane
-                tab={state.inspectorTab}
-                item={activeEntry.item}
-                markers={state.selectedMarkers}
-                note={state.selectedNote}
-                focusedMarkerId={state.focusedMarkerId}
-                onClose={() => actions.setInspectorTab(null)}
-                onCreateMarker={actions.createMarker}
-                onUpdateMarkerColor={actions.updateMarkerColor}
-                onUpdateMarkerNote={actions.updateMarkerNote}
-                onDeleteMarker={actions.deleteMarker}
-                onDeleteAllMarkers={actions.deleteAllMarkers}
-                onSaveNote={(itemId, md, opts) => void actions.saveNote(itemId, md, opts)}
-                onCopyText={copyText}
-              />
-            )}
+            {showInspector && inspectorProps && !isNarrow && <InspectorPane {...inspectorProps} />}
           </div>
         )}
       </main>
 
       {/* Narrow viewport nested Inspector sheet */}
-      {showInspector && state.inspectorTab && activeEntry && isNarrow && (
+      {showInspector && inspectorProps && isNarrow && (
         <div className="vw-scrim is-sheet-scrim">
           <button
             type="button"
@@ -395,21 +572,7 @@ export function App({ backend }: AppProps) {
             onClick={() => actions.setInspectorTab(null)}
           />
           <div className="vw-narrow-sheet">
-            <InspectorPane
-              tab={state.inspectorTab}
-              item={activeEntry.item}
-              markers={state.selectedMarkers}
-              note={state.selectedNote}
-              focusedMarkerId={state.focusedMarkerId}
-              onClose={() => actions.setInspectorTab(null)}
-              onCreateMarker={actions.createMarker}
-              onUpdateMarkerColor={actions.updateMarkerColor}
-              onUpdateMarkerNote={actions.updateMarkerNote}
-              onDeleteMarker={actions.deleteMarker}
-              onDeleteAllMarkers={actions.deleteAllMarkers}
-              onSaveNote={(itemId, md, opts) => void actions.saveNote(itemId, md, opts)}
-              onCopyText={copyText}
-            />
+            <InspectorPane {...inspectorProps} />
           </div>
         </div>
       )}
@@ -430,8 +593,15 @@ export function App({ backend }: AppProps) {
             knownTags={state.knownTags}
             navCounts={state.navCounts}
             onSelectNav={actions.setNav}
+            onCreateCollection={(name) => actions.createCollection(name)}
             isDrawer
           />
+        </div>
+      )}
+
+      {fileDragOverlay && (
+        <div className="vw-drop-overlay" aria-live="polite">
+          <div className="vw-drop-overlay-card">ファイルをドロップしてクリップとして取り込む</div>
         </div>
       )}
 
@@ -460,7 +630,41 @@ export function App({ backend }: AppProps) {
           }
         }}
         onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
+        onOpenSettings={() => actions.setSettingsOpen(true)}
+        onOpenImportDialog={() => {
+          setDroppedFile(null);
+          actions.setImportDialogOpen(true);
+        }}
+        onOpenInfoTagFocus={actions.openInfoTagFocus}
         onFocusSearch={focusSearch}
+      />
+
+      <SettingsDialog
+        open={state.settingsOpen}
+        settings={state.settings}
+        capabilities={state.capabilities}
+        lastBackup={state.lastBackup}
+        onClose={() => actions.setSettingsOpen(false)}
+        onUpdateSettings={actions.updateSettings}
+        onExportBackup={actions.exportBackup}
+        onClearCache={actions.clearCache}
+        onOpenImportDialog={() => {
+          setDroppedFile(null);
+          actions.setImportDialogOpen(true);
+        }}
+      />
+
+      <ImportDialog
+        open={state.importDialogOpen}
+        collections={state.collections}
+        maxImportSizeMb={state.settings.maxImportSizeMb}
+        initialFile={droppedFile}
+        onClose={() => {
+          actions.setImportDialogOpen(false);
+          setDroppedFile(null);
+        }}
+        onIngestClip={actions.ingestClip}
+        onOpenExistingItem={(id) => actions.selectItem(id, isNarrow)}
       />
 
       <PermanentDeleteDialog

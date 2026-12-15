@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::model::{
-    BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, Marker, MarkerColor,
-    NavCounts, format_duration_sec, format_size_bytes,
+    AppSettings, BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, ItemLinkRef,
+    ItemLinksData, Marker, MarkerColor, NavCounts, format_duration_sec, format_size_bytes,
 };
 use crate::{CoreError, CoreResult};
 
@@ -1333,6 +1333,217 @@ impl StateStore {
             grouped.entry(m.item_id.clone()).or_default().push(m);
         }
         Ok(grouped)
+    }
+
+    pub fn create_collection(
+        &mut self,
+        id: &str,
+        name: &str,
+        parent_id: Option<&str>,
+        now_iso: &str,
+    ) -> CoreResult<CollectionNode> {
+        let cleaned = name.trim();
+        let sort_order: i64 = self.conn.query_row(
+            "SELECT COALESCE(MAX(sort_order), 0) + 10 FROM collections",
+            [],
+            |r| r.get(0),
+        )?;
+        self.conn.execute(
+            "
+            INSERT INTO collections (id, name, parent_id, sort_order, is_system, updated_at)
+            VALUES (?1, ?2, ?3, ?4, 0, ?5)
+            ",
+            params![id, cleaned, parent_id, sort_order, now_iso],
+        )?;
+        Ok(CollectionNode {
+            id: id.to_string(),
+            name: cleaned.to_string(),
+            is_system: None,
+            children: Vec::new(),
+        })
+    }
+
+    pub fn get_item_links(&self, item_id: &str) -> CoreResult<ItemLinksData> {
+        let mut out_stmt = self.conn.prepare_cached(
+            "
+            SELECT i.id, i.title, i.host, i.format
+            FROM item_links l
+            JOIN items i ON i.id = l.target_id
+            WHERE l.source_id = ?1 AND i.trashed_at IS NULL
+            ORDER BY l.created_at ASC, i.title COLLATE NOCASE ASC
+            ",
+        )?;
+        let outgoing = out_stmt
+            .query_map(params![item_id], |r| {
+                let fmt_s: String = r.get(3)?;
+                Ok(ItemLinkRef {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    host: r.get(2)?,
+                    format: ClipFormat::parse(&fmt_s).unwrap_or(ClipFormat::Html),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut back_stmt = self.conn.prepare_cached(
+            "
+            SELECT i.id, i.title, i.host, i.format
+            FROM item_links l
+            JOIN items i ON i.id = l.source_id
+            WHERE l.target_id = ?1 AND i.trashed_at IS NULL
+            ORDER BY l.created_at ASC, i.title COLLATE NOCASE ASC
+            ",
+        )?;
+        let backlinks = back_stmt
+            .query_map(params![item_id], |r| {
+                let fmt_s: String = r.get(3)?;
+                Ok(ItemLinkRef {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    host: r.get(2)?,
+                    format: ClipFormat::parse(&fmt_s).unwrap_or(ClipFormat::Html),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(ItemLinksData {
+            outgoing,
+            backlinks,
+        })
+    }
+
+    pub fn add_item_link(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+        now_iso: &str,
+    ) -> CoreResult<ItemLinksData> {
+        if source_id != target_id && !source_id.is_empty() && !target_id.is_empty() {
+            self.conn.execute(
+                "INSERT OR IGNORE INTO item_links (source_id, target_id, created_at) VALUES (?1, ?2, ?3)",
+                params![source_id, target_id, now_iso],
+            )?;
+        }
+        self.get_item_links(source_id)
+    }
+
+    pub fn remove_item_link(
+        &mut self,
+        source_id: &str,
+        target_id: &str,
+    ) -> CoreResult<ItemLinksData> {
+        self.conn.execute(
+            "DELETE FROM item_links WHERE source_id = ?1 AND target_id = ?2",
+            params![source_id, target_id],
+        )?;
+        self.get_item_links(source_id)
+    }
+
+    pub fn update_item_url(
+        &mut self,
+        item_id: &str,
+        url: &str,
+        host: &str,
+        now_iso: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        let canonical = normalize_canonical_url(url);
+        let changed = self.conn.execute(
+            "UPDATE items SET url = ?2, canonical_url = ?3, host = ?4, updated_at = ?5 WHERE id = ?1",
+            params![item_id, url.trim(), canonical, host.trim(), now_iso],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_item_including_trashed(item_id)
+    }
+
+    pub fn find_active_by_canonical_url(
+        &self,
+        canonical_url: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        if canonical_url.trim().is_empty() {
+            return Ok(None);
+        }
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM items WHERE canonical_url = ?1 AND trashed_at IS NULL LIMIT 1",
+                params![canonical_url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(found_id) => self.get_item(&found_id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn update_item_content_projection(
+        &mut self,
+        item_id: &str,
+        title: &str,
+        excerpt: &str,
+        size_bytes: u64,
+        now_iso: &str,
+    ) -> CoreResult<Option<ClipItem>> {
+        self.conn.execute(
+            "UPDATE items SET title = ?2, excerpt = ?3, size_bytes = ?4, updated_at = ?5 WHERE id = ?1",
+            params![
+                item_id,
+                title,
+                excerpt,
+                i64::try_from(size_bytes).unwrap_or(0),
+                now_iso
+            ],
+        )?;
+        self.get_item_including_trashed(item_id)
+    }
+
+    pub fn get_app_settings(&self) -> CoreResult<AppSettings> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'viewer_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(match raw {
+            Some(json) => serde_json::from_str(&json).unwrap_or_default(),
+            None => AppSettings::default(),
+        })
+    }
+
+    pub fn save_app_settings(&mut self, settings: &AppSettings) -> CoreResult<AppSettings> {
+        let normalized = AppSettings {
+            theme: if settings.theme == "Light" {
+                "Light".into()
+            } else {
+                "Dark".into()
+            },
+            reading_font_size: match settings.reading_font_size {
+                16..=18 => settings.reading_font_size,
+                _ => 17,
+            },
+            reading_font_family: if settings.reading_font_family == "serif" {
+                "serif".into()
+            } else {
+                "sans".into()
+            },
+            external_editor_command: settings.external_editor_command.trim().to_string(),
+            watch_debounce_ms: settings.watch_debounce_ms.clamp(100, 5000),
+            max_import_size_mb: settings.max_import_size_mb.clamp(1, 2048),
+        };
+        let json = serde_json::to_string(&normalized)?;
+        self.conn.execute(
+            "
+            INSERT INTO app_settings (key, value_json)
+            VALUES ('viewer_settings', ?1)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            ",
+            params![json],
+        )?;
+        Ok(normalized)
     }
 }
 

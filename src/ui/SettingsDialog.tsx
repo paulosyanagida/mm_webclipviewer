@@ -1,0 +1,471 @@
+import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
+import { formatSizeLabel } from '../core/ingest/ingestLogic';
+import type {
+  AppSettings,
+  BackupResult,
+  ReadingFontFamily,
+  ReadingFontSize,
+  RuntimeCapabilities,
+  ThemeMode,
+} from '../core/types/clip';
+import { CloseIcon, DownloadIcon } from './icons';
+
+export type SettingsCategory = 'content' | 'raindrop' | 'sync_watch' | 'appearance' | 'data';
+
+const SETTINGS_CATEGORIES: readonly { readonly id: SettingsCategory; readonly label: string }[] = [
+  { id: 'content', label: 'コンテンツ' },
+  { id: 'raindrop', label: 'Raindrop' },
+  { id: 'sync_watch', label: '自動更新' },
+  { id: 'appearance', label: '表示' },
+  { id: 'data', label: 'データ' },
+];
+
+const READING_SIZES: readonly ReadingFontSize[] = [16, 17, 18];
+
+export interface SettingsDialogProps {
+  readonly open: boolean;
+  readonly settings: AppSettings;
+  readonly capabilities: RuntimeCapabilities | null;
+  readonly lastBackup: BackupResult | null;
+  readonly onClose: () => void;
+  readonly onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  readonly onExportBackup: () => Promise<BackupResult | null>;
+  readonly onClearCache: () => Promise<void>;
+  readonly onOpenImportDialog: () => void;
+}
+
+/**
+ * 5-Category Settings Modal (REQ-MGMT-03, REQ-NFR-02):
+ * コンテンツ / Raindrop / 自動更新 / 表示（テーマ・読書サイズ 16/17/18px・書体 ゴシック/明朝）/
+ * データ（キャッシュ削除・state.db VACUUM INTO / JSON スナップショットバックアップ書き出し）。
+ * Explicitly omits a separate Shortcuts tab (all shortcuts live in `⌘K` Command Palette).
+ */
+export function SettingsDialog({
+  open,
+  settings,
+  capabilities,
+  lastBackup,
+  onClose,
+  onUpdateSettings,
+  onExportBackup,
+  onClearCache,
+  onOpenImportDialog,
+}: SettingsDialogProps) {
+  const [category, setCategory] = useState<SettingsCategory>('content');
+  const [editorCmd, setEditorCmd] = useState(settings.externalEditorCommand);
+  const [debounceMs, setDebounceMs] = useState(String(settings.watchDebounceMs));
+  const [maxSizeMb, setMaxSizeMb] = useState(String(settings.maxImportSizeMb));
+  const [busyAction, setBusyAction] = useState<'backup' | 'cache' | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    setEditorCmd(settings.externalEditorCommand);
+    setDebounceMs(String(settings.watchDebounceMs));
+    setMaxSizeMb(String(settings.maxImportSizeMb));
+  }, [settings]);
+
+  useEffect(() => {
+    if (!open) return;
+    setFeedback(null);
+    window.setTimeout(() => closeBtnRef.current?.focus(), 0);
+  }, [open]);
+
+  if (!open) return null;
+
+  const onDialogKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      onClose();
+    }
+  };
+
+  const handleSaveEditorCmd = async () => {
+    const trimmed = editorCmd.trim();
+    if (trimmed === settings.externalEditorCommand) return;
+    await onUpdateSettings({ externalEditorCommand: trimmed });
+    setFeedback('外部エディター設定を保存しました');
+  };
+
+  const handleSaveMaxSize = async () => {
+    const parsed = Number.parseInt(maxSizeMb, 10);
+    const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(2048, parsed)) : 100;
+    setMaxSizeMb(String(clamped));
+    if (clamped !== settings.maxImportSizeMb) {
+      await onUpdateSettings({ maxImportSizeMb: clamped });
+      setFeedback(`取り込みサイズ警告上限を ${clamped} MB に保存しました`);
+    }
+  };
+
+  const handleSaveDebounce = async () => {
+    const parsed = Number.parseInt(debounceMs, 10);
+    const clamped = Number.isFinite(parsed) ? Math.max(100, Math.min(5000, parsed)) : 300;
+    setDebounceMs(String(clamped));
+    if (clamped !== settings.watchDebounceMs) {
+      await onUpdateSettings({ watchDebounceMs: clamped });
+      setFeedback(`ファイル監視デバウンスを ${clamped} ms に保存しました`);
+    }
+  };
+
+  const handleBackup = async () => {
+    setBusyAction('backup');
+    setFeedback(null);
+    try {
+      const result = await onExportBackup();
+      if (!result) return;
+      if (result.snapshotJson) {
+        const blob = new Blob([result.snapshotJson], {
+          type: 'application/json;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = result.destination;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+      setFeedback(
+        `バックアップを作成しました: ${result.destination}（${formatSizeLabel(result.sizeBytes)}）`,
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleClearCache = async () => {
+    setBusyAction('cache');
+    setFeedback(null);
+    try {
+      await onClearCache();
+      setFeedback('キャッシュを削除しました（索引・正本データは保持されます）');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const runtimeLabel =
+    capabilities?.runtime === 'tauri'
+      ? 'Desktop（Tauri 2 + SQLite WAL）'
+      : capabilities?.runtime === 'singlehtml-fs'
+        ? 'Single-HTML（ローカルフォルダ接続）'
+        : 'Single-HTML（スタンドアロン・スナップショット）';
+
+  return (
+    <div className="vw-scrim">
+      <button
+        type="button"
+        className="vw-scrim-backdrop"
+        aria-label="設定を閉じる"
+        tabIndex={-1}
+        onClick={onClose}
+      />
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="設定"
+        className="vw-settings-dialog"
+        onKeyDown={onDialogKeyDown}
+      >
+        <div className="vw-patch-head">
+          <h2 className="vw-patch-title">設定</h2>
+          <button
+            ref={closeBtnRef}
+            type="button"
+            className="vw-ib"
+            aria-label="設定を閉じる"
+            onClick={onClose}
+          >
+            <CloseIcon size={12} />
+          </button>
+        </div>
+
+        <div className="vw-settings-layout">
+          <div className="vw-settings-nav" role="tablist" aria-label="設定カテゴリー">
+            {SETTINGS_CATEGORIES.map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                role="tab"
+                id={`settings-tab-${cat.id}`}
+                aria-selected={category === cat.id}
+                aria-controls={`settings-panel-${cat.id}`}
+                className="vw-settings-tab"
+                onClick={() => setCategory(cat.id)}
+              >
+                {cat.label}
+              </button>
+            ))}
+          </div>
+
+          <div
+            className="vw-settings-body"
+            role="tabpanel"
+            id={`settings-panel-${category}`}
+            aria-labelledby={`settings-tab-${category}`}
+          >
+            {category === 'content' && (
+              <div className="vw-settings-sec">
+                <div className="vw-settings-row">
+                  <div className="vw-settings-meta">
+                    <span className="vw-settings-label">実行ランタイム</span>
+                    <span className="vw-settings-desc">{runtimeLabel}</span>
+                  </div>
+                </div>
+
+                <div className="vw-settings-row">
+                  <label className="vw-settings-label" htmlFor="vw-set-editor-cmd">
+                    外部エディターコマンド
+                  </label>
+                  <p className="vw-settings-desc">
+                    空欄のときは OS の既定 Markdown アプリで <code>_note.md</code> /{' '}
+                    <code>_quotation.md</code> を開きます。
+                  </p>
+                  <div className="vw-settings-inline">
+                    <input
+                      id="vw-set-editor-cmd"
+                      type="text"
+                      className="vw-inline-input"
+                      placeholder="OS 既定アプリ（例: mm_editor）"
+                      value={editorCmd}
+                      onChange={(e) => setEditorCmd(e.target.value)}
+                      onBlur={() => void handleSaveEditorCmd()}
+                    />
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      onClick={() => void handleSaveEditorCmd()}
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <div className="vw-settings-row">
+                  <label className="vw-settings-label" htmlFor="vw-set-max-mb">
+                    取り込みファイルサイズ警告上限（MB）
+                  </label>
+                  <p className="vw-settings-desc">
+                    上限を超えたファイルはクラッシュを防ぎ、リンクのみ保存へ退避できます（既定 100
+                    MB）。
+                  </p>
+                  <div className="vw-settings-inline">
+                    <input
+                      id="vw-set-max-mb"
+                      type="number"
+                      min={1}
+                      max={2048}
+                      className="vw-inline-input vw-input-num"
+                      value={maxSizeMb}
+                      onChange={(e) => setMaxSizeMb(e.target.value)}
+                      onBlur={() => void handleSaveMaxSize()}
+                    />
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      onClick={() => void handleSaveMaxSize()}
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">手動取り込み</span>
+                  <div className="vw-settings-inline">
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      onClick={() => {
+                        onClose();
+                        onOpenImportDialog();
+                      }}
+                    >
+                      URL・ファイルを取り込む…
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {category === 'raindrop' && (
+              <div className="vw-settings-sec">
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">Raindrop.io 双方向同期</span>
+                  <p className="vw-settings-desc">
+                    {capabilities?.canSyncRaindrop
+                      ? 'Test Token は OS Keychain に安全保管され、12 色ハイライト・引用メモ・独立メモの双方向同期に対応します（Phase 5 で認証接続）。'
+                      : 'Single-HTML ランタイムでは Raindrop 直接同期は無効です。差分パッチ（.webclip-patch.json）で Desktop 版へ統合してください。'}
+                  </p>
+                </div>
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">削除保護ポリシー（ADR-03）</span>
+                  <p className="vw-settings-desc">
+                    Raindrop
+                    側で完全削除された項目を検知しても、ローカル正本は無断削除せず「要確認」に隔離します。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {category === 'sync_watch' && (
+              <div className="vw-settings-sec">
+                <div className="vw-settings-row">
+                  <label className="vw-settings-label" htmlFor="vw-set-debounce">
+                    外部変更検知デバウンス（ms）
+                  </label>
+                  <p className="vw-settings-desc">
+                    外部エディターでの保存を検知するまでの待機時間です（既定 300ms）。
+                  </p>
+                  <div className="vw-settings-inline">
+                    <input
+                      id="vw-set-debounce"
+                      type="number"
+                      min={100}
+                      max={5000}
+                      step={50}
+                      className="vw-inline-input vw-input-num"
+                      value={debounceMs}
+                      onChange={(e) => setDebounceMs(e.target.value)}
+                      onBlur={() => void handleSaveDebounce()}
+                    />
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      onClick={() => void handleSaveDebounce()}
+                    >
+                      保存
+                    </button>
+                  </div>
+                </div>
+
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">外部編集競合保護（ADR-09）</span>
+                  <p className="vw-settings-desc">
+                    未編集時は自動再読込し、Viewer 編集中に外部変更を検知した場合は警告バナーから 2
+                    択で解決します。敗者側は <code>_note.conflict-&lt;timestamp&gt;.md</code>{' '}
+                    へ必ず保存されます。
+                  </p>
+                </div>
+              </div>
+            )}
+
+            {category === 'appearance' && (
+              <div className="vw-settings-sec">
+                <fieldset className="vw-settings-fieldset">
+                  <legend className="vw-settings-label">テーマ</legend>
+                  <div className="vw-seg-group">
+                    {(['Dark', 'Light'] as readonly ThemeMode[]).map((mode) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        className="vw-seg-btn"
+                        aria-pressed={settings.theme === mode}
+                        onClick={() => void onUpdateSettings({ theme: mode })}
+                      >
+                        {mode === 'Dark' ? 'Dark' : 'Light'}
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <fieldset className="vw-settings-fieldset">
+                  <legend className="vw-settings-label">読書文字サイズ</legend>
+                  <div className="vw-seg-group">
+                    {READING_SIZES.map((size) => (
+                      <button
+                        key={size}
+                        type="button"
+                        className="vw-seg-btn"
+                        aria-pressed={settings.readingFontSize === size}
+                        onClick={() => void onUpdateSettings({ readingFontSize: size })}
+                      >
+                        {size}px
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
+
+                <fieldset className="vw-settings-fieldset">
+                  <legend className="vw-settings-label">本文書体</legend>
+                  <div className="vw-seg-group">
+                    {(
+                      [
+                        ['sans', 'ゴシック'],
+                        ['serif', '明朝'],
+                      ] as readonly (readonly [ReadingFontFamily, string])[]
+                    ).map(([family, label]) => (
+                      <button
+                        key={family}
+                        type="button"
+                        className="vw-seg-btn"
+                        aria-pressed={settings.readingFontFamily === family}
+                        onClick={() => void onUpdateSettings({ readingFontFamily: family })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </fieldset>
+              </div>
+            )}
+
+            {category === 'data' && (
+              <div className="vw-settings-sec">
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">キャッシュ削除</span>
+                  <p className="vw-settings-desc">
+                    再生成可能な一時キャッシュを削除します。正本データ（クリップ・引用・メモ）は削除されません。
+                  </p>
+                  <div className="vw-settings-inline">
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleClearCache()}
+                    >
+                      キャッシュを削除
+                    </button>
+                  </div>
+                </div>
+
+                <hr className="vw-menu-sep" />
+
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">バックアップ書き出し（REQ-NFR-02）</span>
+                  <p className="vw-settings-desc">
+                    {capabilities?.runtime === 'tauri'
+                      ? 'SQLite VACUUM INTO で整合性のある state.db バックアップをワークスペースの backups/ に作成します。'
+                      : '現在の全クリップ・引用・メモ・リンクを含む JSON スナップショットを書き出します。'}
+                  </p>
+                  <div className="vw-settings-inline">
+                    <button
+                      type="button"
+                      className="vw-btn vw-btn-icon"
+                      disabled={busyAction !== null}
+                      onClick={() => void handleBackup()}
+                    >
+                      <DownloadIcon size={12} />
+                      <span>バックアップを書き出す</span>
+                    </button>
+                  </div>
+                  {lastBackup && (
+                    <div className="vw-patch-report" role="status" aria-live="polite">
+                      最新バックアップ: <code>{lastBackup.destination}</code>（
+                      {formatSizeLabel(lastBackup.sizeBytes)}）
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {feedback && (
+              <output className="vw-settings-feedback" aria-live="polite">
+                {feedback}
+              </output>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

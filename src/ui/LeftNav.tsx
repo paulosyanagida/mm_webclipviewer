@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import {
   type CollectionNode,
   MARKER_COLORS,
@@ -14,6 +14,7 @@ import {
   FolderOpenIcon,
   LayersIcon,
   NoteIcon,
+  PlusIcon,
   StarIcon,
   TagIcon,
   TrashIcon,
@@ -42,13 +43,14 @@ export interface LeftNavProps {
   readonly knownTags: readonly string[];
   readonly navCounts: NavCounts | null;
   readonly onSelectNav: (nav: NavFilter) => void;
+  readonly onCreateCollection?: (name: string) => Promise<void>;
   readonly isDrawer?: boolean;
 }
 
 /**
  * Left Navigation Sidebar (REQ-NAV-01..05, DS-6):
  * - 28px row height (`--size-row-nav`), no redundant top "表示" heading.
- * - Basic 4 filters -> collapsible Collections tree (independent folder chevron + 0.5px .indent-guides)
+ * - Basic 4 filters -> collapsible Collections tree (independent folder chevron + 0.5px .indent-guides + inline `+`)
  *   -> collapsible Tags -> collapsible 12-color Raindrop section -> footer-pinned Trash.
  */
 export function LeftNav({
@@ -57,6 +59,7 @@ export function LeftNav({
   knownTags,
   navCounts,
   onSelectNav,
+  onCreateCollection,
   isDrawer = false,
 }: LeftNavProps) {
   const [colsOpen, setColsOpen] = useState(true);
@@ -64,9 +67,26 @@ export function LeftNav({
   const [colorsOpen, setColorsOpen] = useState(true);
   const [showAllColors, setShowAllColors] = useState(false);
   const [collapsedFolders, setCollapsedFolders] = useState<Readonly<Record<string, boolean>>>({});
+  const [creatingCol, setCreatingCol] = useState(false);
+  const [newColName, setNewColName] = useState('');
+  const newColInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (creatingCol) {
+      window.setTimeout(() => newColInputRef.current?.focus(), 0);
+    }
+  }, [creatingCol]);
 
   const toggleFolder = (colId: string) => {
     setCollapsedFolders((prev) => ({ ...prev, [colId]: !prev[colId] }));
+  };
+
+  const commitCreateCollection = async () => {
+    const trimmed = newColName.trim();
+    setCreatingCol(false);
+    setNewColName('');
+    if (!trimmed || !onCreateCollection) return;
+    await onCreateCollection(trimmed);
   };
 
   const visibleColors = showAllColors
@@ -151,15 +171,57 @@ export function LeftNav({
         </div>
 
         <div className="vw-nav-sec">
-          <button
-            type="button"
-            className="vw-nav-heading"
-            aria-expanded={colsOpen}
-            onClick={() => setColsOpen((v) => !v)}
-          >
-            {colsOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
-            <span>コレクション</span>
-          </button>
+          <div className="vw-nav-heading-row">
+            <button
+              type="button"
+              className="vw-nav-heading"
+              aria-expanded={colsOpen}
+              onClick={() => setColsOpen((v) => !v)}
+            >
+              {colsOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
+              <span>コレクション</span>
+            </button>
+            {onCreateCollection && (
+              <button
+                type="button"
+                className="vw-nav-add-btn"
+                aria-label="コレクションを追加"
+                title="コレクションを追加"
+                onClick={() => {
+                  setColsOpen(true);
+                  setCreatingCol((v) => !v);
+                }}
+              >
+                <PlusIcon size={11} />
+              </button>
+            )}
+          </div>
+          {creatingCol && (
+            <div className="vw-nav-create-form">
+              <input
+                ref={newColInputRef}
+                type="text"
+                className="vw-inline-input"
+                aria-label="新しいコレクション名"
+                placeholder="コレクション名…"
+                value={newColName}
+                onChange={(e) => setNewColName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    void commitCreateCollection();
+                  } else if (e.key === 'Escape') {
+                    e.preventDefault();
+                    setCreatingCol(false);
+                    setNewColName('');
+                  }
+                }}
+                onBlur={() => {
+                  if (!newColName.trim()) setCreatingCol(false);
+                }}
+              />
+            </div>
+          )}
           {colsOpen && renderCollectionTree(collections)}
         </div>
 

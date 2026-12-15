@@ -345,3 +345,124 @@ pub fn format_duration_sec(sec: u32) -> String {
     let rem = sec % 60;
     format!("{mins}:{rem:02}")
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemLinkRef {
+    pub id: String,
+    pub title: String,
+    pub host: String,
+    pub format: ClipFormat,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemLinksData {
+    pub outgoing: Vec<ItemLinkRef>,
+    pub backlinks: Vec<ItemLinkRef>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub theme: String,
+    pub reading_font_size: u32,
+    pub reading_font_family: String,
+    pub external_editor_command: String,
+    pub watch_debounce_ms: u32,
+    pub max_import_size_mb: u32,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: "Dark".into(),
+            reading_font_size: 17,
+            reading_font_family: "sans".into(),
+            external_editor_command: String::new(),
+            watch_debounce_ms: 300,
+            max_import_size_mb: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicatePolicy {
+    #[default]
+    Detect,
+    Update,
+    CreateNew,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestClipInput {
+    pub title: String,
+    pub url: String,
+    pub format: ClipFormat,
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub original_html: Option<String>,
+    #[serde(default)]
+    pub excerpt: Option<String>,
+    #[serde(default)]
+    pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub link_only: Option<bool>,
+    #[serde(default)]
+    pub failure_reason: Option<String>,
+    #[serde(default)]
+    pub duplicate_policy: DuplicatePolicy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IngestClipResult {
+    pub status: String,
+    pub item: ClipItem,
+    pub canonical_url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalNoteChange {
+    pub item_id: String,
+    pub disk_note: String,
+    pub disk_hash: String,
+    pub changed: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictResolution {
+    KeepExternal,
+    KeepViewer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConflictResolutionResult {
+    pub active_note: String,
+    pub active_hash: String,
+    pub conflict_file: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupResult {
+    pub destination: String,
+    pub size_bytes: u64,
+    pub created_at: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot_json: Option<String>,
+}
