@@ -1,0 +1,329 @@
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use crate::CoreResult;
+use crate::model::{Marker, MarkerColor};
+
+/// Atomically writes UTF-8 text via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
+pub fn write_text_atomic(path: &Path, content: &str) -> CoreResult<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("webclip")
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    {
+        let file = File::create(&tmp_path)?;
+        let mut writer = BufWriter::new(&file);
+        writer.write_all(content.as_bytes())?;
+        writer.flush()?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+/// Strips the canonical leading `# <title>_note` H1 header used on disk (ADR-02).
+pub fn strip_note_disk_header(markdown: &str) -> String {
+    let normalized = markdown.replace("\r\n", "\n");
+    let trimmed = normalized.trim();
+    if let Some(first_nl) = trimmed.find('\n') {
+        let first_line = trimmed[..first_nl].trim();
+        if first_line.starts_with("# ") && first_line.ends_with("_note") {
+            return trimmed[first_nl + 1..].trim().to_string();
+        }
+    } else if trimmed.starts_with("# ") && trimmed.ends_with("_note") {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// Wraps note body Markdown with the canonical `# <title>_note` H1 for disk persistence.
+pub fn format_note_for_disk(title: &str, body_markdown: &str) -> String {
+    let clean_body = strip_note_disk_header(body_markdown);
+    if clean_body.is_empty() {
+        format!("# {title}_note\n")
+    } else {
+        format!("# {title}_note\n\n{clean_body}\n")
+    }
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.as_bytes() {
+        let b = *byte;
+        let is_unreserved = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'~' | b'!' | b'\'' | b'(' | b')' | b'*'
+            );
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = &input[i + 1..i + 3];
+            if let Ok(val) = u8::from_str_radix(hex, 16) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+/// Serializes markers into `<file_stem>_quotation.md` matching `src/core/markdown/companion.ts` 1:1.
+pub fn serialize_quotation_markdown(title: &str, markers: &[Marker]) -> String {
+    let mut sorted = markers.to_vec();
+    sorted.sort_by(|a, b| a.order.total_cmp(&b.order).then_with(|| a.id.cmp(&b.id)));
+
+    let mut sections = Vec::with_capacity(sorted.len());
+    for m in &sorted {
+        let quote_lines = m
+            .quote
+            .replace("\r\n", "\n")
+            .split('\n')
+            .map(|line| {
+                if line.is_empty() {
+                    ">".to_string()
+                } else {
+                    format!("> {line}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let mut meta_parts = vec![
+            format!("id={}", percent_encode(&m.id)),
+            format!("color={}", m.color.as_str()),
+            format!("order={}", m.order),
+        ];
+        if !m.anchor.is_empty() {
+            meta_parts.push(format!("anchor={}", percent_encode(&m.anchor)));
+        }
+        if !m.created.is_empty() {
+            meta_parts.push(format!("created={}", percent_encode(&m.created)));
+        }
+        if m.manual.unwrap_or(false) {
+            meta_parts.push("manual=1".to_string());
+        }
+        let meta_line = format!("<!-- wc:{} -->", meta_parts.join(" "));
+
+        let note_trimmed = m
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .replace("\r\n", "\n")
+            .trim()
+            .to_string();
+        if note_trimmed.is_empty() {
+            sections.push(format!("{quote_lines}\n{meta_line}"));
+        } else {
+            sections.push(format!("{quote_lines}\n{meta_line}\n\n{note_trimmed}"));
+        }
+    }
+
+    let body = sections.join("\n\n---\n\n");
+    if body.is_empty() {
+        format!("# {title}_quotation\n")
+    } else {
+        format!("# {title}_quotation\n\n{body}\n")
+    }
+}
+
+fn parse_meta_comment(line: &str) -> Option<Vec<(String, String)>> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
+    let rest = inner.strip_prefix("wc:")?.trim();
+    let mut pairs = Vec::new();
+    for tok in rest.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=')
+            && !k.is_empty()
+        {
+            pairs.push((k.trim().to_string(), percent_decode(v.trim())));
+        }
+    }
+    Some(pairs)
+}
+
+/// Parses `<file_stem>_quotation.md` back into structured `Marker` records (12 colors + inline quote notes).
+pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
+    let normalized = markdown.replace("\r\n", "\n");
+    let mut body = normalized.trim();
+    if body.is_empty() {
+        return Vec::new();
+    }
+
+    if let Some(first_nl) = body.find('\n') {
+        let first_line = body[..first_nl].trim();
+        if first_line.starts_with("# ") && first_line.ends_with("_quotation") {
+            body = body[first_nl + 1..].trim();
+        }
+    } else if body.starts_with("# ") && body.ends_with("_quotation") {
+        return Vec::new();
+    }
+
+    if body.is_empty() {
+        return Vec::new();
+    }
+
+    let mut markers = Vec::new();
+    for (idx, raw_block) in body.split("\n---\n").enumerate() {
+        let block = raw_block.trim();
+        if block.is_empty() {
+            continue;
+        }
+        let lines: Vec<&str> = block.split('\n').collect();
+        let mut cursor = 0usize;
+        let mut quote_lines = Vec::new();
+        while cursor < lines.len() {
+            let line = lines[cursor];
+            if let Some(rest) = line.strip_prefix("> ") {
+                quote_lines.push(rest);
+                cursor += 1;
+            } else if line == ">" {
+                quote_lines.push("");
+                cursor += 1;
+            } else {
+                break;
+            }
+        }
+
+        let meta = if cursor < lines.len() {
+            let parsed = parse_meta_comment(lines[cursor]);
+            if parsed.is_some() {
+                cursor += 1;
+            }
+            parsed
+        } else {
+            None
+        };
+
+        let remaining_note = lines[cursor..].join("\n").trim().to_string();
+        let quote_text = quote_lines.join("\n").trim().to_string();
+        if quote_text.is_empty() && remaining_note.is_empty() {
+            continue;
+        }
+
+        let get_meta = |key: &str| -> Option<String> {
+            meta.as_ref()
+                .and_then(|pairs| pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone()))
+        };
+
+        let order = get_meta("order")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|n| n.is_finite())
+            .unwrap_or(((idx + 1) * 10) as f64);
+        let id = get_meta("id")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("mk-ext-{}", idx + 1));
+        let color = get_meta("color")
+            .map(|c| MarkerColor::normalize(&c))
+            .unwrap_or(MarkerColor::Yellow);
+        let anchor = get_meta("anchor").unwrap_or_default();
+        let created = get_meta("created").unwrap_or_default();
+        let manual_flag = get_meta("manual").as_deref() == Some("1") || meta.is_none();
+
+        markers.push(Marker {
+            id,
+            item_id: item_id.to_string(),
+            child_id: None,
+            order,
+            color,
+            quote: if quote_text.is_empty() {
+                remaining_note.clone()
+            } else {
+                quote_text.clone()
+            },
+            note: if !quote_text.is_empty() && !remaining_note.is_empty() {
+                Some(remaining_note)
+            } else {
+                None
+            },
+            anchor,
+            created,
+            manual: if manual_flag { Some(true) } else { None },
+        });
+    }
+
+    markers
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn round_trips_12_color_quotations_inline_notes_and_legacy_aliases() {
+        let markers = vec![
+            Marker {
+                id: "mk-1".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 10.0,
+                color: MarkerColor::Teal,
+                quote: "2文字の検索語は2-gram索引へ切り替える。".into(),
+                note: Some("30,000件で p95 3.46ms 実測済み".into()),
+                anchor: "§2「短い語」".into(),
+                created: "2026-12-15".into(),
+                manual: None,
+            },
+            Marker {
+                id: "mk-2".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 20.0,
+                color: MarkerColor::Orange,
+                quote: "外部通信を完全に遮断する。".into(),
+                note: None,
+                anchor: String::new(),
+                created: "2026-12-15".into(),
+                manual: Some(true),
+            },
+        ];
+
+        let md = serialize_quotation_markdown("SQLite FTS5", &markers);
+        let reparsed = parse_quotation_markdown("wc-1", &md);
+        assert_eq!(reparsed, markers);
+
+        // Legacy 4-color alias normalization (`amber` -> `yellow`, `violet` -> `purple`)
+        let legacy = "# Legacy_quotation\n\n> 旧色引用\n<!-- wc:id=mk-old color=violet order=10 -->\n\n注釈あり\n";
+        let parsed_legacy = parse_quotation_markdown("wc-1", legacy);
+        assert_eq!(parsed_legacy.len(), 1);
+        assert_eq!(parsed_legacy[0].color, MarkerColor::Purple);
+        assert_eq!(parsed_legacy[0].note.as_deref(), Some("注釈あり"));
+    }
+
+    #[test]
+    fn writes_companion_note_atomically_and_strips_h1_header() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("clips/a/sample_note.md");
+        let body = "## 要点\n\n> [!TIP] 実測\n> 非常に高速";
+        let disk = format_note_for_disk("Sample", body);
+        write_text_atomic(&path, &disk).expect("atomic write");
+        assert!(!path.with_file_name(".sample_note.md.tmp").exists());
+
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(raw.starts_with("# Sample_note\n\n"));
+        assert_eq!(strip_note_disk_header(&raw), body);
+    }
+}

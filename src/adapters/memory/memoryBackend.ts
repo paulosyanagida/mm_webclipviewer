@@ -201,8 +201,28 @@ export class MemoryBackend implements BackendPort {
     return this.items.find((i) => i.id === id && !i.trashedAt) ?? null;
   }
 
+  async getOriginalHtml(itemId: string): Promise<string | null> {
+    const item = this.items.find((i) => i.id === itemId);
+    if (!item) return null;
+    if (item.originalHtml !== undefined) return item.originalHtml;
+    if (item.format === 'html' || item.format === 'bundle') {
+      const escapedTitle = item.title
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      const escapedBody = item.body
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      return `<article><h1>${escapedTitle}</h1><p>${escapedBody}</p></article>`;
+    }
+    return null;
+  }
+
   async getMarkers(itemId: string): Promise<readonly Marker[]> {
-    return this.markers.filter((m) => m.itemId === itemId).sort((a, b) => a.order - b.order);
+    return [...(this.markersByItem.get(itemId) ?? [])].sort(
+      (a, b) => a.order - b.order || a.id.localeCompare(b.id),
+    );
   }
 
   async getNote(itemId: string): Promise<string> {
@@ -233,6 +253,50 @@ export class MemoryBackend implements BackendPort {
     const trimmed = markdown.trim();
     if (trimmed) this.notes.set(itemId, trimmed);
     else this.notes.delete(itemId);
+  }
+
+  async upsertMarker(marker: Marker): Promise<Marker> {
+    const normalized: Marker = {
+      ...marker,
+      color: normalizeMarkerColor(marker.color),
+    };
+    const idx = this.markers.findIndex((m) => m.id === normalized.id);
+    if (idx >= 0) this.markers[idx] = normalized;
+    else this.markers.push(normalized);
+    this.rebuildMarkerBucket(normalized.itemId);
+    return normalized;
+  }
+
+  async deleteMarker(itemId: string, markerId: string): Promise<void> {
+    const idx = this.markers.findIndex((m) => m.itemId === itemId && m.id === markerId);
+    if (idx >= 0) {
+      this.markers.splice(idx, 1);
+      this.rebuildMarkerBucket(itemId);
+    }
+  }
+
+  async replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]> {
+    for (let i = this.markers.length - 1; i >= 0; i -= 1) {
+      if (this.markers[i]?.itemId === itemId) {
+        this.markers.splice(i, 1);
+      }
+    }
+    const normalized = markers.map((m) => ({
+      ...m,
+      itemId,
+      color: normalizeMarkerColor(m.color),
+    }));
+    this.markers.push(...normalized);
+    this.rebuildMarkerBucket(itemId);
+    return this.getMarkers(itemId);
+  }
+
+  private rebuildMarkerBucket(itemId: string): void {
+    const next = this.markers
+      .filter((m) => m.itemId === itemId)
+      .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+    if (next.length > 0) this.markersByItem.set(itemId, next);
+    else this.markersByItem.delete(itemId);
   }
 
   private activeItems(): ClipItem[] {

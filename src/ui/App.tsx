@@ -2,7 +2,8 @@ import { type CSSProperties, useCallback, useEffect, useRef, useState } from 're
 import type { BackendPort } from '../core/ports/backend';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
 import { CommandPalette } from './CommandPalette';
-import { ArrowLeftIcon, CheckIcon, MaximizeIcon, MinimizeIcon, StarIcon } from './icons';
+import { DocViewerPane } from './DocViewerPane';
+import { InspectorPane } from './InspectorPane';
 import { LeftNav } from './LeftNav';
 import { ListPane } from './ListPane';
 import { PaneResizer } from './PaneResizer';
@@ -21,7 +22,10 @@ function getViewportTier(): ViewportTier {
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+    return true;
+  }
+  return target.closest('[contenteditable="true"]') !== null;
 }
 
 export interface AppProps {
@@ -52,7 +56,21 @@ export function App({ backend }: AppProps) {
     window.setTimeout(() => searchInputRef.current?.focus(), 0);
   }, [actions, state.leftStage, viewport]);
 
-  // Global keyboard shortcuts (REQ-KBD-01, REQ-MGMT-04)
+  const copyText = useCallback(
+    (text: string, label: string) => {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+          void navigator.clipboard.writeText(text);
+        }
+        actions.announce(`${label}をコピーしました`);
+      } catch {
+        actions.announce(`${label}のコピーに失敗しました`);
+      }
+    },
+    [actions],
+  );
+
+  // Global keyboard shortcuts (REQ-KBD-01, REQ-KBD-02, REQ-MGMT-04)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -77,7 +95,14 @@ export function App({ backend }: AppProps) {
         }
       }
 
-      if (state.paletteOpen || isEditableElement(e.target) || e.metaKey || e.ctrlKey || e.altKey) {
+      if (
+        state.paletteOpen ||
+        isEditableElement(e.target) ||
+        e.metaKey ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.isComposing
+      ) {
         return;
       }
 
@@ -99,6 +124,12 @@ export function App({ backend }: AppProps) {
       } else if (e.key === 'f' && activeEntry) {
         e.preventDefault();
         void actions.toggleFav(activeEntry.item.id);
+      } else if (e.key === 'm' && activeEntry) {
+        e.preventDefault();
+        actions.toggleInspectorTab('note');
+      } else if (e.key === 'z' || e.key === 'Z') {
+        e.preventDefault();
+        void actions.undo();
       }
     };
 
@@ -111,6 +142,7 @@ export function App({ backend }: AppProps) {
   const showDockedNav = isWide && state.leftStage === 2;
   const showListPane = isNarrow ? state.mobilePane === 'list' : !isWide || state.leftStage > 0;
   const showDocPane = isNarrow ? state.mobilePane === 'doc' : true;
+  const showInspector = showDocPane && state.inspectorTab !== null && activeEntry !== null;
 
   const gridStyle: CSSProperties = {
     '--nav-w': `${state.paneWidths.nav}px`,
@@ -178,12 +210,10 @@ export function App({ backend }: AppProps) {
         {showListPane && (
           <>
             <ListPane
-              nav={state.nav}
-              totalActiveCount={state.navCounts?.all ?? 0}
               entries={state.entries}
               selectedId={activeEntry?.item.id ?? null}
-              isLoading={state.isLoading}
-              errorMessage={state.errorMessage}
+              nav={state.nav}
+              totalActiveCount={state.navCounts?.all ?? 0}
               searchInput={state.searchInput}
               parsedSearch={state.parsedSearch}
               sort={state.sort}
@@ -192,6 +222,8 @@ export function App({ backend }: AppProps) {
               filterTags={state.filterTags}
               filterColors={state.filterColors}
               knownTags={state.knownTags}
+              isLoading={state.isLoading}
+              errorMessage={state.errorMessage}
               searchInputRef={searchInputRef}
               onSearchInput={actions.setSearchInput}
               onCommitSearch={actions.commitSearch}
@@ -224,83 +256,96 @@ export function App({ backend }: AppProps) {
         )}
 
         {showDocPane && (
-          <section className="vw-pane vw-doc-pane" aria-label="本文">
-            <div className="vw-doc-topbar" role="toolbar" aria-label="文書操作">
-              {isNarrow && (
-                <button
-                  type="button"
-                  className="vw-back-btn"
-                  aria-label="一覧に戻る"
-                  onClick={() => actions.setMobilePane('list')}
-                >
-                  <ArrowLeftIcon size={13} />
-                  <span>一覧</span>
-                </button>
-              )}
-              <span className="vw-spacer" />
-              {activeEntry && (
-                <>
-                  <button
-                    type="button"
-                    className="vw-ib is-fav"
-                    aria-pressed={activeEntry.item.fav}
-                    aria-label="お気に入り"
-                    title="お気に入り（f）"
-                    onClick={() => void actions.toggleFav(activeEntry.item.id)}
-                  >
-                    <StarIcon filled={activeEntry.item.fav} />
-                  </button>
-                  <button
-                    type="button"
-                    className="vw-ib is-read"
-                    aria-pressed={!activeEntry.item.unread}
-                    aria-label="既読を切り替え"
-                    title={activeEntry.item.unread ? '既読にする（e）' : '未読に戻す（e）'}
-                    onClick={() => void actions.toggleRead(activeEntry.item.id)}
-                  >
-                    <CheckIcon />
-                  </button>
-                </>
-              )}
-              {isWide && (
-                <button
-                  type="button"
-                  className="vw-ib"
-                  aria-pressed={state.leftStage === 0}
-                  aria-label={state.leftStage === 0 ? '全画面を解除' : '本文を全画面表示'}
-                  title={state.leftStage === 0 ? '全画面を解除' : '本文を全画面表示'}
-                  onClick={handleToggleFullscreenDoc}
-                >
-                  {state.leftStage === 0 ? <MinimizeIcon size={13} /> : <MaximizeIcon size={13} />}
-                </button>
-              )}
-            </div>
+          <div className={`vw-doc-cluster${showInspector && !isNarrow ? ' has-inspector' : ''}`}>
+            <DocViewerPane
+              item={activeEntry?.item ?? null}
+              markers={state.selectedMarkers}
+              hasNote={state.selectedNote.trim().length > 0}
+              originalHtml={state.selectedOriginalHtml}
+              docViewMode={state.docViewMode}
+              inspectorTab={state.inspectorTab}
+              imageZoom={state.imageZoom}
+              theme={state.theme}
+              capabilities={state.capabilities}
+              isWide={isWide}
+              isNarrow={isNarrow}
+              isFullscreenDoc={state.leftStage === 0}
+              undoCount={state.undoCount}
+              onBackToList={() => actions.setMobilePane('list')}
+              onSetDocViewMode={actions.setDocViewMode}
+              onToggleInspectorTab={actions.toggleInspectorTab}
+              onAdjustImageZoom={actions.adjustImageZoom}
+              onResetImageZoom={actions.resetImageZoom}
+              onToggleFav={() => {
+                if (activeEntry) void actions.toggleFav(activeEntry.item.id);
+              }}
+              onToggleRead={() => {
+                if (activeEntry) void actions.toggleRead(activeEntry.item.id);
+              }}
+              onToggleFullscreenDoc={handleToggleFullscreenDoc}
+              onFocusMarker={actions.focusMarker}
+              onCreateMarkerFromSelection={(quote, color) => {
+                if (!activeEntry) return;
+                void actions.createMarker({
+                  itemId: activeEntry.item.id,
+                  quote,
+                  color,
+                });
+              }}
+              onUndo={() => void actions.undo()}
+              onCopyUrl={(url) => copyText(url, 'URL')}
+            />
 
-            <div className="vw-scroll">
-              {activeEntry ? (
-                <article className="vw-doc-article">
-                  <h1 id="doc-h1">{activeEntry.item.title}</h1>
-                  <p>{activeEntry.item.body}</p>
-                  {state.selectedMarkers.length > 0 && (
-                    <section className="vw-doc-quotes" aria-label="引用">
-                      {state.selectedMarkers.map((m) => (
-                        <blockquote key={m.id} className={`vw-quote c-${m.color}`}>
-                          <p className="vw-quote-text">{m.quote}</p>
-                          {m.note && <p className="vw-quote-note">{m.note}</p>}
-                        </blockquote>
-                      ))}
-                    </section>
-                  )}
-                </article>
-              ) : (
-                <div className="vw-empty">
-                  <p>表示する記事がありません</p>
-                </div>
-              )}
-            </div>
-          </section>
+            {showInspector && state.inspectorTab && activeEntry && !isNarrow && (
+              <InspectorPane
+                tab={state.inspectorTab}
+                item={activeEntry.item}
+                markers={state.selectedMarkers}
+                note={state.selectedNote}
+                focusedMarkerId={state.focusedMarkerId}
+                onClose={() => actions.setInspectorTab(null)}
+                onCreateMarker={actions.createMarker}
+                onUpdateMarkerColor={actions.updateMarkerColor}
+                onUpdateMarkerNote={actions.updateMarkerNote}
+                onDeleteMarker={actions.deleteMarker}
+                onDeleteAllMarkers={actions.deleteAllMarkers}
+                onSaveNote={(itemId, md, opts) => void actions.saveNote(itemId, md, opts)}
+                onCopyText={copyText}
+              />
+            )}
+          </div>
         )}
       </main>
+
+      {/* Narrow viewport nested Inspector sheet */}
+      {showInspector && state.inspectorTab && activeEntry && isNarrow && (
+        <div className="vw-scrim is-sheet-scrim">
+          <button
+            type="button"
+            className="vw-scrim-backdrop"
+            aria-label="インスペクターを閉じる"
+            tabIndex={-1}
+            onClick={() => actions.setInspectorTab(null)}
+          />
+          <div className="vw-narrow-sheet">
+            <InspectorPane
+              tab={state.inspectorTab}
+              item={activeEntry.item}
+              markers={state.selectedMarkers}
+              note={state.selectedNote}
+              focusedMarkerId={state.focusedMarkerId}
+              onClose={() => actions.setInspectorTab(null)}
+              onCreateMarker={actions.createMarker}
+              onUpdateMarkerColor={actions.updateMarkerColor}
+              onUpdateMarkerNote={actions.updateMarkerNote}
+              onDeleteMarker={actions.deleteMarker}
+              onDeleteAllMarkers={actions.deleteAllMarkers}
+              onSaveNote={(itemId, md, opts) => void actions.saveNote(itemId, md, opts)}
+              onCopyText={copyText}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Medium / Narrow overlay LeftNav drawer with scrim (REQ-SHELL-05a/05b) */}
       {!isWide && state.navDrawerOpen && (
@@ -344,6 +389,11 @@ export function App({ backend }: AppProps) {
         }}
         onFocusSearch={focusSearch}
       />
+
+      {/* Screen-reader polite status announcement (REQ-KBD-03) */}
+      <output className="vw-sr-only" aria-live="polite">
+        {state.statusAnnouncement}
+      </output>
     </div>
   );
 }

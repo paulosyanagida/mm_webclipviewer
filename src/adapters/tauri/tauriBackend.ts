@@ -9,7 +9,7 @@ import type {
   RuntimeCapabilities,
 } from '../../core/types/clip';
 import { MemoryBackend } from '../memory/memoryBackend';
-import { createReadOnlyIpcBindings, type IpcInvokeFn, type ReadOnlyIpcBindings } from './bindings';
+import { createTauriIpcBindings, type IpcInvokeFn, type TauriIpcBindings } from './bindings';
 
 export interface TauriBackendOptions {
   /** Optional custom IPC invoker (used by unit tests to verify wire payloads without a Tauri shell). */
@@ -19,17 +19,16 @@ export interface TauriBackendOptions {
 }
 
 /**
- * Tauri 2 IPC backend adapter (Phase 1A: Read-Only IPC wired via `bindings.ts`).
+ * Tauri 2 IPC backend adapter (Phase 1A Read + Phase 2A Transactional Writes wired via `bindings.ts`).
  * This directory (`src/adapters/tauri/`) is the ONLY place allowed to import `@tauri-apps/*`.
- * Write commands (`toggleFav`, `toggleRead`, `saveNote`) are wired in Phase 2A.
  */
 export class TauriBackend implements BackendPort {
-  private readonly ipc: ReadOnlyIpcBindings;
+  private readonly ipc: TauriIpcBindings;
   private readonly fallback = new MemoryBackend();
   private readonly strictIpc: boolean;
 
   constructor(options: TauriBackendOptions = {}) {
-    this.ipc = createReadOnlyIpcBindings(options.invoker);
+    this.ipc = createTauriIpcBindings(options.invoker);
     this.strictIpc = options.strictIpc ?? false;
   }
 
@@ -47,70 +46,104 @@ export class TauriBackend implements BackendPort {
   }
 
   async listCollections(): Promise<readonly CollectionNode[]> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.listCollections(),
       () => this.fallback.listCollections(),
     );
   }
 
   async listKnownTags(): Promise<readonly string[]> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.listKnownTags(),
       () => this.fallback.listKnownTags(),
     );
   }
 
   async getNavCounts(): Promise<NavCounts> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.getNavCounts(),
       () => this.fallback.getNavCounts(),
     );
   }
 
   async queryItems(query: ListQuery): Promise<readonly ListEntry[]> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.queryItems(query),
       () => this.fallback.queryItems(query),
     );
   }
 
   async getItem(id: string): Promise<ClipItem | null> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.getItem(id),
       () => this.fallback.getItem(id),
     );
   }
 
+  async getOriginalHtml(itemId: string): Promise<string | null> {
+    return this.callIpc(
+      () => this.ipc.getOriginalHtml(itemId),
+      () => this.fallback.getOriginalHtml(itemId),
+    );
+  }
+
   async getMarkers(itemId: string): Promise<readonly Marker[]> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.getMarkers(itemId),
       () => this.fallback.getMarkers(itemId),
     );
   }
 
   async getNote(itemId: string): Promise<string> {
-    return this.callReadOnly(
+    return this.callIpc(
       () => this.ipc.getNote(itemId),
       () => this.fallback.getNote(itemId),
     );
   }
 
   async toggleFav(id: string): Promise<ClipItem | null> {
-    // Phase 2A wires transactional Rust write IPC here
-    return this.fallback.toggleFav(id);
+    return this.callIpc(
+      () => this.ipc.toggleFav(id),
+      () => this.fallback.toggleFav(id),
+    );
   }
 
   async toggleRead(id: string): Promise<ClipItem | null> {
-    // Phase 2A wires transactional Rust write IPC here
-    return this.fallback.toggleRead(id);
+    return this.callIpc(
+      () => this.ipc.toggleRead(id),
+      () => this.fallback.toggleRead(id),
+    );
   }
 
   async saveNote(itemId: string, markdown: string): Promise<void> {
-    // Phase 2A wires atomic companion `_note.md` write IPC here
-    return this.fallback.saveNote(itemId, markdown);
+    return this.callIpc(
+      () => this.ipc.saveNote(itemId, markdown),
+      () => this.fallback.saveNote(itemId, markdown),
+    );
   }
 
-  private async callReadOnly<T>(ipcFn: () => Promise<T>, fallbackFn: () => Promise<T>): Promise<T> {
+  async upsertMarker(marker: Marker): Promise<Marker> {
+    return this.callIpc(
+      () => this.ipc.upsertMarker(marker),
+      () => this.fallback.upsertMarker(marker),
+    );
+  }
+
+  async deleteMarker(itemId: string, markerId: string): Promise<void> {
+    return this.callIpc(
+      () => this.ipc.deleteMarker(itemId, markerId),
+      () => this.fallback.deleteMarker(itemId, markerId),
+    );
+  }
+
+  async replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]> {
+    return this.callIpc(
+      () => this.ipc.replaceMarkers(itemId, markers),
+      () => this.fallback.replaceMarkers(itemId, markers),
+    );
+  }
+
+  private async callIpc<T>(ipcFn: () => Promise<T>, fallbackFn: () => Promise<T>): Promise<T> {
     try {
       return await ipcFn();
     } catch (err) {

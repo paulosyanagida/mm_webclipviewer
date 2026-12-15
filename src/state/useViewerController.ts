@@ -2,20 +2,31 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createBackend } from '../adapters/runtime';
 import type { BackendPort } from '../core/ports/backend';
 import { parseSearchQuery, removeSearchOperatorToken } from '../core/query/search';
-import type {
-  ClipFormat,
-  CollectionNode,
-  ListEntry,
-  ListViewMode,
-  Marker,
-  MarkerColor,
-  NavCounts,
-  NavFilter,
-  ParsedSearchQuery,
-  RuntimeCapabilities,
-  SortOption,
-  ThemeMode,
+import {
+  type ClipFormat,
+  type CollectionNode,
+  type DocViewMode,
+  type InspectorTab,
+  type ListEntry,
+  type ListViewMode,
+  type Marker,
+  type MarkerColor,
+  type NavCounts,
+  type NavFilter,
+  normalizeMarkerColor,
+  type ParsedSearchQuery,
+  type RuntimeCapabilities,
+  type SortOption,
+  type ThemeMode,
 } from '../core/types/clip';
+import {
+  clearUndoStack,
+  createUndoStack,
+  popUndoEntry,
+  pushUndoEntry,
+  type UndoEntry,
+  type UndoStackState,
+} from '../core/undo/undoStack';
 
 export type LeftStage = 2 | 1 | 0;
 
@@ -69,6 +80,30 @@ function saveStoredPaneWidths(widths: PaneWidths): void {
   }
 }
 
+function todayIsoDate(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+function makeMarkerId(): string {
+  const rand = Math.random().toString(36).slice(2, 7);
+  return `mk-${Date.now().toString(36)}-${rand}`;
+}
+
+export interface CreateMarkerInput {
+  readonly itemId: string;
+  readonly quote: string;
+  readonly color: MarkerColor;
+  readonly note?: string;
+  readonly anchor?: string;
+  readonly order?: number;
+  readonly manual?: boolean;
+}
+
+export interface SaveNoteOptions {
+  readonly recordUndo?: boolean;
+  readonly previousNote?: string;
+}
+
 export interface ViewerState {
   readonly ready: boolean;
   readonly isLoading: boolean;
@@ -85,6 +120,9 @@ export interface ViewerState {
   readonly parsedSearch: ParsedSearchQuery;
   readonly sort: SortOption;
   readonly viewMode: ListViewMode;
+  readonly docViewMode: DocViewMode;
+  readonly inspectorTab: InspectorTab | null;
+  readonly imageZoom: number;
   readonly filterFormats: readonly ClipFormat[];
   readonly filterTags: readonly string[];
   readonly filterColors: readonly MarkerColor[];
@@ -96,6 +134,10 @@ export interface ViewerState {
   readonly selectedId: string | null;
   readonly selectedMarkers: readonly Marker[];
   readonly selectedNote: string;
+  readonly selectedOriginalHtml: string | null;
+  readonly focusedMarkerId: string | null;
+  readonly undoCount: number;
+  readonly statusAnnouncement: string;
 }
 
 export interface ViewerActions {
@@ -116,6 +158,12 @@ export interface ViewerActions {
   readonly clearAllFilters: () => void;
   readonly setSort: (sort: SortOption) => void;
   readonly setViewMode: (mode: ListViewMode) => void;
+  readonly setDocViewMode: (mode: DocViewMode) => void;
+  readonly toggleInspectorTab: (tab: InspectorTab) => void;
+  readonly setInspectorTab: (tab: InspectorTab | null) => void;
+  readonly adjustImageZoom: (delta: number) => void;
+  readonly resetImageZoom: () => void;
+  readonly focusMarker: (markerId: string | null) => void;
   readonly toggleFormatFilter: (fmt: ClipFormat) => void;
   readonly clearFormatFilters: () => void;
   readonly toggleTagFilter: (tag: string) => void;
@@ -127,6 +175,19 @@ export interface ViewerActions {
   readonly selectRelative: (delta: -1 | 1) => void;
   readonly toggleFav: (id: string) => Promise<void>;
   readonly toggleRead: (id: string) => Promise<void>;
+  readonly createMarker: (input: CreateMarkerInput) => Promise<Marker | null>;
+  readonly updateMarkerColor: (
+    itemId: string,
+    markerId: string,
+    color: MarkerColor,
+  ) => Promise<void>;
+  readonly updateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
+  readonly deleteMarker: (itemId: string, markerId: string) => Promise<void>;
+  readonly deleteAllMarkers: (itemId: string) => Promise<void>;
+  readonly saveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => Promise<void>;
+  readonly undo: () => Promise<void>;
+  readonly clearUndoHistory: () => void;
+  readonly announce: (message: string) => void;
   readonly retry: () => void;
 }
 
@@ -149,6 +210,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [committedSearch, setCommittedSearch] = useState('');
   const [sort, setSort] = useState<SortOption>('saved-desc');
   const [viewMode, setViewMode] = useState<ListViewMode>('list');
+  const [docViewMode, setDocViewModeState] = useState<DocViewMode>('md');
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
+  const [imageZoom, setImageZoom] = useState(100);
   const [filterFormats, setFilterFormats] = useState<readonly ClipFormat[]>([]);
   const [filterTags, setFilterTags] = useState<readonly string[]>([]);
   const [filterColors, setFilterColors] = useState<readonly MarkerColor[]>([]);
@@ -160,9 +224,19 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedMarkers, setSelectedMarkers] = useState<readonly Marker[]>([]);
   const [selectedNote, setSelectedNote] = useState('');
+  const [selectedOriginalHtml, setSelectedOriginalHtml] = useState<string | null>(null);
+  const [focusedMarkerId, setFocusedMarkerId] = useState<string | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [undoCount, setUndoCount] = useState(0);
+  const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
+  const undoStackRef = useRef<UndoStackState>(createUndoStack());
+  const selectedIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
 
   useEffect(() => {
     if (injectedBackend) {
@@ -187,6 +261,23 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, [paneWidths]);
 
   const parsedSearch = useMemo(() => parseSearchQuery(committedSearch), [committedSearch]);
+
+  const pushUndo = useCallback((entry: Omit<UndoEntry, 'id'>) => {
+    undoStackRef.current = pushUndoEntry(undoStackRef.current, {
+      id: `undo-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ...entry,
+    });
+    setUndoCount(undoStackRef.current.entries.length);
+  }, []);
+
+  const clearUndoHistory = useCallback(() => {
+    undoStackRef.current = clearUndoStack();
+    setUndoCount(0);
+  }, []);
+
+  const announce = useCallback((message: string) => {
+    setStatusAnnouncement(message);
+  }, []);
 
   const refreshList = useCallback(async () => {
     if (!backend) return;
@@ -235,28 +326,69 @@ export function useViewerController(injectedBackend?: BackendPort): {
     void refreshList();
   }, [refreshList]);
 
+  const reloadSelectedDetail = useCallback(
+    async (itemId: string) => {
+      if (!backend) return;
+      const [mks, note, html] = await Promise.all([
+        backend.getMarkers(itemId),
+        backend.getNote(itemId),
+        backend.getOriginalHtml(itemId),
+      ]);
+      if (selectedIdRef.current !== itemId) return;
+      setSelectedMarkers(mks);
+      setSelectedNote(note);
+      setSelectedOriginalHtml(html);
+    },
+    [backend],
+  );
+
   useEffect(() => {
     if (!backend || !selectedId) {
       setSelectedMarkers([]);
       setSelectedNote('');
+      setSelectedOriginalHtml(null);
+      setFocusedMarkerId(null);
       return;
     }
     let active = true;
-    void Promise.all([backend.getMarkers(selectedId), backend.getNote(selectedId)])
-      .then(([mks, note]) => {
+    setFocusedMarkerId(null);
+    setImageZoom(100);
+    void Promise.all([
+      backend.getMarkers(selectedId),
+      backend.getNote(selectedId),
+      backend.getOriginalHtml(selectedId),
+    ])
+      .then(([mks, note, html]) => {
         if (!active) return;
         setSelectedMarkers(mks);
         setSelectedNote(note);
+        setSelectedOriginalHtml(html);
       })
       .catch(() => {
         if (!active) return;
         setSelectedMarkers([]);
         setSelectedNote('');
+        setSelectedOriginalHtml(null);
       });
     return () => {
       active = false;
     };
   }, [backend, selectedId]);
+
+  // REQ-INSP-02 & REQ-DOC-03a: Auto-fallback outline tab on image/video and reset non-HTML view mode
+  useEffect(() => {
+    const activeItem = entries.find((e) => e.item.id === selectedId)?.item;
+    if (!activeItem) return;
+    if (
+      (activeItem.format === 'image' || activeItem.format === 'video') &&
+      inspectorTab === 'outline'
+    ) {
+      setInspectorTab('info');
+    }
+    if (activeItem.format !== 'html' && activeItem.format !== 'bundle' && docViewMode !== 'md') {
+      setDocViewModeState('md');
+    }
+  }, [docViewMode, entries, inspectorTab, selectedId]);
 
   const cycleLeftStage = useCallback(() => {
     setLeftStage((prev) => (prev === 2 ? 1 : prev === 1 ? 0 : 2));
@@ -322,6 +454,31 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setNavState('all');
   }, []);
 
+  const setDocViewMode = useCallback((mode: DocViewMode) => {
+    setDocViewModeState(mode);
+    // REQ-DOC-03a: entering Split auto-collapses right inspector (can be re-opened independently)
+    if (mode === 'split') {
+      setInspectorTab(null);
+    }
+  }, []);
+
+  const toggleInspectorTab = useCallback((tab: InspectorTab) => {
+    setInspectorTab((prev) => (prev === tab ? null : tab));
+  }, []);
+
+  const adjustImageZoom = useCallback((delta: number) => {
+    setImageZoom((prev) => clamp(prev + delta, 50, 200));
+  }, []);
+
+  const resetImageZoom = useCallback(() => setImageZoom(100), []);
+
+  const focusMarker = useCallback((markerId: string | null) => {
+    setFocusedMarkerId(markerId);
+    if (markerId) {
+      setInspectorTab('quotes');
+    }
+  }, []);
+
   const toggleFormatFilter = useCallback((fmt: ClipFormat) => {
     setFilterFormats((prev) => toggleInList(prev, fmt));
   }, []);
@@ -360,19 +517,200 @@ export function useViewerController(injectedBackend?: BackendPort): {
     async (id: string) => {
       if (!backend) return;
       await backend.toggleFav(id);
+      pushUndo({
+        label: 'お気に入り切替',
+        undo: async () => {
+          await backend.toggleFav(id);
+          await refreshList();
+        },
+      });
       await refreshList();
     },
-    [backend, refreshList],
+    [backend, pushUndo, refreshList],
   );
 
   const toggleRead = useCallback(
     async (id: string) => {
       if (!backend) return;
       await backend.toggleRead(id);
+      pushUndo({
+        label: '既読／未読切替',
+        undo: async () => {
+          await backend.toggleRead(id);
+          await refreshList();
+        },
+      });
       await refreshList();
     },
-    [backend, refreshList],
+    [backend, pushUndo, refreshList],
   );
+
+  const createMarker = useCallback(
+    async (input: CreateMarkerInput): Promise<Marker | null> => {
+      if (!backend) return null;
+      const quote = input.quote.trim();
+      if (!quote) return null;
+
+      const existing = await backend.getMarkers(input.itemId);
+      const maxOrder = existing.reduce((acc, m) => Math.max(acc, m.order), 0);
+      const order = input.order ?? maxOrder + 10;
+      const marker: Marker = {
+        id: makeMarkerId(),
+        itemId: input.itemId,
+        order,
+        color: normalizeMarkerColor(input.color),
+        quote,
+        ...(input.note?.trim() ? { note: input.note.trim() } : {}),
+        anchor: input.anchor ?? '',
+        created: todayIsoDate(),
+        ...(input.manual ? { manual: true } : {}),
+      };
+
+      const saved = await backend.upsertMarker(marker);
+      pushUndo({
+        label: 'マーカー作成',
+        undo: async () => {
+          await backend.deleteMarker(input.itemId, saved.id);
+          await reloadSelectedDetail(input.itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(input.itemId);
+      await refreshList();
+      setFocusedMarkerId(saved.id);
+      return saved;
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const updateMarkerColor = useCallback(
+    async (itemId: string, markerId: string, color: MarkerColor) => {
+      if (!backend) return;
+      const existing = await backend.getMarkers(itemId);
+      const prev = existing.find((m) => m.id === markerId);
+      if (!prev) return;
+      const normalized = normalizeMarkerColor(color);
+      if (prev.color === normalized) return;
+
+      const updated: Marker = { ...prev, color: normalized };
+      await backend.upsertMarker(updated);
+      pushUndo({
+        label: 'マーカー色変更',
+        undo: async () => {
+          await backend.upsertMarker(prev);
+          await reloadSelectedDetail(itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(itemId);
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const updateMarkerNote = useCallback(
+    async (itemId: string, markerId: string, note: string) => {
+      if (!backend) return;
+      const existing = await backend.getMarkers(itemId);
+      const prev = existing.find((m) => m.id === markerId);
+      if (!prev) return;
+      const trimmed = note.trim();
+      if ((prev.note ?? '') === trimmed) return;
+
+      const { note: _oldNote, ...rest } = prev;
+      const updated: Marker = trimmed ? { ...rest, note: trimmed } : rest;
+      await backend.upsertMarker(updated);
+      pushUndo({
+        label: '引用メモ編集',
+        undo: async () => {
+          await backend.upsertMarker(prev);
+          await reloadSelectedDetail(itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(itemId);
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const deleteMarker = useCallback(
+    async (itemId: string, markerId: string) => {
+      if (!backend) return;
+      const existing = await backend.getMarkers(itemId);
+      const prev = existing.find((m) => m.id === markerId);
+      if (!prev) return;
+
+      await backend.deleteMarker(itemId, markerId);
+      pushUndo({
+        label: '引用削除',
+        undo: async () => {
+          await backend.upsertMarker(prev);
+          await reloadSelectedDetail(itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(itemId);
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const deleteAllMarkers = useCallback(
+    async (itemId: string) => {
+      if (!backend) return;
+      const prev = await backend.getMarkers(itemId);
+      if (prev.length === 0) return;
+
+      await backend.replaceMarkers(itemId, []);
+      pushUndo({
+        label: '全引用削除',
+        undo: async () => {
+          await backend.replaceMarkers(itemId, prev);
+          await reloadSelectedDetail(itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(itemId);
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const saveNote = useCallback(
+    async (itemId: string, markdown: string, options: SaveNoteOptions = {}) => {
+      if (!backend) return;
+      const prevNote = options.previousNote ?? (await backend.getNote(itemId));
+      const trimmed = markdown.trim();
+      await backend.saveNote(itemId, trimmed);
+      if (selectedIdRef.current === itemId) {
+        setSelectedNote(trimmed);
+      }
+      if (options.recordUndo && prevNote.trim() !== trimmed) {
+        pushUndo({
+          label: 'メモ編集',
+          undo: async () => {
+            await backend.saveNote(itemId, prevNote);
+            if (selectedIdRef.current === itemId) {
+              setSelectedNote(prevNote);
+            }
+            await refreshList();
+          },
+        });
+      }
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList],
+  );
+
+  const undo = useCallback(async () => {
+    const popped = popUndoEntry(undoStackRef.current);
+    if (!popped.entry) return;
+    undoStackRef.current = popped.stack;
+    setUndoCount(popped.stack.entries.length);
+    await popped.entry.undo();
+    setStatusAnnouncement(`元に戻しました: ${popped.entry.label}`);
+  }, []);
 
   const retry = useCallback(() => {
     void refreshList();
@@ -397,6 +735,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
       parsedSearch,
       sort,
       viewMode,
+      docViewMode,
+      inspectorTab,
+      imageZoom,
       filterFormats,
       filterTags,
       filterColors,
@@ -408,6 +749,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
       selectedId,
       selectedMarkers,
       selectedNote,
+      selectedOriginalHtml,
+      focusedMarkerId,
+      undoCount,
+      statusAnnouncement,
     },
     actions: {
       cycleLeftStage,
@@ -427,6 +772,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
       clearAllFilters,
       setSort,
       setViewMode,
+      setDocViewMode,
+      toggleInspectorTab,
+      setInspectorTab,
+      adjustImageZoom,
+      resetImageZoom,
+      focusMarker,
       toggleFormatFilter,
       clearFormatFilters,
       toggleTagFilter,
@@ -438,6 +789,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
       selectRelative,
       toggleFav,
       toggleRead,
+      createMarker,
+      updateMarkerColor,
+      updateMarkerNote,
+      deleteMarker,
+      deleteAllMarkers,
+      saveNote,
+      undo,
+      clearUndoHistory,
+      announce,
       retry,
     },
   };

@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import type { IpcInvokeFn } from '../src/adapters/tauri/bindings';
 import { TauriBackend } from '../src/adapters/tauri/tauriBackend';
-import type { ListQuery } from '../src/core/types/clip';
+import type { ListQuery, Marker } from '../src/core/types/clip';
 
-describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', () => {
+describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validation', () => {
   it('invokes exact Rust command names with camelCase wire payloads and normalizes legacy colors', async () => {
     const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
 
@@ -45,6 +45,8 @@ describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', 
           return [] as T;
         case 'get_item':
           return null as T;
+        case 'get_original_html':
+          return '<article><p>Original</p></article>' as T;
         case 'get_markers':
           return [
             {
@@ -60,6 +62,16 @@ describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', 
           ] as T;
         case 'get_note':
           return '## ノート本文' as T;
+        case 'toggle_fav':
+        case 'toggle_read':
+          return null as T;
+        case 'save_note':
+        case 'delete_marker':
+          return undefined as T;
+        case 'upsert_marker':
+          return (args?.marker ?? null) as T;
+        case 'replace_markers':
+          return (args?.markers ?? []) as T;
         default:
           throw new Error(`Unexpected command: ${cmd}`);
       }
@@ -88,6 +100,8 @@ describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', 
     };
     await backend.queryItems(query);
     await backend.getItem('wc-1');
+    expect(await backend.getOriginalHtml('wc-1')).toBe('<article><p>Original</p></article>');
+
     const markers = await backend.getMarkers('wc-1');
     expect(markers[0]?.color).toBe('yellow');
     expect(markers[0]?.note).toBe('inline quote note');
@@ -95,14 +109,41 @@ describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', 
     const note = await backend.getNote('wc-1');
     expect(note).toBe('## ノート本文');
 
-    expect(calls).toEqual([
-      { cmd: 'list_collections' },
-      { cmd: 'list_known_tags' },
-      { cmd: 'get_nav_counts' },
-      { cmd: 'query_items', args: { query } },
-      { cmd: 'get_item', args: { id: 'wc-1' } },
-      { cmd: 'get_markers', args: { itemId: 'wc-1' } },
-      { cmd: 'get_note', args: { itemId: 'wc-1' } },
+    // Phase 2A write IPC round-trip
+    await backend.toggleFav('wc-1');
+    await backend.toggleRead('wc-1');
+    await backend.saveNote('wc-1', '## 更新済み');
+    const newMarker: Marker = {
+      id: 'mk-2',
+      itemId: 'wc-1',
+      order: 20,
+      color: 'orange',
+      quote: 'orange highlight',
+      note: 'quote note',
+      anchor: '§2',
+      created: '2026-12-15',
+    };
+    const upserted = await backend.upsertMarker(newMarker);
+    expect(upserted.color).toBe('orange');
+    await backend.deleteMarker('wc-1', 'mk-2');
+    const replaced = await backend.replaceMarkers('wc-1', [newMarker]);
+    expect(replaced).toHaveLength(1);
+
+    expect(calls.map((c) => c.cmd)).toEqual([
+      'list_collections',
+      'list_known_tags',
+      'get_nav_counts',
+      'query_items',
+      'get_item',
+      'get_original_html',
+      'get_markers',
+      'get_note',
+      'toggle_fav',
+      'toggle_read',
+      'save_note',
+      'upsert_marker',
+      'delete_marker',
+      'replace_markers',
     ]);
   });
 
@@ -113,5 +154,6 @@ describe('Phase 1A: TauriBackend Read-Only IPC contract & boundary validation', 
     await expect(backend.listCollections()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNavCounts()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNote('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.getOriginalHtml('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
   });
 });

@@ -41,6 +41,10 @@ export type SortOption = 'saved-desc' | 'saved-asc' | 'title-asc' | 'title-desc'
 
 export type ListViewMode = 'list' | 'card';
 
+export type DocViewMode = 'md' | 'html' | 'split';
+
+export type InspectorTab = 'info' | 'outline' | 'quotes' | 'note' | 'links';
+
 export type NavFilter =
   | 'all'
   | 'unread'
@@ -80,6 +84,7 @@ export interface ClipItem {
   readonly thumbPath?: string;
   readonly size: string;
   readonly body: string;
+  readonly originalHtml?: string;
   readonly pages?: number;
   readonly duration?: string;
   readonly dimensions?: string;

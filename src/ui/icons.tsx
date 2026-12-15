@@ -256,3 +256,101 @@ export function MinimizeIcon(props: IconProps) {
     </Svg>
   );
 }
+
+export function InfoIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="8" cy="8" r="5.5" />
+      <path d="M8 7.4v3.2" />
+      <circle cx="8" cy="5.2" r="0.6" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function OutlineIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3 4h10M5.5 8h7.5M5.5 12h7.5" />
+      <circle cx="3.2" cy="8" r="0.7" fill="currentColor" stroke="none" />
+      <circle cx="3.2" cy="12" r="0.7" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function QuoteIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 6.5h3v3.2a2.3 2.3 0 0 1-2.3 2.3H3.5M9.5 6.5h3v3.2a2.3 2.3 0 0 1-2.3 2.3h-.7" />
+      <path d="M3.5 6.5V4.8a1.3 1.3 0 0 1 1.3-1.3h1.7v3M9.5 6.5V4.8a1.3 1.3 0 0 1 1.3-1.3h1.7v3" />
+    </Svg>
+  );
+}
+
+export function LinkIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M6.8 9.2a2.8 2.8 0 0 0 4 0l1.8-1.8a2.8 2.8 0 0 0-4-4L7.6 4.4" />
+      <path d="M9.2 6.8a2.8 2.8 0 0 0-4 0L3.4 8.6a2.8 2.8 0 0 0 4 4l1-1" />
+    </Svg>
+  );
+}
+
+export function SplitIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="2.8" width="12" height="10.4" rx="1.4" />
+      <line x1="8" y1="2.8" x2="8" y2="13.2" />
+    </Svg>
+  );
+}
+
+export function MoreHorizontalIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <circle cx="3.8" cy="8" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="8" cy="8" r="0.9" fill="currentColor" stroke="none" />
+      <circle cx="12.2" cy="8" r="0.9" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function PlusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 3.2v9.6M3.2 8h9.6" />
+    </Svg>
+  );
+}
+
+export function MinusIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 8h9" />
+    </Svg>
+  );
+}
+
+export function ExternalLinkIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M9.5 3H13v3.5M13 3 7.5 8.5M6.5 4H4a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1V9.5" />
+    </Svg>
+  );
+}
+
+export function PlayIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <polygon points="5.5,3.5 12.5,8 5.5,12.5" fill="currentColor" stroke="none" />
+    </Svg>
+  );
+}
+
+export function UndoIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 6.5h6a3.5 3.5 0 1 1 0 7H7.5" />
+      <path d="M6.5 4 4 6.5 6.5 9" />
+    </Svg>
+  );
+}

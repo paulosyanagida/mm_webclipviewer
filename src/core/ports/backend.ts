@@ -18,9 +18,13 @@ export interface BackendPort {
   getNavCounts(): Promise<NavCounts>;
   queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
   getItem(id: string): Promise<ClipItem | null>;
+  getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
   toggleFav(id: string): Promise<ClipItem | null>;
   toggleRead(id: string): Promise<ClipItem | null>;
   saveNote(itemId: string, markdown: string): Promise<void>;
+  upsertMarker(marker: Marker): Promise<Marker>;
+  deleteMarker(itemId: string, markerId: string): Promise<void>;
+  replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
 }

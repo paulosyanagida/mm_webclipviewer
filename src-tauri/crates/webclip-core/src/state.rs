@@ -567,6 +567,100 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn delete_marker(&mut self, item_id: &str, marker_id: &str) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "DELETE FROM markers WHERE item_id = ?1 AND id = ?2",
+            params![item_id, marker_id],
+        )?;
+        tx.execute(
+            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+            params![item_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_markers(
+        &mut self,
+        item_id: &str,
+        markers: &[Marker],
+    ) -> CoreResult<Vec<Marker>> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM markers WHERE item_id = ?1", params![item_id])?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "
+                INSERT INTO markers (
+                    id, item_id, child_id, sort_order, color, quote, note,
+                    anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
+                    created_at, updated_at
+                )
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
+                ",
+            )?;
+            for m in markers {
+                stmt.execute(params![
+                    m.id,
+                    item_id,
+                    m.child_id,
+                    m.order,
+                    m.color.as_str(),
+                    m.quote,
+                    m.note.as_deref().unwrap_or(""),
+                    if m.manual.unwrap_or(false) {
+                        "manual"
+                    } else {
+                        "text_quote"
+                    },
+                    m.anchor,
+                    i32::from(m.manual.unwrap_or(false)),
+                    if m.created.is_empty() {
+                        "1970-01-01T00:00:00Z"
+                    } else {
+                        m.created.as_str()
+                    },
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+            params![item_id],
+        )?;
+        tx.commit()?;
+        self.get_markers(item_id)
+    }
+
+    pub fn toggle_item_fav(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
+        let changed = self.conn.execute(
+            "UPDATE items SET fav = CASE WHEN fav = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![item_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_item(item_id)
+    }
+
+    pub fn toggle_item_read(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
+        let changed = self.conn.execute(
+            "UPDATE items SET unread = CASE WHEN unread = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+            params![item_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_item(item_id)
+    }
+
+    pub fn set_item_has_note(&mut self, item_id: &str, has_note: bool) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET has_note = ?2 WHERE id = ?1",
+            params![item_id, i32::from(has_note)],
+        )?;
+        Ok(())
+    }
+
     pub fn soft_delete_item(
         &mut self,
         item_id: &str,

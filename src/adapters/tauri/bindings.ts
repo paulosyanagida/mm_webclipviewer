@@ -10,13 +10,12 @@ import {
 } from '../../core/types/clip';
 
 /**
- * Typed Tauri 2 Read-Only IPC bindings & boundary validators (Phase 1A).
+ * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + Phase 2A).
  *
  * Strategy (docs/exec-plans/active/00-master-development-plan.md):
  * - Mirrors `src-tauri/src/commands.rs` 1:1 (camelCase wire DTOs from `webclip-core::model`).
  * - Keeps all `@tauri-apps/*` imports strictly inside `src/adapters/tauri/` (REQ-DUAL-01).
- * - Designed as drop-in equivalent / deterministic fallback for `tauri-specta` RC codegen,
- *   with explicit runtime boundary validation on every IPC response.
+ * - Enforces runtime boundary validation on every IPC payload.
  */
 
 export type IpcInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
@@ -39,17 +38,27 @@ export interface BundleChildDto {
   readonly trashedAt?: string;
 }
 
-export interface ReadOnlyIpcBindings {
+export interface TauriIpcBindings {
   ping(): Promise<string>;
   listCollections(): Promise<readonly CollectionNode[]>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
   queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
   getItem(id: string): Promise<ClipItem | null>;
+  getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
   getBundleChildren(bundleId: string): Promise<readonly BundleChildDto[]>;
+  toggleFav(id: string): Promise<ClipItem | null>;
+  toggleRead(id: string): Promise<ClipItem | null>;
+  saveNote(itemId: string, markdown: string): Promise<void>;
+  upsertMarker(marker: Marker): Promise<Marker>;
+  deleteMarker(itemId: string, markerId: string): Promise<void>;
+  replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
 }
+
+/** @deprecated Alias kept for backward compatibility with Phase 1A imports. */
+export type ReadOnlyIpcBindings = TauriIpcBindings;
 
 function assertArray<T>(val: unknown, label: string): readonly T[] {
   if (!Array.isArray(val)) {
@@ -69,15 +78,26 @@ function assertNavCounts(val: unknown): NavCounts {
   return val as NavCounts;
 }
 
-function normalizeMarkers(val: unknown): readonly Marker[] {
-  const arr = assertArray<Marker>(val, 'get_markers');
-  return arr.map((m) => ({
+function normalizeMarker(val: unknown, label: string): Marker {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected Marker object for ${label}`);
+  }
+  const m = val as Marker;
+  if (typeof m.id !== 'string' || typeof m.itemId !== 'string') {
+    throw new Error(`[IPC-CONTRACT] Malformed Marker payload for ${label}`);
+  }
+  return {
     ...m,
     color: normalizeMarkerColor(m.color),
-  }));
+  };
 }
 
-export function createReadOnlyIpcBindings(invoker: IpcInvokeFn = invoke): ReadOnlyIpcBindings {
+function normalizeMarkers(val: unknown, label: string): readonly Marker[] {
+  const arr = assertArray<unknown>(val, label);
+  return arr.map((item) => normalizeMarker(item, label));
+}
+
+export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcBindings {
   return {
     async ping() {
       const res = await invoker<unknown>('ping');
@@ -106,8 +126,16 @@ export function createReadOnlyIpcBindings(invoker: IpcInvokeFn = invoke): ReadOn
       const res = await invoker<ClipItem | null>('get_item', { id });
       return res ?? null;
     },
+    async getOriginalHtml(itemId: string) {
+      const res = await invoker<unknown>('get_original_html', { itemId });
+      if (res === null || res === undefined) return null;
+      if (typeof res !== 'string') {
+        throw new Error('[IPC-CONTRACT] get_original_html must return string | null');
+      }
+      return res;
+    },
     async getMarkers(itemId: string) {
-      return normalizeMarkers(await invoker<unknown>('get_markers', { itemId }));
+      return normalizeMarkers(await invoker<unknown>('get_markers', { itemId }), 'get_markers');
     },
     async getNote(itemId: string) {
       const res = await invoker<unknown>('get_note', { itemId });
@@ -120,5 +148,42 @@ export function createReadOnlyIpcBindings(invoker: IpcInvokeFn = invoke): ReadOn
         'get_bundle_children',
       );
     },
+    async toggleFav(id: string) {
+      const res = await invoker<ClipItem | null>('toggle_fav', { id });
+      return res ?? null;
+    },
+    async toggleRead(id: string) {
+      const res = await invoker<ClipItem | null>('toggle_read', { id });
+      return res ?? null;
+    },
+    async saveNote(itemId: string, markdown: string) {
+      await invoker<void>('save_note', { itemId, markdown });
+    },
+    async upsertMarker(marker: Marker) {
+      const normalized: Marker = {
+        ...marker,
+        color: normalizeMarkerColor(marker.color),
+      };
+      return normalizeMarker(
+        await invoker<unknown>('upsert_marker', { marker: normalized }),
+        'upsert_marker',
+      );
+    },
+    async deleteMarker(itemId: string, markerId: string) {
+      await invoker<void>('delete_marker', { itemId, markerId });
+    },
+    async replaceMarkers(itemId: string, markers: readonly Marker[]) {
+      const normalized = markers.map((m) => ({
+        ...m,
+        color: normalizeMarkerColor(m.color),
+      }));
+      return normalizeMarkers(
+        await invoker<unknown>('replace_markers', { itemId, markers: normalized }),
+        'replace_markers',
+      );
+    },
   };
 }
+
+/** @deprecated Use `createTauriIpcBindings`. */
+export const createReadOnlyIpcBindings = createTauriIpcBindings;

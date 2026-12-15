@@ -3,9 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::catalog::read_catalog_jsonl;
+use crate::companion::{
+    format_note_for_disk, serialize_quotation_markdown, strip_note_disk_header, write_text_atomic,
+};
 use crate::index::SearchIndex;
 use crate::model::{
-    BundleChild, ClipItem, CollectionNode, ListEntry, ListQuery, Marker, MarkerColor, NavCounts,
+    BundleChild, ClipItem, CollectionNode, IndexDocument, ListEntry, ListQuery, Marker,
+    MarkerColor, NavCounts,
 };
 use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
 use crate::state::StateStore;
@@ -292,6 +296,161 @@ impl LibraryWorkspace {
         Ok(entries)
     }
 
+    pub fn toggle_fav(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
+        self.state.toggle_item_fav(item_id)
+    }
+
+    pub fn toggle_read(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
+        self.state.toggle_item_read(item_id)
+    }
+
+    /// Atomically saves `<file_stem>_note.md`, updates `state.db.items.has_note`, and refreshes `index.db`.
+    pub fn save_note(&mut self, item_id: &str, body_markdown: &str) -> CoreResult<()> {
+        let Some(item) = self.state.get_item(item_id)? else {
+            return Ok(());
+        };
+        let cleaned = strip_note_disk_header(body_markdown);
+        if let Some(note_path) = self.resolve_note_path(&item)? {
+            if cleaned.is_empty() {
+                if note_path.exists() {
+                    fs::remove_file(&note_path)?;
+                }
+            } else {
+                let disk = format_note_for_disk(&item.title, &cleaned);
+                write_text_atomic(&note_path, &disk)?;
+            }
+        }
+        self.state.set_item_has_note(item_id, !cleaned.is_empty())?;
+        self.sync_item_index(item_id)?;
+        Ok(())
+    }
+
+    /// Upserts a 12-color marker into `state.db`, atomically writes `<file_stem>_quotation.md`, and refreshes `index.db`.
+    pub fn upsert_marker(&mut self, marker: &Marker) -> CoreResult<Marker> {
+        self.state.upsert_marker(marker)?;
+        self.persist_quotation_file(&marker.item_id)?;
+        self.sync_item_index(&marker.item_id)?;
+        Ok(marker.clone())
+    }
+
+    /// Deletes a single marker from `state.db`, atomically rewrites `<file_stem>_quotation.md`, and refreshes `index.db`.
+    pub fn delete_marker(&mut self, item_id: &str, marker_id: &str) -> CoreResult<()> {
+        self.state.delete_marker(item_id, marker_id)?;
+        self.persist_quotation_file(item_id)?;
+        self.sync_item_index(item_id)?;
+        Ok(())
+    }
+
+    /// Atomically replaces all markers for an item (used by 20-step Undo restoration).
+    pub fn replace_markers(
+        &mut self,
+        item_id: &str,
+        markers: &[Marker],
+    ) -> CoreResult<Vec<Marker>> {
+        let updated = self.state.replace_markers(item_id, markers)?;
+        self.persist_quotation_file(item_id)?;
+        self.sync_item_index(item_id)?;
+        Ok(updated)
+    }
+
+    /// Reads `<item.path>/original.html` safely within the workspace root.
+    pub fn get_original_html(&self, item_id: &str) -> CoreResult<Option<String>> {
+        let Some((bytes, _)) = self.read_clip_asset(item_id, "original.html")? else {
+            return Ok(None);
+        };
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    /// Serves a clip asset strictly scoped inside `<workspace_root>/<item.path>` with canonicalize
+    /// prefix validation against `../` and symlink escapes (07-security-and-benchmarks.md §1.1).
+    pub fn read_clip_asset(
+        &self,
+        item_id: &str,
+        rel_path: &str,
+    ) -> CoreResult<Option<(Vec<u8>, &'static str)>> {
+        let Some(item) = self.state.get_item(item_id)? else {
+            return Ok(None);
+        };
+        if item.path.is_empty() {
+            return Ok(None);
+        }
+        let item_dir = self.safe_join(&item.path)?;
+        if !item_dir.exists() {
+            return Ok(None);
+        }
+        let rel = Path::new(rel_path);
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(CoreError::PathTraversal {
+                path: rel_path.to_string(),
+            });
+        }
+        let candidate = item_dir.join(rel);
+        if !candidate.exists() {
+            return Ok(None);
+        }
+        let canon_root = fs::canonicalize(&self.root)?;
+        let canon_dir = fs::canonicalize(&item_dir)?;
+        let canon_file = fs::canonicalize(&candidate)?;
+        if !canon_dir.starts_with(&canon_root) || !canon_file.starts_with(&canon_dir) {
+            return Err(CoreError::PathTraversal {
+                path: rel_path.to_string(),
+            });
+        }
+        let bytes = fs::read(&canon_file)?;
+        Ok(Some((bytes, mime_type_for_path(&canon_file))))
+    }
+
+    fn persist_quotation_file(&self, item_id: &str) -> CoreResult<()> {
+        let Some(item) = self.state.get_item(item_id)? else {
+            return Ok(());
+        };
+        let Some(q_path) = self.resolve_quotation_path(&item)? else {
+            return Ok(());
+        };
+        let markers = self.state.get_markers(item_id)?;
+        if markers.is_empty() {
+            if q_path.exists() {
+                fs::remove_file(&q_path)?;
+            }
+        } else {
+            let md = serialize_quotation_markdown(&item.title, &markers);
+            write_text_atomic(&q_path, &md)?;
+        }
+        Ok(())
+    }
+
+    fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
+        let Some(item) = self.state.get_item(item_id)? else {
+            return Ok(());
+        };
+        let markers = self.state.get_markers(item_id)?;
+        let quotes = markers
+            .iter()
+            .map(|m| match m.note.as_deref() {
+                Some(n) if !n.trim().is_empty() => format!("{} {}", m.quote, n.trim()),
+                _ => m.quote.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let note = self.get_note(item_id)?;
+        let body = self.read_item_body(&item).unwrap_or_default();
+        self.index.upsert_document(&IndexDocument {
+            item_id: item.id,
+            title: item.title,
+            url: item.url,
+            quotes,
+            note,
+            body,
+            tags: item.tags.join(" "),
+            excerpt: item.excerpt,
+            content_hash: format!("v2a-{}-{}", item.updated, markers.len()),
+        })
+    }
+
     fn read_item_body(&self, item: &ClipItem) -> CoreResult<String> {
         if item.path.is_empty() {
             return Ok(String::new());
@@ -318,6 +477,21 @@ impl LibraryWorkspace {
         Ok(Some(dir.join(file_name)))
     }
 
+    fn resolve_quotation_path(&self, item: &ClipItem) -> CoreResult<Option<PathBuf>> {
+        let stem = item
+            .file_stem
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.id);
+        let file_name = format!("{stem}_quotation.md");
+        if item.path.is_empty() || item.link_only.unwrap_or(false) {
+            let dir = self.safe_join(&format!("notes/{}", item.id))?;
+            return Ok(Some(dir.join(file_name)));
+        }
+        let dir = self.safe_join(&item.path)?;
+        Ok(Some(dir.join(file_name)))
+    }
+
     /// Rejects any `..` or absolute path escape outside the workspace root (REQ-INGEST-04).
     fn safe_join(&self, rel: &str) -> CoreResult<PathBuf> {
         let rel_path = Path::new(rel);
@@ -334,18 +508,25 @@ impl LibraryWorkspace {
     }
 }
 
-fn strip_note_disk_header(markdown: &str) -> String {
-    let normalized = markdown.replace("\r\n", "\n");
-    let trimmed = normalized.trim();
-    if let Some(first_nl) = trimmed.find('\n') {
-        let first_line = trimmed[..first_nl].trim();
-        if first_line.starts_with("# ") && first_line.ends_with("_note") {
-            return trimmed[first_nl + 1..].trim().to_string();
-        }
-    } else if trimmed.starts_with("# ") && trimmed.ends_with("_note") {
-        return String::new();
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
     }
-    trimmed.to_string()
 }
 
 #[cfg(test)]
@@ -605,5 +786,135 @@ mod tests {
             ws.safe_join("../etc/passwd"),
             Err(CoreError::PathTraversal { .. })
         ));
+    }
+
+    #[test]
+    fn persists_companion_md_atomically_refreshes_index_and_blocks_asset_escape() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let secret_file = outside.path().join("secret.txt");
+        fs::write(&secret_file, "do-not-leak").expect("write secret");
+
+        let clip_rel = "clips/2026/12/15/wc-2a-001-demo/";
+        let clip_dir = dir.path().join(clip_rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir clip");
+        fs::write(clip_dir.join("article.md"), "テスト本文のテキスト").expect("write md");
+        fs::write(
+            clip_dir.join("original.html"),
+            "<h1>Original HTML</h1><p>Safe text</p>",
+        )
+        .expect("write html");
+
+        let rec = CatalogRecord {
+            schema: 1,
+            id: "wc-2a-001".into(),
+            title: "Phase 2A Demo".into(),
+            url: "https://example.test/demo".into(),
+            host: "example.test".into(),
+            format: ClipFormat::Html,
+            path: clip_rel.into(),
+            file_stem: "demo".into(),
+            saved_at: "2026-12-15T00:00:00Z".into(),
+            updated_at: "2026-12-15T00:00:00Z".into(),
+            size_bytes: 1024,
+            excerpt: "demo excerpt".into(),
+            cover_url: None,
+            cover_path: None,
+            link_only: false,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        };
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &[rec]).expect("catalog");
+
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        // Toggle fav & read
+        let fav_item = ws.toggle_fav("wc-2a-001").expect("fav").expect("item");
+        assert!(fav_item.fav);
+        let read_item = ws.toggle_read("wc-2a-001").expect("read").expect("item");
+        assert!(!read_item.unread);
+
+        // Atomic note save + index searchability + clear removal
+        ws.save_note(
+            "wc-2a-001",
+            "## 設計メモ\n\n> [!TIP] 確認済み\n> 原子書き込み",
+        )
+        .expect("save note");
+        let note_disk = fs::read_to_string(clip_dir.join("demo_note.md")).expect("read note file");
+        assert!(note_disk.starts_with("# Phase 2A Demo_note\n\n"));
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 1);
+
+        let note_hits = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "原子書き込み".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("query note");
+        assert_eq!(note_hits.len(), 1);
+        assert_eq!(note_hits[0].match_reason, "メモ");
+
+        // Atomic 12-color marker upsert + inline quote note + delete + replace_markers Undo
+        let m1 = Marker {
+            id: "mk-101".into(),
+            item_id: "wc-2a-001".into(),
+            child_id: None,
+            order: 10.0,
+            color: MarkerColor::Orange,
+            quote: "テスト本文のテキスト".into(),
+            note: Some("引用内注釈キーワード".into()),
+            anchor: "§1".into(),
+            created: "2026-12-15".into(),
+            manual: None,
+        };
+        ws.upsert_marker(&m1).expect("upsert marker");
+        let q_disk =
+            fs::read_to_string(clip_dir.join("demo_quotation.md")).expect("read quotation");
+        assert!(q_disk.contains("color=orange"));
+        assert!(q_disk.contains("引用内注釈キーワード"));
+
+        ws.delete_marker("wc-2a-001", "mk-101")
+            .expect("delete marker");
+        assert!(ws.get_markers("wc-2a-001").expect("empty").is_empty());
+        assert!(!clip_dir.join("demo_quotation.md").exists());
+
+        ws.replace_markers("wc-2a-001", std::slice::from_ref(&m1))
+            .expect("undo replace markers");
+        assert_eq!(ws.get_markers("wc-2a-001").expect("restored").len(), 1);
+        assert!(clip_dir.join("demo_quotation.md").exists());
+
+        // Clear note removes file and updates has_note
+        ws.save_note("wc-2a-001", "").expect("clear note");
+        assert!(!clip_dir.join("demo_note.md").exists());
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 0);
+
+        // Clip asset isolation: valid original.html succeeds; ../ and symlink escapes fail
+        let (bytes, mime) = ws
+            .read_clip_asset("wc-2a-001", "original.html")
+            .expect("read asset")
+            .expect("some asset");
+        assert_eq!(mime, "text/html; charset=utf-8");
+        assert!(String::from_utf8_lossy(&bytes).contains("Original HTML"));
+
+        assert!(matches!(
+            ws.read_clip_asset("wc-2a-001", "../outside.html"),
+            Err(CoreError::PathTraversal { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&secret_file, clip_dir.join("escape.html"))
+                .expect("create symlink");
+            assert!(matches!(
+                ws.read_clip_asset("wc-2a-001", "escape.html"),
+                Err(CoreError::PathTraversal { .. })
+            ));
+        }
     }
 }

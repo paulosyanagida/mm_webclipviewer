@@ -255,5 +255,144 @@ for (const target of TARGETS) {
       });
       await expect(page.getByRole('heading', { level: 1 })).toContainText('#15000');
     });
+
+    test('Phase 2A Exit Gate: isolated HTML/Split iframe blocks active XSS & remote beacons (0 external requests)', async ({
+      page,
+    }) => {
+      const consoleErrors: string[] = [];
+      const blockedExternalRequests: string[] = [];
+
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text());
+      });
+      page.on('pageerror', (err) => consoleErrors.push(String(err)));
+      page.on('request', (req) => {
+        const url = req.url();
+        if (url.includes('evil.example.invalid')) {
+          blockedExternalRequests.push(url);
+        }
+      });
+
+      await page.addInitScript(() => {
+        const hostileHtml = [
+          '<article>',
+          '<h1>XSS Security Clip</h1>',
+          '<script>window.__XSS_PWNED__ = true; window.parent.__XSS_PWNED__ = true;</script>',
+          '<img src="https://evil.example.invalid/pixel.png" onerror="window.__XSS_PWNED__=true" alt="tracker">',
+          '<svg onload="window.__XSS_PWNED__=true"><script>window.__XSS_PWNED__=true</script></svg>',
+          '<a href="javascript:window.__XSS_PWNED__=true">bad</a>',
+          '<p>Safe isolated article body</p>',
+          '</article>',
+        ].join('');
+
+        (window as unknown as { __WEBCLIP_SNAPSHOT__: unknown }).__WEBCLIP_SNAPSHOT__ = {
+          schema: 1,
+          exportedAt: '2026-12-15T00:00:00Z',
+          collections: [{ id: 'unsorted', name: '未分類', isSystem: true, children: [] }],
+          items: [
+            {
+              id: 'wc-xss-1',
+              title: 'XSS Security Clip',
+              host: 'untrusted.example.test',
+              url: 'https://untrusted.example.test/article',
+              format: 'html',
+              saved: '2026-12-15',
+              updated: '2026-12-15',
+              collection: '未分類',
+              tags: ['security'],
+              unread: true,
+              fav: false,
+              path: 'clips/2026/12/15/wc-xss-1/',
+              excerpt: 'XSS isolation verification clip',
+              size: '4 KB',
+              body: '## 安全な本文\n\n隔離テスト用の記事本文。',
+              originalHtml: hostileHtml,
+            },
+          ],
+          markers: [],
+          notes: {},
+        };
+      });
+
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('XSS Security Clip');
+
+      // Switch to isolated HTML mode
+      await page.getByRole('button', { name: '元 HTML 表示へ切替' }).click();
+      const frame = page.locator('iframe[title="元 HTML（隔離表示）"]');
+      await expect(frame).toBeVisible();
+      await expect(frame).toHaveAttribute('sandbox', '');
+      await expect(frame).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+      const srcdocAttr = await frame.getAttribute('srcdoc');
+      expect(srcdocAttr).toContain("script-src 'none'");
+      expect(srcdocAttr).not.toContain('evil.example.invalid');
+      expect(srcdocAttr).not.toMatch(/<script/i);
+
+      // Switch to Split view (Left isolated HTML + Right interactive Markdown)
+      await page.getByRole('button', { name: '並行表示（元 HTML と Markdown）' }).click();
+      await expect(frame).toBeVisible();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('XSS Security Clip');
+
+      // Wait briefly to confirm no delayed script or beacon fired
+      await page.waitForTimeout(250);
+      const pwned = await page.evaluate(
+        () => (window as unknown as { __XSS_PWNED__?: unknown }).__XSS_PWNED__,
+      );
+      expect(pwned).toBeUndefined();
+      expect(blockedExternalRequests).toEqual([]);
+      expect(consoleErrors).toEqual([]);
+    });
+
+    test('Phase 2A Exit Gate: 12-color markers, inline quote note, CodeMirror 6 Obsidian callout, and Z Undo', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+
+      // Click inline `<mark>` in Markdown view -> opens Quotes inspector tab
+      const firstMark = page.locator('mark.vw-mark').first();
+      await expect(firstMark).toHaveClass(/c-yellow/);
+      await firstMark.locator('button').click();
+
+      const quotesAside = page.getByRole('complementary', { name: 'インスペクター: 引用 2' });
+      await expect(quotesAside).toBeVisible();
+
+      // Expand 12-color palette on first quote card and switch to orange -> live `<mark>` updates immediately
+      const firstCard = quotesAside.locator('.vw-qcard').first();
+      await firstCard.getByRole('button', { name: '全12色を表示' }).click();
+      await firstCard.getByRole('button', { name: '色を橙に変更' }).click();
+      await expect(firstMark).toHaveClass(/c-orange/);
+
+      // Edit inline quote note (ADR-02)
+      await firstCard.getByRole('button', { name: 'メモ編集' }).click();
+      const noteInput = firstCard.getByRole('textbox', { name: '引用メモを編集' });
+      await noteInput.fill('E2E 更新済み引用メモ');
+      await noteInput.blur();
+      await expect(firstCard).toContainText('E2E 更新済み引用メモ');
+
+      // Delete first quote without confirmation dialog, then press `z` to Undo cleanly
+      await firstCard.getByRole('button', { name: '引用を削除' }).click();
+      await expect(
+        page.getByRole('complementary', { name: 'インスペクター: 引用 1' }),
+      ).toBeVisible();
+      await page.keyboard.press('z');
+      await expect(
+        page.getByRole('complementary', { name: 'インスペクター: 引用 2' }),
+      ).toBeVisible();
+
+      // Press `m` to open CodeMirror 6 Live-Preview Note tab & render Obsidian Warning callout
+      await page.keyboard.press('m');
+      const cmContent = page.locator('[data-testid="note-editor-cm6"] .cm-content');
+      await expect(cmContent).toBeVisible();
+      await cmContent.click();
+      await page.keyboard.press('Control+End');
+      await page.keyboard.type('\n\n> [!WARNING] 注意点\n> 外部通信を遮断する');
+      await expect(
+        page.locator('[data-testid="note-editor-cm6"] .cm-live-callout.is-warning').first(),
+      ).toBeVisible();
+    });
   });
 }

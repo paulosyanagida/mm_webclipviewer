@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
 import type { BackendPort } from '../src/core/ports/backend';
-import type { ListEntry, ListQuery } from '../src/core/types/clip';
+import type { ListEntry, ListQuery, PortableSnapshot } from '../src/core/types/clip';
 import { App } from '../src/ui/App';
 
 function setViewportWidth(width: number): void {
@@ -325,11 +325,15 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
         return base.queryItems(query);
       },
       getItem: (id) => base.getItem(id),
+      getOriginalHtml: (itemId) => base.getOriginalHtml(itemId),
       getMarkers: (itemId) => base.getMarkers(itemId),
       getNote: (itemId) => base.getNote(itemId),
       toggleRead: (id) => base.toggleRead(id),
       toggleFav: (id) => base.toggleFav(id),
       saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
+      upsertMarker: (marker) => base.upsertMarker(marker),
+      deleteMarker: (itemId, markerId) => base.deleteMarker(itemId, markerId),
+      replaceMarkers: (itemId, markers) => base.replaceMarkers(itemId, markers),
     };
 
     render(<App backend={flakyBackend} />);
@@ -362,11 +366,15 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
             resolveQuery = resolve;
           }),
         getItem: (id) => base.getItem(id),
+        getOriginalHtml: (itemId) => base.getOriginalHtml(itemId),
         getMarkers: (itemId) => base.getMarkers(itemId),
         getNote: (itemId) => base.getNote(itemId),
         toggleRead: (id) => base.toggleRead(id),
         toggleFav: (id) => base.toggleFav(id),
         saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
+        upsertMarker: (marker) => base.upsertMarker(marker),
+        deleteMarker: (itemId, markerId) => base.deleteMarker(itemId, markerId),
+        replaceMarkers: (itemId, markers) => base.replaceMarkers(itemId, markers),
       };
 
       render(<App backend={slowBackend} />);
@@ -396,5 +404,186 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('switches MD <-> isolated HTML <-> Split views and auto-collapses right inspector on Split (REQ-DOC-03a)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Open Quotes inspector first
+    fireEvent.click(screen.getByRole('button', { name: '引用タブ' }));
+    expect(
+      screen.getByRole('complementary', { name: 'インスペクター: 引用 2' }),
+    ).toBeInTheDocument();
+
+    // Switch to isolated HTML iframe (strict sandbox="")
+    fireEvent.click(screen.getByRole('button', { name: '元 HTML 表示へ切替' }));
+    const htmlIframe = screen.getByTitle('元 HTML（隔離表示）');
+    expect(htmlIframe).toHaveAttribute('sandbox', '');
+    expect(htmlIframe).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+    // Entering Split auto-collapses right inspector, shows both iframe and Markdown article
+    fireEvent.click(screen.getByRole('button', { name: '並行表示（元 HTML と Markdown）' }));
+    expect(screen.getByTitle('元 HTML（隔離表示）')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('complementary', { name: /インスペクター:/ }),
+    ).not.toBeInTheDocument();
+
+    // Inspector can still be reopened independently during Split
+    fireEvent.click(screen.getByRole('button', { name: 'メモタブ' }));
+    expect(screen.getByRole('complementary', { name: 'インスペクター: メモ' })).toBeInTheDocument();
+  });
+
+  it('supports 12-color marker updates, restored inline Quote Notes, manual inserter, and Z Undo (ADR-01/02, REQ-KBD-02)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Click inline <mark> highlight in MD -> opens Quotes tab
+    const firstMarkBtn = screen.getByRole('button', { name: /引用を開く: trigram/ });
+    fireEvent.click(firstMarkBtn);
+
+    const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
+    const cards = insp.querySelectorAll('.vw-qcard');
+    expect(cards).toHaveLength(2);
+    const firstCard = cards[0] as HTMLElement;
+
+    // Expand all 12 colors and switch marker to orange -> <mark> updates immediately
+    fireEvent.click(within(firstCard).getByRole('button', { name: '全12色を表示' }));
+    fireEvent.click(within(firstCard).getByRole('button', { name: '色を橙に変更' }));
+    await waitFor(() => {
+      expect(firstCard.className).toContain('c-orange');
+    });
+
+    // Edit inline quote note (ADR-02)
+    fireEvent.click(within(firstCard).getByRole('button', { name: 'メモ編集' }));
+    const noteBox = within(firstCard).getByRole('textbox', { name: '引用メモを編集' });
+    fireEvent.change(noteBox, { target: { value: '更新後の引用メモ' } });
+    fireEvent.blur(noteBox);
+    await waitFor(() => {
+      expect(firstCard).toHaveTextContent('更新後の引用メモ');
+    });
+
+    // Insert manual quote via `+` inserter
+    const inserters = within(insp).getAllByRole('button', { name: 'ここに手動引用を挿入' });
+    fireEvent.click(inserters[0] as HTMLElement);
+    const draftBox = within(insp).getByRole('textbox', { name: '手動引用を入力' });
+    fireEvent.change(draftBox, { target: { value: '手動で追加した引用' } });
+    fireEvent.click(within(insp).getByRole('button', { name: '追加' }));
+    await waitFor(() => {
+      expect(
+        screen.getByRole('complementary', { name: 'インスペクター: 引用 3' }),
+      ).toBeInTheDocument();
+    });
+
+    // Delete without confirmation dialog, then press Z to Undo cleanly
+    const deleteButtons = within(
+      screen.getByRole('complementary', { name: 'インスペクター: 引用 3' }),
+    ).getAllByRole('button', { name: '引用を削除' });
+    fireEvent.click(deleteButtons[0] as HTMLElement);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('complementary', { name: 'インスペクター: 引用 2' }),
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.keyDown(window, { key: 'z' });
+    await waitFor(() => {
+      expect(
+        screen.getByRole('complementary', { name: 'インスペクター: 引用 3' }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('mounts CodeMirror 6 NoteEditor via m shortcut and renders Obsidian callout decorations (REQ-INSP-04)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    fireEvent.keyDown(window, { key: 'm' });
+
+    const noteAside = screen.getByRole('complementary', { name: 'インスペクター: メモ' });
+    expect(within(noteAside).getByTestId('note-editor-cm6')).toBeInTheDocument();
+    const cmContent = noteAside.querySelector('.cm-content');
+    expect(cmContent).not.toBeNull();
+    expect(cmContent?.textContent).toContain('実装メモ');
+  });
+
+  it('renders Image zoom (50-200%) and Video link stage while hiding Outline tab (REQ-DOC-03c, REQ-INSP-02)', async () => {
+    const snapshot: PortableSnapshot = {
+      schema: 1,
+      exportedAt: '2026-12-15T00:00:00Z',
+      collections: [{ id: 'unsorted', name: '未分類', isSystem: true, children: [] }],
+      items: [
+        {
+          id: 'wc-img-1',
+          title: 'Architecture Diagram',
+          host: 'local',
+          url: 'https://example.test/diagram.png',
+          format: 'image',
+          saved: '2026-12-15',
+          updated: '2026-12-15',
+          collection: '未分類',
+          tags: ['design'],
+          unread: false,
+          fav: false,
+          path: 'clips/img/',
+          excerpt: '',
+          size: '240 KB',
+          dimensions: '1920 × 1080',
+          body: '',
+        },
+        {
+          id: 'wc-vid-1',
+          title: 'Rust Ownership Talk',
+          host: 'youtube.com',
+          url: 'https://youtube.com/watch?v=demo',
+          format: 'video',
+          saved: '2026-12-14',
+          updated: '2026-12-14',
+          collection: '未分類',
+          tags: ['rust'],
+          unread: true,
+          fav: false,
+          path: '',
+          excerpt: '42 分の講演リンク',
+          size: '—',
+          duration: '42:18',
+          linkOnly: true,
+          body: '',
+        },
+      ],
+      markers: [],
+      notes: {},
+    };
+
+    const backend = new MemoryBackend(snapshot);
+    render(<App backend={backend} />);
+
+    // Image item is selected first: Outline tab hidden, Zoom controls work 100% -> 125% -> 100%
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'ズームを100%に戻す' })).toHaveTextContent('100%');
+    });
+    expect(screen.queryByRole('button', { name: 'アウトラインタブ' })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '拡大' }));
+    expect(screen.getByRole('button', { name: 'ズームを100%に戻す' })).toHaveTextContent('125%');
+    fireEvent.click(screen.getByRole('button', { name: 'ズームを100%に戻す' }));
+    expect(screen.getByRole('button', { name: 'ズームを100%に戻す' })).toHaveTextContent('100%');
+
+    // Switch to Video item via `j`: Outline tab still hidden, external link & duration rendered
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Rust Ownership Talk');
+    });
+    expect(screen.queryByRole('button', { name: 'アウトラインタブ' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: '元の動画を開く' })).toHaveAttribute(
+      'href',
+      'https://youtube.com/watch?v=demo',
+    );
   });
 });

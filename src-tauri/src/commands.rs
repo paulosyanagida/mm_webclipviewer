@@ -97,6 +97,15 @@ pub fn get_item(state: State<'_, WorkspaceState>, id: String) -> Result<Option<C
 }
 
 #[tauri::command]
+pub fn get_original_html(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+) -> Result<Option<String>, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.get_original_html(&item_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn get_markers(
     state: State<'_, WorkspaceState>,
     item_id: String,
@@ -118,5 +127,61 @@ pub fn get_bundle_children(
 ) -> Result<Vec<BundleChild>, String> {
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
     ws.get_bundle_children(&bundle_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_fav(
+    state: State<'_, WorkspaceState>,
+    id: String,
+) -> Result<Option<ClipItem>, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.toggle_fav(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn toggle_read(
+    state: State<'_, WorkspaceState>,
+    id: String,
+) -> Result<Option<ClipItem>, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.toggle_read(&id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_note(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    markdown: String,
+) -> Result<(), String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.save_note(&item_id, &markdown).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn upsert_marker(state: State<'_, WorkspaceState>, marker: Marker) -> Result<Marker, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.upsert_marker(&marker).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn delete_marker(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    marker_id: String,
+) -> Result<(), String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.delete_marker(&item_id, &marker_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn replace_markers(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    markers: Vec<Marker>,
+) -> Result<Vec<Marker>, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.replace_markers(&item_id, &markers)
         .map_err(|e| e.to_string())
 }

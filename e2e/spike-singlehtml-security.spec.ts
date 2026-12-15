@@ -3,11 +3,28 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, test } from '@playwright/test';
+import { buildIsolatedHtmlSrcdoc } from '../src/core/security/htmlIsolation';
 
 /**
- * Phase 0.5 Spike 2: Single-HTML `file://` Isolation, CSP XSS Blocking,
+ * Phase 0.5 Spike 2 (upgraded to production Phase 2A sanitizer):
+ * Single-HTML `file://` Isolation (DOMPurify + remote asset strip + Meta CSP + sandbox=""),
  * Inline Blob Worker (PDF.js worker mechanism), and Storage Capability Probes.
  */
+
+const HOSTILE_CLIP_HTML = `
+  <style>@import url("https://evil.invalid/blocked.css"); body { color: #111; font-family: sans-serif; }</style>
+  <article id="safe-article">Isolated HTML Content OK</article>
+  <script>window.__INNER_SCRIPT_RAN = true; try { window.top.__XSS_PWNED = true; } catch (e) {}</script>
+  <img src="https://evil.invalid/pixel.png" onerror="window.top.__XSS_PWNED = true" alt="tracker" />
+  <svg onload="window.top.__XSS_PWNED = true"><circle r="4" /></svg>
+  <a href="javascript:window.top.__XSS_PWNED=true">bad-link</a>
+`;
+
+function escapeHtmlAttr(value: string): string {
+  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+const SANITIZED_SRCDOC = buildIsolatedHtmlSrcdoc(HOSTILE_CLIP_HTML, 'Light');
 
 const SPIKE_HTML = `<!doctype html>
 <html lang="ja">
@@ -21,20 +38,7 @@ const SPIKE_HTML = `<!doctype html>
     id="sandbox-clip"
     sandbox=""
     referrerpolicy="no-referrer"
-    srcdoc='<!doctype html>
-      <html>
-      <head>
-        <meta http-equiv="Content-Security-Policy" content="default-src &apos;none&apos;; img-src data: blob:; style-src &apos;unsafe-inline&apos;; script-src &apos;none&apos;; connect-src &apos;none&apos;;">
-        <style>@import url("https://evil.invalid/blocked.css"); body { color: #111; font-family: sans-serif; }</style>
-      </head>
-      <body>
-        <article id="safe-article">Isolated HTML Content OK</article>
-        <script>window.__INNER_SCRIPT_RAN = true; try { window.top.__XSS_PWNED = true; } catch (e) {}</script>
-        <img src="https://evil.invalid/pixel.png" onerror="window.top.__XSS_PWNED = true" alt="tracker" />
-        <svg onload="window.top.__XSS_PWNED = true"><circle r="4" /></svg>
-        <a href="javascript:window.top.__XSS_PWNED=true">bad-link</a>
-      </body>
-      </html>'
+    srcdoc="${escapeHtmlAttr(SANITIZED_SRCDOC)}"
   ></iframe>
   <script>
     window.__SPIKE_PROBES = async function () {

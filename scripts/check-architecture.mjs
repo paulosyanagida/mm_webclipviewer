@@ -17,6 +17,8 @@ const LAYER_ORDER = [
   { prefix: 'src/core/types', rank: 0, name: 'core/types' },
   { prefix: 'src/core/query', rank: 1, name: 'core/query' },
   { prefix: 'src/core/markdown', rank: 1, name: 'core/markdown' },
+  { prefix: 'src/core/security', rank: 1, name: 'core/security' },
+  { prefix: 'src/core/undo', rank: 1, name: 'core/undo' },
   { prefix: 'src/core/ports', rank: 2, name: 'core/ports' },
   { prefix: 'src/adapters', rank: 3, name: 'adapters' },
   { prefix: 'src/state', rank: 4, name: 'state' },

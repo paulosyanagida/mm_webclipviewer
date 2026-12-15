@@ -1,6 +1,22 @@
 mod commands;
 
 use commands::WorkspaceState;
+use tauri::Manager;
+use tauri::http::{Response, StatusCode, header};
+
+/// Strict CSP header enforced on every `webclip-clip://` response (07-security-and-benchmarks.md §1.1).
+const CLIP_PROTOCOL_CSP: &str = "default-src 'none'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; media-src 'self' blob:; script-src 'none'; object-src 'none'; connect-src 'none'; frame-ancestors 'self' tauri://localhost http://localhost:1420";
+
+fn build_error_response(status: StatusCode, msg: &'static str) -> Response<Vec<u8>> {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_SECURITY_POLICY, CLIP_PROTOCOL_CSP)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::REFERRER_POLICY, "no-referrer")
+        .body(msg.as_bytes().to_vec())
+        .unwrap_or_else(|_| Response::new(Vec::new()))
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -9,6 +25,38 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(state)
+        .register_uri_scheme_protocol("webclip-clip", |ctx, request| {
+            let path = request.uri().path().trim_start_matches('/');
+            let Some((item_id, rel_path)) = path.split_once('/') else {
+                return build_error_response(StatusCode::BAD_REQUEST, "invalid clip asset URI");
+            };
+            let app = ctx.app_handle();
+            let state = app.state::<WorkspaceState>();
+            let Ok(ws) = state.workspace.lock() else {
+                return build_error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "workspace lock poisoned",
+                );
+            };
+
+            match ws.read_clip_asset(item_id, rel_path) {
+                Ok(Some((bytes, content_type))) => Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, content_type)
+                    .header(header::CONTENT_SECURITY_POLICY, CLIP_PROTOCOL_CSP)
+                    .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+                    .header(header::REFERRER_POLICY, "no-referrer")
+                    .body(bytes)
+                    .unwrap_or_else(|_| {
+                        build_error_response(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "response build failed",
+                        )
+                    }),
+                Ok(None) => build_error_response(StatusCode::NOT_FOUND, "clip asset not found"),
+                Err(_) => build_error_response(StatusCode::FORBIDDEN, "forbidden clip asset path"),
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
             commands::list_collections,
@@ -16,9 +64,16 @@ pub fn run() {
             commands::get_nav_counts,
             commands::query_items,
             commands::get_item,
+            commands::get_original_html,
             commands::get_markers,
             commands::get_note,
             commands::get_bundle_children,
+            commands::toggle_fav,
+            commands::toggle_read,
+            commands::save_note,
+            commands::upsert_marker,
+            commands::delete_marker,
+            commands::replace_markers,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Webclip Viewer Tauri application");
