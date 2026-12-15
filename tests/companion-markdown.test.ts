@@ -1,0 +1,123 @@
+import { describe, expect, it } from 'vitest';
+import {
+  formatNoteForDisk,
+  parseNoteBlocks,
+  parseQuotationMarkdown,
+  serializeNoteBlocks,
+  serializeQuotationMarkdown,
+  stripNoteDiskHeader,
+  stripQuotationMetaForClipboard,
+} from '../src/core/markdown/companion';
+import { MARKER_COLORS, type Marker } from '../src/core/types/clip';
+
+describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / ADR-02 / REQ-INSP-03/04)', () => {
+  it('round-trips all 12 Raindrop marker colors, anchors, and inline quote notes idempotently', () => {
+    const markers: Marker[] = MARKER_COLORS.map((color, idx) => ({
+      id: `mk-${idx + 1}`,
+      itemId: 'wc-20261031-0142',
+      order: (idx + 1) * 10,
+      color,
+      quote:
+        idx === 0
+          ? '1行目の引用テキスト。\n2行目の継続引用（日本語「括弧」付き）。'
+          : `色 ${color} の引用抜粋 #${idx + 1}`,
+      ...(idx % 2 === 0 ? { note: `引用内メモ (${color}): 30,000 件ベンチで検証する。` } : {}),
+      anchor: idx === 0 ? '§2「短い語の扱い」' : `p.${idx + 1}`,
+      created: '2026-12-14',
+      ...(idx === 11 ? { manual: true } : {}),
+    }));
+
+    const md1 = serializeQuotationMarkdown('SQLite FTS5 trigram', markers);
+    const parsed1 = parseQuotationMarkdown('wc-20261031-0142', md1);
+    expect(parsed1).toEqual(markers);
+
+    const md2 = serializeQuotationMarkdown('SQLite FTS5 trigram', parsed1);
+    expect(md2).toBe(md1);
+
+    // Clipboard copy strips internal <!-- wc:... --> lines while keeping quotes and inline notes
+    const clip = stripQuotationMetaForClipboard(md1);
+    expect(clip).not.toContain('<!-- wc:');
+    expect(clip).toContain('> 1行目の引用テキスト。');
+    expect(clip).toContain('引用内メモ (yellow): 30,000 件ベンチで検証する。');
+  });
+
+  it('migrates legacy 4-color names (amber -> yellow, violet -> purple) and tolerates external edits without metadata', () => {
+    const legacyMd = [
+      '# 記事タイトル_quotation',
+      '',
+      '> 旧アンバー色の引用',
+      '<!-- wc:id=mk-old-1 color=amber order=10 anchor=p.3 -->',
+      '',
+      '旧形式からの引き継ぎメモ',
+      '',
+      '---',
+      '',
+      '> 旧バイオレット色の引用',
+      '<!-- wc:id=mk-old-2 color=violet order=20 -->',
+      '',
+      '---',
+      '',
+      '> 外部エディターで手書き追加された引用（メタコメントなし）',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-legacy', legacyMd);
+    expect(parsed).toHaveLength(3);
+    expect(parsed[0]?.color).toBe('yellow');
+    expect(parsed[0]?.note).toBe('旧形式からの引き継ぎメモ');
+    expect(parsed[1]?.color).toBe('purple');
+    expect(parsed[1]?.note).toBeUndefined();
+    expect(parsed[2]?.color).toBe('yellow');
+    expect(parsed[2]?.manual).toBe(true);
+    expect(parsed[2]?.quote).toBe('外部エディターで手書き追加された引用（メタコメントなし）');
+  });
+
+  it('round-trips _note.md including H1 strip/restore, Obsidian 4 callouts, lists, blockquotes, and code fences', () => {
+    const noteBody = [
+      '## 実装メモ',
+      '',
+      '本文中の **太字**・*斜体*・`インラインコード`・[リンク](https://example.com) と日本語約物「テスト」。',
+      '',
+      '### 検証項目',
+      '',
+      '- 1〜2 文字短語クエリは実測ベンチで方式決定する',
+      '- `index.db` は正本から完全再構築可能にする',
+      '',
+      '> [!NOTE]',
+      '> 30,000 件規模でも索引サイズはローカルに収まる。',
+      '',
+      '> [!TIP] 検索のコツ',
+      '> `type:pdf` と `tag:rust` を組み合わせる。',
+      '',
+      '> [!WARNING]',
+      '> 完全削除は Raindrop Trash からも消去される。',
+      '',
+      '> [!CAUTION] 競合時',
+      '> 外部エディター保存分は `.conflict-<ts>.md` へ退避する。',
+      '',
+      '> 通常の引用ブロック（コールアウトではない）。',
+      '',
+      '```sql',
+      '-- コードブロック内の見出しや引用記号は誤解釈されない',
+      '## NOT A HEADING',
+      '> [!NOTE] NOT A CALLOUT',
+      'SELECT * FROM doc_fts;',
+      '```',
+    ].join('\n');
+
+    const diskMd = formatNoteForDisk('SQLite FTS5 trigram', noteBody);
+    expect(diskMd.startsWith('# SQLite FTS5 trigram_note\n\n')).toBe(true);
+
+    // Stripping disk H1 restores exact body (used by WYSIWYG canvas & Raindrop note sync)
+    expect(stripNoteDiskHeader(diskMd)).toBe(noteBody);
+
+    // Block parse -> serialize is 100% lossless and idempotent
+    const blocks = parseNoteBlocks(diskMd);
+    expect(blocks.filter((b) => b.kind === 'callout')).toHaveLength(4);
+    expect(blocks.filter((b) => b.kind === 'code')).toHaveLength(1);
+    expect(blocks.filter((b) => b.kind === 'blockquote')).toHaveLength(1);
+
+    const reserialized = serializeNoteBlocks(blocks);
+    expect(reserialized).toBe(noteBody);
+    expect(serializeNoteBlocks(parseNoteBlocks(reserialized))).toBe(noteBody);
+  });
+});

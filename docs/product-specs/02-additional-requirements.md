@@ -1,6 +1,6 @@
-# 追加要件定義書（Draft v0.9 — 決定済み ADR-01〜10 反映版）
+# 追加要件定義書（v1.0-rc — ADR-01〜10 ＆ Phase 0.5 スパイク実測反映版）
 
-- **ステータス**：`Review (Draft v0.9)`（Phase 0.5 技術スパイク実測後に v1.0 凍結）
+- **ステータス**：`v1.0-rc`（Phase 0.5 技術スパイク 4 本完了・オーナー承認待ち：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **参照**：決定事項正本 [05-decisions-adr.md](../design-docs/05-decisions-adr.md)
 
 ---
@@ -13,20 +13,20 @@
 - **`REQ-DUAL-03b` `[New Decision: ADR-05]` `[P0]`（Desktop での差分パッチ再統合）**：Desktop 版は Single-HTML から書き出された `.webclip-patch.json` を取り込み、アイテム ID とタイムスタンプに基づく非破壊マージ（競合時は `.conflict-<ts>.md` 退避または選択 UI）で正本 `~/Webclip` へ再統合できる。
 - **`REQ-DUAL-03c` `[New Decision: ADR-05]` `[P1]`（Single-HTML ローカルフォルダ直開き）**：Chromium デスクトップ環境において File System Access API（`showDirectoryPicker`）で `~/Webclip` を開き、閲覧・検索・`_note.md`/`_quotation.md` 書き戻しを行える。
 - **`REQ-DUAL-04` `[New Decision: ADR-10]` `[P2]`（Desktop → Single-HTML 一括書き出し）**：Desktop 版から選択コレクション／検索結果を Single-HTML テンプレートへ埋め込んで 1 ファイルポータブルアーカイブを書き出す。
-- **`REQ-DUAL-05` `[New Decision: ADR-05]` `[P0]`（ブラウザー別動作保証マトリクス）**：Single-HTML は以下の保証水準を明示し、非対応環境では `RuntimeCapabilities` に応じて安全に機能を制限・代替表示する。
+- **`REQ-DUAL-05` `[New Decision: ADR-05]` `[P0]`（ブラウザー別動作保証マトリクス）**：Single-HTML は以下の保証水準を明示し、非対応環境では `RuntimeCapabilities` に応じて安全に機能を制限・代替表示する。Chromium `file://` の IndexedDB は全ローカルファイル間でオリジン共有されるため DB 名を `mm-webclipviewer-v1-<snapshotId>` で名前空間分離する。
 
-| ブラウザー / 環境            | スナップショット閲覧・検索・MD/Patch 書出 (`P0`) | `file://` 下の IndexedDB 一時保存 (`P0/スパイク検証`)                           | FS Access ローカルフォルダ直編集 (`P1`) | PDF/EPUB インライン閲覧 (`P1/スパイク検証`) |
-| ---------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------- |
-| **Chrome / Edge（Desktop）** | 第一級保証                                       | 第一級保証（Phase 0.5 で `file://` 挙動実測）                                   | 第一級保証                              | 第一級保証                                  |
-| **Firefox（Desktop）**       | 第一級保証                                       | 制限確認の上で保証（非対応時はメモリー＋手動書出警告）                          | 非対応（UI 非表示）                     | ベストエフォート                            |
-| **Safari（macOS / iOS）**    | 第一級保証                                       | `file://` opaque origin 制約あり（既定はメモリー＋書出誘導、HTTP 配信時は有効） | 非対応（UI 非表示）                     | スパイク実測後に水準確定                    |
-| **Chrome（Android）**        | 保証（狭幅 HUD・スワイプ含む）                   | スパイク実測後に水準確定                                                        | 非対応（UI 非表示）                     | スパイク実測後に水準確定                    |
+| ブラウザー / 環境            | スナップショット閲覧・検索・MD/Patch 書出 (`P0`) | `file://` 下の IndexedDB 一時保存 (`P0`)                                        | FS Access ローカルフォルダ直編集 (`P1`) | PDF/EPUB インライン閲覧 (`P1`)                                |
+| ---------------------------- | ------------------------------------------------ | ------------------------------------------------------------------------------- | --------------------------------------- | ------------------------------------------------------------- |
+| **Chrome / Edge（Desktop）** | 第一級保証                                       | 第一級保証（Phase 0.5 Chromium 実測確認済み・DB 名空間分離）                    | 第一級保証                              | 第一級保証（Phase 0.5 インライン `Blob` Worker 動作実証済み） |
+| **Firefox（Desktop）**       | 第一級保証                                       | 制限確認の上で保証（非対応時はメモリー＋手動書出警告、Phase 4/7 実機確認）      | 非対応（UI 非表示）                     | ベストエフォート（Phase 4/7 実機確認）                        |
+| **Safari（macOS / iOS）**    | 第一級保証                                       | `file://` opaque origin 制約あり（既定はメモリー＋書出誘導、HTTP 配信時は有効） | 非対応（UI 非表示）                     | Phase 4/7 macOS/iOS 実機確認の上で確定                        |
+| **Chrome（Android）**        | 保証（狭幅 HUD・スワイプ含む）                   | Phase 4/7 実機確認（非対応時はメモリー＋手動書出誘導）                          | 非対応（UI 非表示）                     | Phase 4/7 実機確認                                            |
 
 ---
 
 ## 2. ローカル正本・投影・検索仕様（`REQ-DATA`）
 
-詳細スキーマは [02-data-schema.md](../design-docs/02-data-schema.md)（v1.1）、検索仕様は [06-search-contract.md](../design-docs/06-search-contract.md) に定義する。
+詳細スキーマは [02-data-schema.md](../design-docs/02-data-schema.md)（v1.2）、検索仕様は [06-search-contract.md](../design-docs/06-search-contract.md) に定義する。
 
 - **`REQ-DATA-01` `[New Decision]` `[P0]`（正本と投影・派生物の厳格分離）**：
   - **コンテンツ正本**：`catalog.jsonl`＋`clips/YYYY/MM/DD/<id>-<slug>/`（元ファイル・`article.md`・`assets/`）。
@@ -37,7 +37,7 @@
 - **`REQ-DATA-03` `[New Decision]` `[P0]`（原子書き込み・WAL・マイグレーション）**：ファイル更新は一時ファイル＋`sync_all`＋原子 `rename`。SQLite は `WAL` + `NORMAL` + `foreign_keys = ON`。スキーマ変更は `schema_migrations` / `PRAGMA user_version` による前方トランザクションマイグレーション（実行前に `state.db.bak` 自動作成）で行う。
 - **`REQ-DATA-04` `[New Decision]` `[P0]`（論理ソフト削除一本化）**：ソフト削除は物理パスを移動せず `trashed_at` / `trashed_by` の論理フラグのみで表現する（引用・メモ・リンク・復元・Finder 参照を一切壊さない）。完全削除時のみ実ディレクトリ・SQLite 行・索引・キャッシュを消去する。
 - **`REQ-DATA-05` `[New Decision]` `[P0]`（正規化バンドル子ページとカバーメタデータ）**：バンドル子ページは `state.db.bundle_children` に正規化し、選択・D&D 並び替え・子ページ別マーカー・検索を第一級サポートする。`cover_url` / `cover_path` / `thumb_path` / `media_meta_status` を保持し、サムネイル・解像度・再生時間・ページ数は取り込みワーカーで非同期抽出する。
-- **`REQ-DATA-06` `[New Decision]` `[P0]`（TS／SQLite 検索一致契約）**：`index.db` は `title / url / quotes / note / body / tags / excerpt`（バンドル子ページ含む）を一致優先順どおりの列順・重みで索引化する。Single-HTML（TS）と Desktop（Rust/SQLite）は共通フィクスチャ `tests/fixtures/search-conformance.json` で同一結果を検証する。1〜2 文字短語の 30,000 件性能戦略は Phase 0.5 スパイクで確定する（`[Open]`）。
+- **`REQ-DATA-06` `[New Decision]` `[P0]`（TS／SQLite Two-Tier 検索一致契約）**：`index.db` は Phase 0.5 スパイクで確定した **Two-Tier 構造**（Tier 1：`doc_meta`＋`doc_meta_fts`＋2 文字専用 `doc_bigrams`、Tier 2：`doc_body`＋`doc_body_fts`）で `title / url / quotes / note / body / tags / excerpt`（バンドル子ページ含む）を NFKC＋小文字化正規化して索引化する。Single-HTML（TS）と Desktop（Rust/SQLite）は共通フィクスチャ `tests/fixtures/search-conformance.json` で同一結果を機械検証する。
 
 ---
 
@@ -50,7 +50,7 @@
 - **`REQ-INGEST-03` `[New Decision]` `[P0]`（取り込み失敗の安全な処理）**：認証壁・Paywall・HTTP 403/404・タイムアウト・上限超過ファイル（既定警告閾値 100MB）・破損 PDF/EPUB の場合、アプリをクラッシュさせず「リンクのみ保存＋失敗理由記録＋手動再試行」またはエラー通知で安全に退避する。
 - **`REQ-INGEST-04` `[New Decision]` `[P0]`（ランタイム別 HTML 隔離・CSP）**：
   - **Tauri 2 Desktop**：アプリ本体と別オリジンのカスタムプロトコル（`webclip-clip://`）で配信し、HTTP レスポンスヘッダーに厳格 CSP（`script-src 'none'; object-src 'none'; connect-src 'none'`）を付与＋`sandbox=""`（IPC 露出ゼロ）。SVG／EPUB 内 HTML の active content（`<script>`, `on*`, `<foreignObject>` スクリプト）も取り込み・表示時に除去。
-  - **Single-HTML**：DOMPurify 厳格サニタイズ＋`<iframe sandbox="">`（`allow-same-origin` も `allow-scripts` も付与しない）＋`<meta>` CSP。
+  - **Single-HTML**：DOMPurify 厳格サニタイズ＋`<iframe sandbox="">`（`allow-same-origin` も `allow-scripts` も付与しない）＋`<meta>` CSP（Phase 0.5 Playwright `file://` E2E 検証済み）。
   - テキスト選択によるマーカー作成は MD ビューを主面とし、隔離元 HTML ビューは原レイアウト参照専用とする（HTML ビュー内マーカーは Phase 4+ 検討）。
 - **`REQ-INGEST-05` `[New Decision: ADR-09]` `[P0]`（外部エディター連携と編集競合保護）**：設定可能外部エディター（既定 OS デフォルト `.md` アプリ／任意 `mm_editor` コマンド）でコンパニオン MD を開く。未編集時の外部変更はファイル監視（debounce 300ms + SHA-256）で自動再読込し、Viewer 編集中に外部変更を検知した場合は警告バナーから「外部再読込（Viewer 側退避）」または「Viewer 上書き（外部側退避）」を選び、敗者側を `<name>.conflict-<timestamp>.md` へ必ず保存する。
 
@@ -71,14 +71,16 @@
 
 ## 5. 測定可能な非機能要件 ＆ バックアップ（`REQ-NFR`）
 
-ベンチマーク条件・測定手順の詳細は [07-security-and-benchmarks.md](../design-docs/07-security-and-benchmarks.md) に定義する。
+ベンチマーク条件・測定手順の詳細は [07-security-and-benchmarks.md](../design-docs/07-security-and-benchmarks.md)（v1.1）および [08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md) に定義する。
 
-- **`REQ-NFR-01` `[New Decision]` `[P0]`（測定可能な 30,000 件 SLA）**：合成 30,000 件ベンチマークデータセット（HTML 60%［平均 18KB/最大 500KB］・PDF 15%・画像 10%・動画リンク 5%・EPUB 5%・バンドル 5%、Apple Silicon M1/M2 16GB macOS 基準）に対し、以下を目標とする（1〜2 文字検索の目標値は Phase 0.5 実測で最終確定）：
-  - コールドスタート〜一覧初期描画：`< 1.0 秒` / ウォームスタート：`< 0.4 秒`
+- **`REQ-NFR-01` `[New Decision]` `[P0]`（測定可能な 30,000 件 SLA — Phase 0.5 実測反映）**：合成 30,000 件ベンチマークデータセット（HTML 60%・PDF 15%・画像 10%・動画リンク 5%・EPUB 5%・バンドル 5%、約 647 MiB 生テキスト）に対し、以下を目標とする：
+  - コールドスタート〜一覧初期描画：`< 1.0 秒` / ウォームスタート：`< 0.4 秒`（Apple Silicon 基準）
   - 仮想スクロール：`p95 フレーム時間 <= 16.7ms`（ドロップフレーム `< 1%`、DOM 行 `< 100`）
-  - 3 文字以上 FTS5 検索（SQLite クエリ時間）：p95 `< 50ms`、UI 反映込み `< 100ms`
-  - 1〜2 文字短語検索：`[Open]` Phase 0.5 ベンチでメタデータ優先 2 段階検索または 2-gram 補助索引を比較し目標値確定
-  - 差分索引更新：`< 200ms / 件`、全 30,000 件バックグラウンド再構築：`< 30 秒`、アイドルメモリー：`< 300 MB`
+  - 3 文字以上検索（Stage 1 `doc_meta_fts`）：SQLite **p95 `< 25ms`**（Linux 2 vCPU 実測 `14.03ms`）、UI 反映込み `< 80ms`
+  - 2 文字短語検索（Stage 1 `doc_bigrams`）：SQLite **p95 `< 10ms`**（Linux 2 vCPU 実測 `3.46ms`）
+  - 1 文字短語検索（Stage 1 `doc_meta`）：SQLite **p50 `< 40ms`**（Linux 2 vCPU 実測 `35.44ms`）
+  - Stage 2 本文補完（`doc_body_fts` / `doc_body`）：Stage 1 即時表示後に非同期追記（入力非阻害）
+  - 差分索引更新：`< 200ms / 件`、全 30,000 件 2 段階再構築：**Phase A（メタ＋2-gram 検索可能化）`< 20 秒`**（Linux 2 vCPU 実測 `18.95s`）、**Phase B（`doc_body_fts` 全文本文）** は UI 非阻害ストリーミング構築、アイドルメモリー：`< 300 MB`
 - **`REQ-NFR-02` `[New Decision]` `[P0]`（バックアップと完全復元）**：
   - クイックバックアップ（UI 設定「バックアップ → 書き出す」）：SQLite `VACUUM INTO` で `state.db` の整合スナップショットを保存。
   - 完全バックアップ／復元手順：`~/Webclip` の正本資産（`catalog.jsonl`・`clips/`・`notes/`・`quotes/`・`state.db`）の丸ごと退避・復元（`index.db` と `cache/` は復元後に自動再構築可能）をドキュメントおよび検証スクリプトで保証する。

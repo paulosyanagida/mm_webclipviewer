@@ -265,42 +265,69 @@ CREATE TABLE IF NOT EXISTS app_settings (
 
 ---
 
-## 5. `index.db` スキーマ（v1.1 — 優先順整合済み FTS5 trigram）
+## 5. `index.db` スキーマ（v1.2 — Phase 0.5 スパイク確定 Two-Tier FTS5 ＋ 2-gram）
 
-一致理由優先順 **`タイトル → URL → 引用 → メモ → 本文 → タグ → 抜粋`** に合わせて、`excerpt` を追加し列順および `bm25()` ウェイトを完全一致させた。バンドル親アイテムの `body` 列には全非削除子ページのタイトル・本文を連結格納する。
+Phase 0.5 スパイク 1（30,000 件 / 647.1 MiB 実測：[08-phase05-spike-report.md](./08-phase05-spike-report.md)）により、単一表では `body` オーバーフロー頁走査と頻出語 `bm25` 採点が SLA `<50ms` を超過することが判明したため、**軽量メタ層（Tier 1：`doc_meta` + `doc_meta_fts` + `doc_bigrams`）** と **本文層（Tier 2：`doc_body` + `doc_body_fts`）** へ分離する。
 
 ```sql
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+PRAGMA cache_size = -65536;
+PRAGMA temp_store = MEMORY;
 
-CREATE TABLE IF NOT EXISTS doc_corpus (
+-- Tier 1: 高速メタデータ本体（body オーバーフロー頁を混在させない）
+CREATE TABLE IF NOT EXISTS doc_meta (
   doc_rowid INTEGER PRIMARY KEY,
   item_id TEXT NOT NULL UNIQUE,
   title TEXT NOT NULL,
   url TEXT NOT NULL,
   quotes TEXT NOT NULL,
   note TEXT NOT NULL,
-  body TEXT NOT NULL,
   tags TEXT NOT NULL,
   excerpt TEXT NOT NULL,
   content_hash TEXT NOT NULL
 );
 
-CREATE VIRTUAL TABLE IF NOT EXISTS doc_fts USING fts5(
+-- Tier 1: 2 文字短語専用転置表（30,000 件で p95 3.46ms / 約 95 MiB）
+CREATE TABLE IF NOT EXISTS doc_bigrams (
+  gram TEXT NOT NULL,
+  priority INTEGER NOT NULL,
+  item_id TEXT NOT NULL,
+  PRIMARY KEY (gram, priority, item_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_doc_bigrams_item ON doc_bigrams(item_id);
+
+-- Tier 1: メタ 6 列 FTS5 trigram（30,000 件で構築 5.3s / 32 MiB / p95 14.0ms）
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_meta_fts USING fts5(
   title,
   url,
   quotes,
   note,
-  body,
   tags,
   excerpt,
-  content='doc_corpus',
+  content='doc_meta',
+  content_rowid='doc_rowid',
+  tokenize='trigram'
+);
+
+-- Tier 2: 本文隔離テーブル ＋ FTS5 trigram（バンドル時は非削除子ページ連結）
+CREATE TABLE IF NOT EXISTS doc_body (
+  doc_rowid INTEGER PRIMARY KEY REFERENCES doc_meta(doc_rowid) ON DELETE CASCADE,
+  body TEXT NOT NULL
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS doc_body_fts USING fts5(
+  body,
+  content='doc_body',
   content_rowid='doc_rowid',
   tokenize='trigram'
 );
 ```
 
-- `bm25(doc_fts, 10.0, 8.0, 6.0, 5.0, 3.0, 2.0, 1.0)` により、一致理由の優先順とスコア順位を整合させる。
+- 格納時に全テキストを Unicode NFKC＋小文字化で正規化し、TypeScript 検索エンジンと完全一致させる。
+- Stage 1（`doc_meta_fts`：`bm25(10.0, 8.0, 6.0, 5.0, 2.0, 1.0)`、2 文字時は `doc_bigrams`、1 文字時は `doc_meta` `LIKE`）を即時返却し、Stage 2（`doc_body_fts` / `doc_body`）で本文一致を追記マージする。
 - `quotes` 列には各マーカーの `quote` 本文と引用内メモ `note` の双方を連結格納する（ADR-02 反映）。
 
 ---

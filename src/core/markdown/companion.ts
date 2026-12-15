@@ -1,0 +1,328 @@
+import { type Marker, normalizeMarkerColor } from '../types/clip';
+
+/**
+ * Pure, framework-free Companion Markdown round-trip parser & serializer (Phase 0.5 Spike 3).
+ * Implements 02-data-schema.md §6, ADR-01 (12 colors + legacy alias migration),
+ * ADR-02 (inline quote note + H1-stripped Raindrop note sync), and REQ-INSP-03/04
+ * (Obsidian 4 callout types).
+ */
+
+const WC_META_RE = /^<!--\s*wc:(.+?)\s*-->$/;
+
+export type ObsidianCalloutKind = 'NOTE' | 'TIP' | 'WARNING' | 'CAUTION';
+
+export type NoteBlock =
+  | { readonly kind: 'heading'; readonly level: 2 | 3; readonly text: string }
+  | { readonly kind: 'bullet_list'; readonly items: readonly string[] }
+  | {
+      readonly kind: 'callout';
+      readonly calloutType: ObsidianCalloutKind;
+      readonly title: string;
+      readonly lines: readonly string[];
+    }
+  | { readonly kind: 'blockquote'; readonly lines: readonly string[] }
+  | { readonly kind: 'code'; readonly lang: string; readonly content: string }
+  | { readonly kind: 'paragraph'; readonly text: string };
+
+function escapeMetaValue(value: string): string {
+  return encodeURIComponent(value);
+}
+
+function unescapeMetaValue(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+function parseMetaComment(line: string): Record<string, string> | null {
+  const match = line.trim().match(WC_META_RE);
+  if (!match?.[1]) return null;
+  const result: Record<string, string> = {};
+  for (const token of match[1].trim().split(/\s+/)) {
+    const eq = token.indexOf('=');
+    if (eq <= 0) continue;
+    const k = token.slice(0, eq).trim();
+    const v = unescapeMetaValue(token.slice(eq + 1).trim());
+    result[k] = v;
+  }
+  return result;
+}
+
+/**
+ * Serializes markers into `<file_stem>_quotation.md` (02-data-schema.md §6).
+ * Preserves 12-color names, order, anchor, manual flag, and inline quote notes (ADR-02).
+ */
+export function serializeQuotationMarkdown(
+  title: string,
+  markers: readonly Marker[],
+  options: { readonly includeH1?: boolean } = {},
+): string {
+  const includeH1 = options.includeH1 ?? true;
+  const sorted = [...markers].sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const sections: string[] = [];
+
+  for (const m of sorted) {
+    const quoteLines = m.quote
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map((line) => (line.length > 0 ? `> ${line}` : '>'))
+      .join('\n');
+
+    const metaParts = [
+      `id=${escapeMetaValue(m.id)}`,
+      `color=${normalizeMarkerColor(m.color)}`,
+      `order=${m.order}`,
+    ];
+    if (m.anchor) metaParts.push(`anchor=${escapeMetaValue(m.anchor)}`);
+    if (m.created) metaParts.push(`created=${escapeMetaValue(m.created)}`);
+    if (m.manual) metaParts.push('manual=1');
+
+    const metaLine = `<!-- wc:${metaParts.join(' ')} -->`;
+    const noteTrimmed = (m.note ?? '').replace(/\r\n/g, '\n').trim();
+    const block = noteTrimmed
+      ? `${quoteLines}\n${metaLine}\n\n${noteTrimmed}`
+      : `${quoteLines}\n${metaLine}`;
+    sections.push(block);
+  }
+
+  const body = sections.join('\n\n---\n\n');
+  if (!includeH1) return body;
+  return body ? `# ${title}_quotation\n\n${body}\n` : `# ${title}_quotation\n`;
+}
+
+/**
+ * Parses `<file_stem>_quotation.md` into structured Marker records without losing
+ * 12-color metadata, legacy aliases (`amber`->`yellow`, `violet`->`purple`), or inline quote notes.
+ */
+export function parseQuotationMarkdown(itemId: string, markdown: string): Marker[] {
+  let normalized = markdown.replace(/\r\n/g, '\n').trim();
+  if (!normalized) return [];
+
+  // Strip optional leading `# <title>_quotation` H1
+  normalized = normalized.replace(/^#\s+[^\n]+_quotation\s*(?:\n+|$)/, '').trim();
+  if (!normalized) return [];
+
+  const rawBlocks = normalized.split(/\n[ \t]*---[ \t]*\n/);
+  const markers: Marker[] = [];
+
+  for (let idx = 0; idx < rawBlocks.length; idx++) {
+    const raw = (rawBlocks[idx] ?? '').trim();
+    if (!raw) continue;
+    const lines = raw.split('\n');
+
+    const quoteLines: string[] = [];
+    let cursor = 0;
+    while (cursor < lines.length) {
+      const line = lines[cursor] ?? '';
+      if (line.startsWith('> ')) {
+        quoteLines.push(line.slice(2));
+        cursor++;
+      } else if (line === '>') {
+        quoteLines.push('');
+        cursor++;
+      } else {
+        break;
+      }
+    }
+
+    let meta: Record<string, string> | null = null;
+    if (cursor < lines.length) {
+      const parsedMeta = parseMetaComment(lines[cursor] ?? '');
+      if (parsedMeta) {
+        meta = parsedMeta;
+        cursor++;
+      }
+    }
+
+    const remainingNote = lines.slice(cursor).join('\n').trim();
+    const quoteText = quoteLines.join('\n').trim();
+
+    if (!quoteText && !remainingNote) continue;
+
+    const orderNum = meta?.order !== undefined ? Number(meta.order) : (idx + 1) * 10;
+    const marker: Marker = {
+      id: meta?.id || `mk-ext-${idx + 1}`,
+      itemId,
+      order: Number.isFinite(orderNum) ? orderNum : (idx + 1) * 10,
+      color: normalizeMarkerColor(meta?.color ?? 'yellow'),
+      quote: quoteText || remainingNote,
+      ...(quoteText && remainingNote ? { note: remainingNote } : {}),
+      anchor: meta?.anchor ?? '',
+      created: meta?.created ?? '',
+      ...(meta?.manual === '1' || !meta ? { manual: true } : {}),
+    };
+    markers.push(marker);
+  }
+
+  return markers;
+}
+
+/**
+ * Produces clean Markdown for clipboard copy by stripping internal `<!-- wc:... -->` lines.
+ */
+export function stripQuotationMetaForClipboard(markdown: string): string {
+  return markdown
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .filter((line) => !WC_META_RE.test(line.trim()))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+/**
+ * Strips the leading `# <title>_note` H1 header used on disk so WYSIWYG canvas
+ * and Raindrop bookmark `note` sync work exclusively on clean body Markdown (ADR-02).
+ */
+export function stripNoteDiskHeader(markdown: string): string {
+  return markdown
+    .replace(/\r\n/g, '\n')
+    .replace(/^#\s+[^\n]+_note[ \t]*(?:\n+|$)/, '')
+    .trim();
+}
+
+/**
+ * Wraps note body Markdown with the canonical `# <title>_note` H1 for disk persistence.
+ */
+export function formatNoteForDisk(title: string, bodyMarkdown: string): string {
+  const cleanBody = stripNoteDiskHeader(bodyMarkdown);
+  if (!cleanBody) return `# ${title}_note\n`;
+  return `# ${title}_note\n\n${cleanBody}\n`;
+}
+
+const CALLOUT_HEADER_RE = /^\[!(NOTE|TIP|WARNING|CAUTION)\](?:\s+(.*))?$/i;
+
+/**
+ * Parses clean note body Markdown into structured blocks covering all REQ-INSP-04 syntax:
+ * H2/H3, bullet lists, blockquotes, Obsidian 4 callouts, fenced code blocks, and paragraphs.
+ */
+export function parseNoteBlocks(bodyMarkdown: string): NoteBlock[] {
+  const clean = stripNoteDiskHeader(bodyMarkdown);
+  if (!clean) return [];
+
+  const lines = clean.split('\n');
+  const blocks: NoteBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? '';
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block (must take priority so `#` or `>` inside code isn't misinterpreted)
+    const fenceMatch = line.match(/^```(.*)$/);
+    if (fenceMatch) {
+      const lang = (fenceMatch[1] ?? '').trim();
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !(lines[i] ?? '').startsWith('```')) {
+        codeLines.push(lines[i] ?? '');
+        i++;
+      }
+      if (i < lines.length) i++; // consume closing ```
+      blocks.push({ kind: 'code', lang, content: codeLines.join('\n') });
+      continue;
+    }
+
+    // H2 / H3 headings
+    if (line.startsWith('### ')) {
+      blocks.push({ kind: 'heading', level: 3, text: line.slice(4) });
+      i++;
+      continue;
+    }
+    if (line.startsWith('## ')) {
+      blocks.push({ kind: 'heading', level: 2, text: line.slice(3) });
+      i++;
+      continue;
+    }
+
+    // Bullet list (`- ` or `* `)
+    if (/^[-*]\s+/.test(line)) {
+      const items: string[] = [];
+      while (i < lines.length && /^[-*]\s+/.test(lines[i] ?? '')) {
+        items.push((lines[i] ?? '').replace(/^[-*]\s+/, ''));
+        i++;
+      }
+      blocks.push({ kind: 'bullet_list', items });
+      continue;
+    }
+
+    // Blockquote or Obsidian callout
+    if (line.startsWith('>')) {
+      const qLines: string[] = [];
+      while (i < lines.length && (lines[i] ?? '').startsWith('>')) {
+        const raw = lines[i] ?? '';
+        qLines.push(raw.startsWith('> ') ? raw.slice(2) : raw.slice(1));
+        i++;
+      }
+      const firstLine = (qLines[0] ?? '').trim();
+      const calloutMatch = firstLine.match(CALLOUT_HEADER_RE);
+      if (calloutMatch?.[1]) {
+        blocks.push({
+          kind: 'callout',
+          calloutType: calloutMatch[1].toUpperCase() as ObsidianCalloutKind,
+          title: (calloutMatch[2] ?? '').trim(),
+          lines: qLines.slice(1),
+        });
+      } else {
+        blocks.push({ kind: 'blockquote', lines: qLines });
+      }
+      continue;
+    }
+
+    // Paragraph (contiguous non-blank, non-block-start lines)
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      (lines[i] ?? '').trim() !== '' &&
+      !(lines[i] ?? '').startsWith('```') &&
+      !(lines[i] ?? '').startsWith('## ') &&
+      !(lines[i] ?? '').startsWith('### ') &&
+      !/^[-*]\s+/.test(lines[i] ?? '') &&
+      !(lines[i] ?? '').startsWith('>')
+    ) {
+      paraLines.push(lines[i] ?? '');
+      i++;
+    }
+    blocks.push({ kind: 'paragraph', text: paraLines.join('\n') });
+  }
+
+  return blocks;
+}
+
+/**
+ * Serializes structured NoteBlocks back to canonical Markdown with deterministic idempotency.
+ */
+export function serializeNoteBlocks(blocks: readonly NoteBlock[]): string {
+  return blocks
+    .map((block) => {
+      switch (block.kind) {
+        case 'heading':
+          return `${'#'.repeat(block.level)} ${block.text}`;
+        case 'bullet_list':
+          return block.items.map((item) => `- ${item}`).join('\n');
+        case 'callout': {
+          const header = block.title
+            ? `> [!${block.calloutType}] ${block.title}`
+            : `> [!${block.calloutType}]`;
+          const body = block.lines.map((l) => (l.length > 0 ? `> ${l}` : '>')).join('\n');
+          return body ? `${header}\n${body}` : header;
+        }
+        case 'blockquote':
+          return block.lines.map((l) => (l.length > 0 ? `> ${l}` : '>')).join('\n');
+        case 'code':
+          return `\`\`\`${block.lang}\n${block.content}\n\`\`\``;
+        case 'paragraph':
+          return block.text;
+        default: {
+          const exhaustive: never = block;
+          return exhaustive;
+        }
+      }
+    })
+    .join('\n\n');
+}

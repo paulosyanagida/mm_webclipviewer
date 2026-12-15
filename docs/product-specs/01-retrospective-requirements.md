@@ -1,6 +1,6 @@
-# 遡行的要件定義書（Draft v0.9 — UI モックアップ由来 ＋ ADR-01/02 反映）
+# 遡行的要件定義書（v1.0-rc — UI モックアップ由来 ＋ ADR-01/02・Phase 0.5 反映）
 
-- **ステータス**：`Review (Draft v0.9)`（Phase 0.5 スパイク完了後に v1.0 凍結）
+- **ステータス**：`v1.0-rc`（Phase 0.5 スパイク完了・オーナー承認待ち：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **正本参照元**：`paulosyanagida/mm_2.0_ui` v3.14.0（`docs/viewer-ux.md`, `scripts/viewer.{js,css}`, `scripts/a11y-helpers.js`, `src/screens/viewer/*`, `tests/viewer.test.ts`, `docs/design-principles.md`）
 - **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）。
 
