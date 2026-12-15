@@ -58,6 +58,36 @@ function tokenizeQuery(input: string): string[] {
   return out;
 }
 
+/**
+ * Removes a single operator chip token (e.g., `type:pdf`, `col:開発`, `bogus:123`) from a raw query
+ * while preserving all other operators and free-text terms (REQ-LIST-01b).
+ */
+export function removeSearchOperatorToken(rawQuery: string, targetChip: string): string {
+  const targetNorm = normalizeSearchText(targetChip);
+  let removed = false;
+  const remaining = tokenizeQuery(rawQuery).filter((tok) => {
+    if (removed) return true;
+    const match = tok.match(/^([a-zA-Z_-]+):(.+)$/);
+    if (match) {
+      const key = (match[1] ?? '').toLowerCase();
+      const val = (match[2] ?? '').replace(/^"|"$/g, '');
+      const normalizedForm = `${key}:${val}`;
+      if (
+        normalizeSearchText(tok) === targetNorm ||
+        normalizeSearchText(normalizedForm) === targetNorm
+      ) {
+        removed = true;
+        return false;
+      }
+    } else if (normalizeSearchText(tok) === targetNorm) {
+      removed = true;
+      return false;
+    }
+    return true;
+  });
+  return remaining.join(' ');
+}
+
 export interface MatchOutcome {
   readonly ok: boolean;
   readonly reason: MatchReason;

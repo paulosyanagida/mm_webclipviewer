@@ -1,10 +1,27 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { describe, expect, it } from 'vitest';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
+import type { BackendPort } from '../src/core/ports/backend';
+import type { ListEntry, ListQuery } from '../src/core/types/clip';
 import { App } from '../src/ui/App';
 
-describe('REQ-SHELL / REQ-NAV / REQ-DS: Phase 0 Unified Workspace Shell', () => {
-  it('renders 3-pane workspace, cycles left stage (2 -> 1 -> 0 -> 2), and toggles Dark/Light theme', async () => {
+function setViewportWidth(width: number): void {
+  Object.defineProperty(window, 'innerWidth', {
+    writable: true,
+    configurable: true,
+    value: width,
+  });
+  window.dispatchEvent(new Event('resize'));
+}
+
+describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, CommandPalette & A11y', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+    document.documentElement.dataset.theme = 'Dark';
+    setViewportWidth(1440);
+  });
+
+  it('renders Wide 3-pane workspace, cycles left stage (2 -> 1 -> 0 -> 2), and toggles Dark/Light theme', async () => {
     const backend = new MemoryBackend();
     render(<App backend={backend} />);
 
@@ -36,18 +53,348 @@ describe('REQ-SHELL / REQ-NAV / REQ-DS: Phase 0 Unified Workspace Shell', () => 
     expect(document.documentElement.dataset.theme).toBe('Light');
   });
 
-  it('filters items via search syntax and shows unknown operator warnings', async () => {
+  it('protects IME composition (REQ-LIST-01a) and supports removable operator & warning chips (REQ-LIST-01b)', async () => {
     const backend = new MemoryBackend();
     render(<App backend={backend} />);
 
     const searchInput = await screen.findByRole('searchbox', { name: '検索' });
-    fireEvent.change(searchInput, { target: { value: 'type:pdf unknown:op' } });
-
     await waitFor(() => {
-      expect(screen.getByRole('alert')).toHaveTextContent('未対応: unknown:op');
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // During IME composition, typing should NOT filter prematurely
+    fireEvent.compositionStart(searchInput);
+    fireEvent.change(searchInput, { target: { value: 'type:pdf' } });
+    expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+
+    // Once composition ends, the query commits and filters the list
+    fireEvent.compositionEnd(searchInput, { currentTarget: { value: 'type:pdf' } });
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('1');
       expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
         'Designing Calm Interfaces — 2026 edition',
       );
     });
+
+    // Add unknown operator alongside valid operator and remove each chip individually
+    fireEvent.change(searchInput, { target: { value: 'type:pdf unknown:op' } });
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('未対応: unknown:op');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'type:pdf を解除' }));
+    await waitFor(() => {
+      expect(searchInput).toHaveValue('unknown:op');
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+      expect(screen.getByRole('alert')).toHaveTextContent('未対応: unknown:op');
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'unknown:op を解除' }));
+    await waitFor(() => {
+      expect(searchInput).toHaveValue('');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    });
+  });
+
+  it('implements 3MEMO toolbar order, stay-open multi-select filters, 12-color palette, and Card/List toggle (REQ-LIST-02a/02b)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // Exact 3MEMO toolbar button order
+    const toolbar = screen.getByRole('toolbar', { name: '並び替えと絞り込み' });
+    const toolbarLabels = within(toolbar)
+      .getAllByRole('button')
+      .map((btn) => btn.getAttribute('aria-label'));
+    expect(toolbarLabels).toEqual([
+      '並び替え',
+      '形式で絞り込み',
+      'タグで絞り込み',
+      '色で絞り込み',
+      'カード表示へ切替',
+    ]);
+
+    // Multi-select format filter stays open across selections
+    fireEvent.click(screen.getByRole('button', { name: '形式で絞り込み' }));
+    const formatMenu = screen.getByRole('menu', { name: '形式フィルター' });
+    fireEvent.click(within(formatMenu).getByRole('menuitemcheckbox', { name: 'PDF' }));
+    expect(screen.getByRole('menu', { name: '形式フィルター' })).toBeInTheDocument();
+
+    fireEvent.click(within(formatMenu).getByRole('menuitemcheckbox', { name: '動画' }));
+    expect(screen.getByRole('menu', { name: '形式フィルター' })).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('2');
+    });
+
+    // Reset format filter via leading "すべて"
+    fireEvent.click(within(formatMenu).getByRole('menuitemcheckbox', { name: 'すべて' }));
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('6');
+    });
+
+    // Color filter menu renders all 12 Raindrop marker colors + leading "すべて"
+    fireEvent.click(screen.getByRole('button', { name: '色で絞り込み' }));
+    const colorMenu = screen.getByRole('menu', { name: '色フィルター' });
+    expect(within(colorMenu).getAllByRole('menuitemcheckbox')).toHaveLength(13);
+
+    // Card view toggle
+    const viewBtn = screen.getByRole('button', { name: 'カード表示へ切替' });
+    fireEvent.click(viewBtn);
+    expect(screen.getByRole('button', { name: 'リスト表示へ切替' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+
+  it('supports LeftNav independent folder chevron, 12-color expansion, and footer Trash (REQ-NAV-01..05)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    const nav = await screen.findByRole('navigation', { name: 'ライブラリ' });
+    expect(within(nav).getByRole('button', { name: /Rust/ })).toBeInTheDocument();
+
+    // Collapsing folder chevron hides child Rust without changing active nav filter
+    fireEvent.click(within(nav).getByRole('button', { name: '開発を折りたたむ' }));
+    expect(within(nav).queryByRole('button', { name: /Rust/ })).not.toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: /すべて/ })).toHaveAttribute(
+      'aria-current',
+      'true',
+    );
+
+    // Expand all 12 Raindrop colors in LeftNav
+    expect(within(nav).queryByRole('button', { name: '橙' })).not.toBeInTheDocument();
+    fireEvent.click(within(nav).getByRole('button', { name: '全12色を表示' }));
+    expect(within(nav).getByRole('button', { name: '橙' })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: '茶' })).toBeInTheDocument();
+
+    // Footer Trash view shows empty trash state
+    fireEvent.click(within(nav).getByRole('button', { name: 'ゴミ箱' }));
+    await waitFor(() => {
+      expect(screen.getByText('ゴミ箱は空です')).toBeInTheDocument();
+    });
+  });
+
+  it('opens Command Palette via ⌘K / ? and executes filtered commands with keyboard (REQ-MGMT-04)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+
+    // Open with Cmd+K
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    const dialog = screen.getByRole('dialog', { name: 'コマンドパレット' });
+    const input = within(dialog).getByRole('textbox', { name: 'コマンドを検索' });
+
+    fireEvent.change(input, { target: { value: 'Light' } });
+    fireEvent.keyDown(dialog, { key: 'Enter' });
+
+    expect(screen.queryByRole('dialog', { name: 'コマンドパレット' })).not.toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe('Light');
+
+    // Open with '?' and close with Escape
+    fireEvent.keyDown(window, { key: '?' });
+    expect(screen.getByRole('dialog', { name: 'コマンドパレット' })).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'コマンドパレット' })).not.toBeInTheDocument();
+  });
+
+  it('supports global j/k navigation, e/f toggles, / search focus, and PaneResizer persistence (REQ-KBD-01, REQ-SHELL-04)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    });
+
+    // j selects next item, k returns to first item
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'Tauri 2 のIPCを薄く保つ設計メモ',
+      );
+    });
+
+    fireEvent.keyDown(window, { key: 'k' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    });
+
+    // f toggles favorite, e toggles read
+    const favBtn = screen.getByRole('button', { name: 'お気に入り' });
+    expect(favBtn).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.keyDown(window, { key: 'f' });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'お気に入り' })).toHaveAttribute(
+        'aria-pressed',
+        'false',
+      );
+    });
+
+    const readBtn = screen.getByRole('button', { name: '既読を切り替え' });
+    expect(readBtn).toHaveAttribute('aria-pressed', 'false');
+    fireEvent.keyDown(window, { key: 'e' });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '既読を切り替え' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+
+    // / focuses search input
+    fireEvent.keyDown(window, { key: '/' });
+    await waitFor(() => {
+      expect(screen.getByRole('searchbox', { name: '検索' })).toHaveFocus();
+    });
+
+    // PaneResizer keyboard adjust & localStorage persistence + double-click reset
+    const navResizer = screen.getByRole('separator', { name: '左ナビの幅を調整' });
+    expect(navResizer).toHaveAttribute('aria-valuenow', '224');
+    fireEvent.keyDown(navResizer, { key: 'ArrowRight' });
+    expect(navResizer).toHaveAttribute('aria-valuenow', '240');
+    expect(
+      JSON.parse(window.localStorage.getItem('mm-webclipviewer:pane-widths:v1') ?? '{}'),
+    ).toEqual({
+      nav: 240,
+      list: 360,
+    });
+    fireEvent.doubleClick(navResizer);
+    expect(navResizer).toHaveAttribute('aria-valuenow', '224');
+  });
+
+  it('switches to Medium overlay drawer at 1024px and Narrow single-pane drilldown at 390px (REQ-SHELL-05a/05b)', async () => {
+    setViewportWidth(1024);
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    expect(screen.queryByRole('navigation', { name: 'ライブラリ' })).not.toBeInTheDocument();
+
+    // Open overlay drawer via [panel-left]
+    fireEvent.click(screen.getByRole('button', { name: 'ナビゲーションを開く' }));
+    const drawer = screen.getByRole('navigation', { name: 'ライブラリ' });
+    expect(drawer).toBeInTheDocument();
+
+    // Selecting a filter closes the drawer
+    fireEvent.click(within(drawer).getByRole('button', { name: /お気に入り/ }));
+    await waitFor(() => {
+      expect(screen.queryByRole('navigation', { name: 'ライブラリ' })).not.toBeInTheDocument();
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('3');
+    });
+
+    // Narrow 390px single-pane list -> doc drilldown -> back to list
+    act(() => {
+      setViewportWidth(390);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('listbox', { name: 'アイテム一覧' })).toBeInTheDocument();
+      expect(screen.queryByRole('heading', { level: 1 })).not.toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getAllByRole('option')[0] as HTMLElement);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: '一覧に戻る' })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: '一覧に戻る' }));
+    await waitFor(() => {
+      expect(screen.getByRole('listbox', { name: 'アイテム一覧' })).toBeInTheDocument();
+    });
+  });
+
+  it('shows Error/Retry recovery and >400ms Loading Skeleton states (REQ-LIST-06)', async () => {
+    const base = new MemoryBackend();
+    let shouldFail = true;
+    const flakyBackend: BackendPort = {
+      capabilities: () => base.capabilities(),
+      listCollections: () => base.listCollections(),
+      listKnownTags: () => base.listKnownTags(),
+      getNavCounts: () => base.getNavCounts(),
+      queryItems: async (query: ListQuery): Promise<readonly ListEntry[]> => {
+        if (shouldFail) {
+          throw new Error('simulated storage timeout');
+        }
+        return base.queryItems(query);
+      },
+      getItem: (id) => base.getItem(id),
+      getMarkers: (itemId) => base.getMarkers(itemId),
+      getNote: (itemId) => base.getNote(itemId),
+      toggleRead: (id) => base.toggleRead(id),
+      toggleFav: (id) => base.toggleFav(id),
+      saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
+    };
+
+    render(<App backend={flakyBackend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent('一覧の読み込みに失敗しました');
+    });
+
+    shouldFail = false;
+    fireEvent.click(screen.getByRole('button', { name: '再試行' }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    });
+  });
+
+  it('displays skeleton rows only when loading exceeds 400ms (REQ-LIST-06)', async () => {
+    vi.useFakeTimers();
+    try {
+      const base = new MemoryBackend();
+      let resolveQuery: ((res: readonly ListEntry[]) => void) | null = null;
+      const slowBackend: BackendPort = {
+        capabilities: () => base.capabilities(),
+        listCollections: () => base.listCollections(),
+        listKnownTags: () => base.listKnownTags(),
+        getNavCounts: () => base.getNavCounts(),
+        queryItems: () =>
+          new Promise<readonly ListEntry[]>((resolve) => {
+            resolveQuery = resolve;
+          }),
+        getItem: (id) => base.getItem(id),
+        getMarkers: (itemId) => base.getMarkers(itemId),
+        getNote: (itemId) => base.getNote(itemId),
+        toggleRead: (id) => base.toggleRead(id),
+        toggleFav: (id) => base.toggleFav(id),
+        saveNote: (itemId, markdown) => base.saveNote(itemId, markdown),
+      };
+
+      render(<App backend={slowBackend} />);
+
+      // Before 400ms: no skeleton flash
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(200);
+      });
+      expect(screen.queryByRole('status', { name: '読み込み中' })).not.toBeInTheDocument();
+
+      // Past 400ms: skeleton rows appear
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(250);
+      });
+      expect(screen.getByRole('status', { name: '読み込み中' })).toBeInTheDocument();
+
+      // Resolve query -> skeleton disappears and items render
+      const realResult = await base.queryItems({ nav: 'all', search: '', sort: 'saved-desc' });
+      await act(async () => {
+        resolveQuery?.(realResult);
+        await Promise.resolve();
+      });
+      expect(screen.queryByRole('status', { name: '読み込み中' })).not.toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

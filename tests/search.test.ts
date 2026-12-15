@@ -2,7 +2,12 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { FIXTURE_ITEMS, FIXTURE_MARKERS, FIXTURE_NOTES } from '../src/adapters/memory/fixtureData';
-import { matchClipItem, parseSearchQuery, sortClipItems } from '../src/core/query/search';
+import {
+  matchClipItem,
+  parseSearchQuery,
+  removeSearchOperatorToken,
+  sortClipItems,
+} from '../src/core/query/search';
 import {
   type ClipFormat,
   type ClipItem,
@@ -192,5 +197,20 @@ describe('REQ-LIST-01a/b/c: Search query parser, matcher, and shared conformance
     expect(normalizeMarkerColor('violet')).toBe('purple');
     expect(normalizeMarkerColor('ORANGE')).toBe('orange');
     expect(normalizeMarkerColor('unknown-hue')).toBe('yellow');
+  });
+
+  it('removes individual operator and unknown-operator chip tokens while preserving remaining query', () => {
+    expect(
+      removeSearchOperatorToken(
+        '所有権 type:pdf col:"Design System" bogus:123 "trigram 索引"',
+        'type:pdf',
+      ),
+    ).toBe('所有権 col:"Design System" bogus:123 "trigram 索引"');
+
+    expect(removeSearchOperatorToken('col:"Design System" tag:rust', 'col:Design System')).toBe(
+      'tag:rust',
+    );
+
+    expect(removeSearchOperatorToken('type:pdf unknown:op', 'unknown:op')).toBe('type:pdf');
   });
 });

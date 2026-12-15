@@ -24,6 +24,7 @@
     "check:all": "pnpm check && pnpm test:e2e"
   },
   "dependencies": {
+    "@tanstack/react-virtual": "^3.14.34",
     "@tauri-apps/api": "^2.13.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"

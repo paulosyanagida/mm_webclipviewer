@@ -39,8 +39,17 @@ export type ThemeMode = 'Dark' | 'Light';
 
 export type SortOption = 'saved-desc' | 'saved-asc' | 'title-asc' | 'title-desc';
 
+export type ListViewMode = 'list' | 'card';
+
 export type NavFilter =
-  'all' | 'unread' | 'fav' | 'noted' | `col-${string}` | `tag-${string}` | `color-${MarkerColor}`;
+  | 'all'
+  | 'unread'
+  | 'fav'
+  | 'noted'
+  | 'trash'
+  | `col-${string}`
+  | `tag-${string}`
+  | `color-${MarkerColor}`;
 
 export type MatchReason = '' | 'タイトル' | 'URL' | '引用' | 'メモ' | '本文' | 'タグ' | '抜粋';
 

@@ -32,6 +32,7 @@ export class MemoryBackend implements BackendPort {
   private readonly collections: CollectionNode[];
   private readonly items: ClipItem[];
   private readonly markers: Marker[];
+  private readonly markersByItem: Map<string, Marker[]>;
   private readonly notes: Map<string, string>;
 
   constructor(snapshot?: PortableSnapshot) {
@@ -41,6 +42,12 @@ export class MemoryBackend implements BackendPort {
       ...m,
       color: normalizeMarkerColor(m.color),
     }));
+    this.markersByItem = new Map();
+    for (const marker of this.markers) {
+      const bucket = this.markersByItem.get(marker.itemId);
+      if (bucket) bucket.push(marker);
+      else this.markersByItem.set(marker.itemId, [marker]);
+    }
     this.notes = new Map(Object.entries(snapshot?.notes ?? FIXTURE_NOTES));
   }
 
@@ -72,30 +79,51 @@ export class MemoryBackend implements BackendPort {
 
   async getNavCounts(): Promise<NavCounts> {
     const active = this.activeItems();
-    const collections: Record<string, number> = {};
-    for (const c of flattenCollections(this.collections)) {
-      collections[c.id] = active.filter((i) => i.collection === c.name).length;
-    }
-
+    const flatCols = flattenCollections(this.collections);
+    const colIdByName = new Map(flatCols.map((c) => [c.name, c.id]));
+    const collections: Record<string, number> = Object.fromEntries(flatCols.map((c) => [c.id, 0]));
     const tags: Record<string, number> = {};
-    for (const t of await this.listKnownTags()) {
-      tags[t] = active.filter((i) => i.tags.includes(t)).length;
-    }
+    const colors = Object.fromEntries(MARKER_COLORS.map((c) => [c, 0])) as Record<
+      MarkerColor,
+      number
+    >;
 
-    const colors = Object.fromEntries(
-      MARKER_COLORS.map((color) => [
-        color,
-        active.filter((i) => this.markers.some((m) => m.itemId === i.id && m.color === color))
-          .length,
-      ]),
-    ) as Record<MarkerColor, number>;
+    let unread = 0;
+    let fav = 0;
+    let noted = 0;
+
+    for (const item of active) {
+      if (item.unread) unread += 1;
+      if (item.fav) fav += 1;
+      if (this.hasNote(item.id)) noted += 1;
+
+      const colId = colIdByName.get(item.collection);
+      if (colId !== undefined) {
+        collections[colId] = (collections[colId] ?? 0) + 1;
+      }
+
+      for (const tag of item.tags) {
+        tags[tag] = (tags[tag] ?? 0) + 1;
+      }
+
+      const itemMarkers = this.markersByItem.get(item.id);
+      if (itemMarkers && itemMarkers.length > 0) {
+        const seen = new Set<MarkerColor>();
+        for (const m of itemMarkers) {
+          if (!seen.has(m.color)) {
+            seen.add(m.color);
+            colors[m.color] += 1;
+          }
+        }
+      }
+    }
 
     return {
       all: active.length,
-      unread: active.filter((i) => i.unread).length,
-      fav: active.filter((i) => i.fav).length,
-      noted: active.filter((i) => this.hasNote(i.id)).length,
-      trash: this.items.filter((i) => Boolean(i.trashedAt)).length,
+      unread,
+      fav,
+      noted,
+      trash: this.items.length - active.length,
       collections,
       tags,
       colors,
@@ -103,7 +131,8 @@ export class MemoryBackend implements BackendPort {
   }
 
   async queryItems(query: ListQuery): Promise<readonly ListEntry[]> {
-    let list = this.activeItems();
+    let list =
+      query.nav === 'trash' ? this.items.filter((i) => Boolean(i.trashedAt)) : this.activeItems();
 
     if (query.nav === 'unread') {
       list = list.filter((i) => i.unread);
@@ -121,7 +150,9 @@ export class MemoryBackend implements BackendPort {
       list = list.filter((i) => i.tags.includes(tag));
     } else if (query.nav.startsWith('color-')) {
       const color = normalizeMarkerColor(query.nav.slice(6));
-      list = list.filter((i) => this.markers.some((m) => m.itemId === i.id && m.color === color));
+      list = list.filter((i) =>
+        (this.markersByItem.get(i.id) ?? []).some((m) => m.color === color),
+      );
     }
 
     if (query.formats && query.formats.length > 0) {
@@ -135,16 +166,17 @@ export class MemoryBackend implements BackendPort {
     if (query.colors && query.colors.length > 0) {
       const allowed = new Set(query.colors.map((c) => normalizeMarkerColor(c)));
       list = list.filter((i) =>
-        this.markers.some((m) => m.itemId === i.id && allowed.has(m.color)),
+        (this.markersByItem.get(i.id) ?? []).some((m) => allowed.has(m.color)),
       );
     }
 
     const parsed = parseSearchQuery(query.search);
+    const hasSearch = query.search.trim().length > 0;
     const entries: ListEntry[] = [];
     for (const item of list) {
-      const itemMarkers = this.markers.filter((m) => m.itemId === item.id);
+      const itemMarkers = this.markersByItem.get(item.id) ?? [];
       const note = this.notes.get(item.id) ?? '';
-      const outcome = query.search.trim()
+      const outcome = hasSearch
         ? matchClipItem(item, parsed, itemMarkers, note)
         : { ok: true, reason: '' as const, snippet: '' };
       if (outcome.ok) {
@@ -158,7 +190,11 @@ export class MemoryBackend implements BackendPort {
       }
     }
 
-    return sortClipItems(entries, query.sort);
+    const sorted = sortClipItems(entries, query.sort);
+    const start = query.offset ?? 0;
+    return query.limit !== undefined
+      ? sorted.slice(start, start + query.limit)
+      : sorted.slice(start);
   }
 
   async getItem(id: string): Promise<ClipItem | null> {
