@@ -1,22 +1,44 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::catalog::{read_catalog_jsonl, write_catalog_jsonl_atomic};
 use crate::companion::{
-    format_note_for_disk, serialize_quotation_markdown, strip_note_disk_header, write_text_atomic,
+    format_note_for_disk, serialize_quotation_markdown, strip_note_disk_header, write_bytes_atomic,
+    write_text_atomic,
 };
 use crate::index::SearchIndex;
 use crate::model::{
-    AppSettings, BackupResult, BundleChild, CatalogRecord, ClipItem, CollectionNode,
-    ConflictResolution, ConflictResolutionResult, DuplicatePolicy, ExternalNoteChange,
-    IndexDocument, IngestClipInput, IngestClipResult, ItemLinksData, ListEntry, ListQuery, Marker,
-    MarkerColor, NavCounts,
+    AppSettings, BackupResult, BundleChild, CatalogBundleChild, CatalogRecord, ClipFormat,
+    ClipItem, CollectionNode, ConflictResolution, ConflictResolutionResult, DuplicatePolicy,
+    ExternalNoteChange, IndexDocument, IngestClipInput, IngestClipResult, ItemLinksData, ListEntry,
+    ListQuery, Marker, MarkerColor, NavCounts,
 };
-use crate::patch::{PatchApplyReport, PatchConflict, WebclipPatch, hash_text_deterministic};
+use crate::patch::{
+    PatchApplyReport, PatchConflict, WebclipPatch, WebclipPatchOutOfScope, hash_text_deterministic,
+};
 use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
 use crate::state::{StateStore, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
+
+#[derive(Debug, Clone)]
+struct PatchBaselineItem {
+    fav: bool,
+    unread: bool,
+    collection: String,
+    tags: Vec<String>,
+    trashed_at: Option<String>,
+    markers: Vec<Marker>,
+    note_hash: String,
+}
+
+#[derive(Debug, Clone)]
+struct WorkspacePatchBaseline {
+    exported_at: String,
+    items: HashMap<String, PatchBaselineItem>,
+}
 
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
 /// Designed to sit directly behind thin Tauri IPC commands (`src-tauri/src/commands.rs`).
@@ -24,7 +46,13 @@ pub struct LibraryWorkspace {
     root: PathBuf,
     state: StateStore,
     index: SearchIndex,
+    patch_baseline: WorkspacePatchBaseline,
+    pending_ingest_assets: HashMap<String, Vec<u8>>,
+    content_item_ids_since_baseline: HashSet<String>,
+    structure_changes_since_baseline: usize,
 }
+
+static INGEST_ASSET_SEQ: AtomicU64 = AtomicU64::new(0);
 
 impl LibraryWorkspace {
     /// Opens an existing or fresh workspace at `root`, runs forward SQLite migrations,
@@ -40,11 +68,24 @@ impl LibraryWorkspace {
             state.project_catalog(&records)?;
         }
 
-        Ok(Self {
+        let mut workspace = Self {
             root: root.to_path_buf(),
             state,
             index,
-        })
+            patch_baseline: WorkspacePatchBaseline {
+                exported_at: current_iso_timestamp(),
+                items: HashMap::new(),
+            },
+            pending_ingest_assets: HashMap::new(),
+            content_item_ids_since_baseline: HashSet::new(),
+            structure_changes_since_baseline: 0,
+        };
+        let has_active_items = workspace.state.get_nav_counts()?.all > 0;
+        if has_active_items && workspace.index.document_count()? == 0 {
+            workspace.rebuild_index()?;
+        }
+        workspace.patch_baseline = workspace.capture_patch_baseline()?;
+        Ok(workspace)
     }
 
     pub fn root(&self) -> &Path {
@@ -110,6 +151,30 @@ impl LibraryWorkspace {
         Ok(strip_note_disk_header(&raw))
     }
 
+    /// Rebuilds the fully derivative `index.db` from projected catalog metadata, clip files,
+    /// companion Markdown notes, and marker state (REQ-DATA-05/06).
+    pub fn rebuild_index(&mut self) -> CoreResult<u64> {
+        self.index.clear_all()?;
+        let rows = self.state.load_active_rows(None)?;
+        let mut docs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let note = self.get_note(&row.item.id)?;
+            let actual_has_note = !note.trim().is_empty();
+            if actual_has_note != row.has_note {
+                self.state
+                    .set_item_has_note(&row.item.id, actual_has_note)?;
+            }
+            if let Some(doc) = self.build_index_document(&row.item.id)? {
+                docs.push(doc);
+            }
+        }
+        let count = u64::try_from(docs.len()).unwrap_or(0);
+        for chunk in docs.chunks(500) {
+            self.index.bulk_upsert(chunk)?;
+        }
+        Ok(count)
+    }
+
     /// Queries active items combining left nav, toolbar filters, structured operators,
     /// Two-Tier SQLite `SearchIndex` candidate narrowing, match reason/snippet extraction,
     /// deterministic sorting, and optional pagination (`offset`/`limit`).
@@ -157,9 +222,8 @@ impl LibraryWorkspace {
             None
         } else {
             let mut intersected: Option<HashSet<String>> = None;
-            let search_cap = 5_000;
             for term in &parsed.text {
-                let hits = self.index.search(term, search_cap)?;
+                let hits = self.index.search(term, usize::MAX)?;
                 let ids: HashSet<String> = hits.into_iter().map(|h| h.item_id).collect();
                 intersected = Some(match intersected {
                     None => ids,
@@ -321,7 +385,20 @@ impl LibraryWorkspace {
         bundle_id: &str,
         child_ids: &[String],
     ) -> CoreResult<Vec<BundleChild>> {
-        self.state.reorder_bundle_children(bundle_id, child_ids)
+        let before = self.state.get_bundle_children(bundle_id)?;
+        let updated = self.state.reorder_bundle_children(bundle_id, child_ids)?;
+        if before != updated {
+            self.structure_changes_since_baseline += 1;
+        }
+        let mut records = self.read_catalog_records()?;
+        if let Some(pos) = records.iter().position(|r| r.id == bundle_id) {
+            records[pos].children = updated
+                .iter()
+                .map(Self::catalog_child_from_bundle_child)
+                .collect();
+            self.write_catalog_records(&records)?;
+        }
+        Ok(updated)
     }
 
     pub fn create_bundle(
@@ -336,9 +413,48 @@ impl LibraryWorkspace {
             .state
             .create_bundle_from_items(&bundle_id, title, item_ids, now_iso)?;
         if let Some(ref item) = created {
+            let children = self.state.get_bundle_children(&item.id)?;
+            let rec = CatalogRecord {
+                schema: 1,
+                id: item.id.clone(),
+                title: item.title.clone(),
+                url: item.url.clone(),
+                host: item.host.clone(),
+                format: item.format,
+                path: item.path.clone(),
+                file_stem: item
+                    .file_stem
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| item.id.clone()),
+                saved_at: now_iso.to_string(),
+                updated_at: now_iso.to_string(),
+                size_bytes: children.iter().map(|c| c.size_bytes).sum(),
+                excerpt: item.excerpt.clone(),
+                cover_url: item.cover_url.clone(),
+                cover_path: item.cover_path.clone(),
+                link_only: false,
+                pages: Some(u32::try_from(children.len()).unwrap_or(0)),
+                duration_sec: None,
+                dimensions: None,
+                children: children
+                    .iter()
+                    .map(Self::catalog_child_from_bundle_child)
+                    .collect(),
+            };
+
+            let mut remove_ids: HashSet<String> = item_ids.iter().cloned().collect();
+            remove_ids.insert(item.id.clone());
+            let mut records = self.read_catalog_records()?;
+            records.retain(|r| !remove_ids.contains(&r.id));
+            records.push(rec.clone());
+            self.write_catalog_records(&records)?;
+            self.state.project_catalog(&[rec])?;
+
             for old_id in item_ids {
                 let _ = self.index.delete_document(old_id);
             }
+            self.structure_changes_since_baseline += 1;
             self.sync_item_index(&item.id)?;
         }
         Ok(created)
@@ -437,6 +553,125 @@ impl LibraryWorkspace {
             }
         }
         Ok(())
+    }
+
+    fn capture_patch_baseline(&self) -> CoreResult<WorkspacePatchBaseline> {
+        let mut rows = self.state.load_active_rows(None)?;
+        rows.extend(self.state.load_trashed_rows()?);
+        let mut items = HashMap::with_capacity(rows.len());
+        for row in rows {
+            let markers = self.state.get_markers(&row.item.id)?;
+            let note = self.get_note(&row.item.id)?;
+            items.insert(
+                row.item.id.clone(),
+                PatchBaselineItem {
+                    fav: row.item.fav,
+                    unread: row.item.unread,
+                    collection: row.item.collection.clone(),
+                    tags: row.item.tags.clone(),
+                    trashed_at: row.item.trashed_at.clone(),
+                    markers,
+                    note_hash: hash_text_deterministic(&note),
+                },
+            );
+        }
+        Ok(WorkspacePatchBaseline {
+            exported_at: current_iso_timestamp(),
+            items,
+        })
+    }
+
+    /// Exports annotation/state changes made since this Desktop workspace session was opened.
+    /// Newly ingested items, URL/content edits, links, and bundle structure are intentionally outside
+    /// patch schema v1 and therefore are not fabricated into the patch (REQ-DUAL-03a/03b).
+    pub fn export_patch(&self, now_iso: &str) -> CoreResult<WebclipPatch> {
+        let mut rows = self.state.load_active_rows(None)?;
+        rows.extend(self.state.load_trashed_rows()?);
+        let mut changes = Vec::new();
+        let mut current_ids = HashSet::new();
+        let mut new_items = 0usize;
+        let mut content_items = 0usize;
+
+        for row in rows {
+            let cur = row.item;
+            current_ids.insert(cur.id.clone());
+            let Some(base) = self.patch_baseline.items.get(&cur.id) else {
+                new_items += 1;
+                continue;
+            };
+            if self.content_item_ids_since_baseline.contains(&cur.id) {
+                content_items += 1;
+            }
+            let markers = self.state.get_markers(&cur.id)?;
+            let note = self.get_note(&cur.id)?;
+            let note_hash = hash_text_deterministic(&note);
+
+            let fav_changed = cur.fav != base.fav;
+            let unread_changed = cur.unread != base.unread;
+            let collection_changed = cur.collection != base.collection;
+            let trash_changed = cur.trashed_at != base.trashed_at;
+            let tags_add: Vec<String> = cur
+                .tags
+                .iter()
+                .filter(|tag| !base.tags.contains(*tag))
+                .cloned()
+                .collect();
+            let tags_remove: Vec<String> = base
+                .tags
+                .iter()
+                .filter(|tag| !cur.tags.contains(*tag))
+                .cloned()
+                .collect();
+            let markers_changed = markers != base.markers;
+            let note_changed = note_hash != base.note_hash;
+
+            if !fav_changed
+                && !unread_changed
+                && !collection_changed
+                && !trash_changed
+                && tags_add.is_empty()
+                && tags_remove.is_empty()
+                && !markers_changed
+                && !note_changed
+            {
+                continue;
+            }
+
+            changes.push(crate::patch::WebclipPatchItemChange {
+                item_id: cur.id.clone(),
+                updated_at: now_iso.to_string(),
+                fav: fav_changed.then_some(cur.fav),
+                unread: unread_changed.then_some(cur.unread),
+                collection: collection_changed.then(|| cur.collection.clone()),
+                tags_add: (!tags_add.is_empty()).then_some(tags_add),
+                tags_remove: (!tags_remove.is_empty()).then_some(tags_remove),
+                trashed_at: trash_changed.then(|| cur.trashed_at.clone()),
+                markers: markers_changed.then_some(markers),
+                note: note_changed.then_some(note),
+                base_note_hash: note_changed.then(|| base.note_hash.clone()),
+            });
+        }
+
+        let removed_items = self
+            .patch_baseline
+            .items
+            .keys()
+            .filter(|id| !current_ids.contains(*id))
+            .count();
+        changes.sort_by(|a, b| a.item_id.cmp(&b.item_id));
+        Ok(WebclipPatch {
+            schema: 1,
+            exported_at: now_iso.to_string(),
+            base_snapshot_at: self.patch_baseline.exported_at.clone(),
+            source_runtime: "tauri".into(),
+            items: changes,
+            out_of_scope: Some(WebclipPatchOutOfScope {
+                new_items,
+                content_items,
+                removed_items,
+                structure_changes: self.structure_changes_since_baseline,
+            }),
+        })
     }
 
     /// Non-destructively merges a `.webclip-patch.json` exported from Single-HTML (ADR-05 / ADR-09).
@@ -563,7 +798,11 @@ impl LibraryWorkspace {
         let stamp = now_iso.replace(['-', ':', 'T', 'Z', '.'], "");
         let suffix = &stamp[stamp.len().saturating_sub(6)..];
         let id = format!("col-{slug}-{suffix}");
-        self.state.create_collection(&id, name, parent_id, now_iso)
+        let node = self
+            .state
+            .create_collection(&id, name, parent_id, now_iso)?;
+        self.structure_changes_since_baseline += 1;
+        Ok(node)
     }
 
     pub fn get_item_links(&self, item_id: &str) -> CoreResult<ItemLinksData> {
@@ -576,7 +815,12 @@ impl LibraryWorkspace {
         target_id: &str,
         now_iso: &str,
     ) -> CoreResult<ItemLinksData> {
-        self.state.add_item_link(source_id, target_id, now_iso)
+        let before = self.state.get_item_links(source_id)?;
+        let after = self.state.add_item_link(source_id, target_id, now_iso)?;
+        if after.outgoing.len() > before.outgoing.len() {
+            self.structure_changes_since_baseline += 1;
+        }
+        Ok(after)
     }
 
     pub fn remove_item_link(
@@ -584,7 +828,12 @@ impl LibraryWorkspace {
         source_id: &str,
         target_id: &str,
     ) -> CoreResult<ItemLinksData> {
-        self.state.remove_item_link(source_id, target_id)
+        let before = self.state.get_item_links(source_id)?;
+        let after = self.state.remove_item_link(source_id, target_id)?;
+        if after.outgoing.len() < before.outgoing.len() {
+            self.structure_changes_since_baseline += 1;
+        }
+        Ok(after)
     }
 
     pub fn update_item_url(
@@ -593,12 +842,49 @@ impl LibraryWorkspace {
         url: &str,
         now_iso: &str,
     ) -> CoreResult<Option<ClipItem>> {
-        let host = extract_host(url);
-        let updated = self.state.update_item_url(item_id, url, &host, now_iso)?;
-        if updated.is_some() {
-            self.sync_item_index(item_id)?;
+        let Some(existing) = self.state.get_item_including_trashed(item_id)? else {
+            return Ok(None);
+        };
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::InvalidInput("URL must not be empty".into()));
+        }
+
+        let mut records = self.read_catalog_records()?;
+        let mut rec = if let Some(pos) = records.iter().position(|r| r.id == item_id) {
+            records.remove(pos)
+        } else {
+            self.catalog_record_from_item(&existing, now_iso)?
+        };
+        rec.url = trimmed.to_string();
+        rec.host = extract_host(trimmed);
+        rec.updated_at = now_iso.to_string();
+        self.upsert_catalog_record_and_project(rec)?;
+
+        self.sync_item_index(item_id)?;
+        let updated = self.get_item(item_id)?;
+        if updated.is_some() && trimmed != existing.url {
+            self.content_item_ids_since_baseline.insert(item_id.into());
         }
         Ok(updated)
+    }
+
+    /// Stages raw bytes for the next manual ingest without serializing large binaries as JSON IPC.
+    /// The token is single-use; `ingest_clip` consumes and atomically writes the bytes as `original.<ext>`.
+    pub fn stage_ingest_asset(&mut self, bytes: Vec<u8>) -> String {
+        let seq = INGEST_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let entropy = hash_text_deterministic(&format!(
+            "{seq}|{nanos}|{}|{}",
+            std::process::id(),
+            bytes.len()
+        ));
+        let token = format!("ingest-asset-{nanos:x}-{seq:x}-{}", &entropy[..8]);
+        self.pending_ingest_assets.insert(token.clone(), bytes);
+        token
     }
 
     /// Manual URL / local file ingest with ADR-07 duplicate URL detection & non-destructive update.
@@ -607,6 +893,13 @@ impl LibraryWorkspace {
         input: &IngestClipInput,
         now_iso: &str,
     ) -> CoreResult<IngestClipResult> {
+        let staged_asset = if let Some(token) = input.asset_token.as_deref() {
+            Some(self.pending_ingest_assets.remove(token).ok_or_else(|| {
+                CoreError::InvalidInput(format!("staged ingest asset not found: {token}"))
+            })?)
+        } else {
+            None
+        };
         let canonical = normalize_canonical_url(&input.url);
         let settings = self.state.get_app_settings()?;
         let max_bytes = u64::from(settings.max_import_size_mb) * 1024 * 1024;
@@ -616,6 +909,7 @@ impl LibraryWorkspace {
                 .as_deref()
                 .map_or(0, |b| b.len() as u64)
                 .max(input.original_html.as_deref().map_or(0, |h| h.len() as u64))
+                .max(staged_asset.as_ref().map_or(0, |bytes| bytes.len() as u64))
         });
 
         let mut warning = input.failure_reason.clone();
@@ -641,14 +935,38 @@ impl LibraryWorkspace {
                 }
                 DuplicatePolicy::Update => {
                     let body = input.body.as_deref().unwrap_or("");
-                    let excerpt = input
-                        .excerpt
-                        .as_deref()
-                        .filter(|s| !s.trim().is_empty())
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| build_excerpt(body));
-                    if !link_only && !existing.path.is_empty() {
-                        let item_dir = self.safe_join(&existing.path)?;
+                    let has_payload = !body.is_empty()
+                        || input
+                            .original_html
+                            .as_deref()
+                            .is_some_and(|html| !html.is_empty())
+                        || staged_asset.is_some();
+                    let store_payload = !link_only && has_payload;
+                    let mut next_path = existing.path.clone();
+                    let mut next_link_only = existing.link_only.unwrap_or(false);
+
+                    if store_payload {
+                        if next_path.is_empty() {
+                            let stem = existing
+                                .file_stem
+                                .clone()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| {
+                                    let slug = sanitize_slug(&existing.title);
+                                    if slug.is_empty() {
+                                        existing.id.clone()
+                                    } else {
+                                        slug
+                                    }
+                                });
+                            let date_part = if existing.saved.len() == 10 {
+                                existing.saved.as_str()
+                            } else {
+                                now_iso.get(..10).unwrap_or("2026-12-15")
+                            };
+                            next_path = Self::clip_rel_path(date_part, &existing.id, &stem);
+                        }
+                        let item_dir = self.safe_join(&next_path)?;
                         fs::create_dir_all(&item_dir)?;
                         if !body.is_empty() {
                             write_text_atomic(&item_dir.join("article.md"), body)?;
@@ -658,30 +976,62 @@ impl LibraryWorkspace {
                         {
                             write_text_atomic(&item_dir.join("original.html"), html)?;
                         }
+                        if let Some(ref bytes) = staged_asset {
+                            write_bytes_atomic(&item_dir.join(original_file_name(input)), bytes)?;
+                        }
+                        next_link_only = false;
                     }
+
                     let next_title = if input.title.trim().is_empty() {
-                        existing.title.as_str()
+                        existing.title.clone()
                     } else {
-                        input.title.trim()
+                        input.title.trim().to_string()
                     };
-                    let updated = self
-                        .state
-                        .update_item_content_projection(
-                            &existing.id,
-                            next_title,
-                            &excerpt,
-                            size_bytes,
-                            now_iso,
-                        )?
-                        .unwrap_or(existing);
+                    let next_excerpt = input
+                        .excerpt
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| {
+                            if body.is_empty() {
+                                existing.excerpt.clone()
+                            } else {
+                                build_excerpt(body)
+                            }
+                        });
+
+                    let mut records = self.read_catalog_records()?;
+                    let mut rec =
+                        if let Some(pos) = records.iter().position(|r| r.id == existing.id) {
+                            records.remove(pos)
+                        } else {
+                            self.catalog_record_from_item(&existing, now_iso)?
+                        };
+                    let next_size_bytes = if input.size_bytes.is_some() || has_payload {
+                        size_bytes
+                    } else {
+                        rec.size_bytes
+                    };
+                    rec.title = next_title;
+                    rec.excerpt = next_excerpt;
+                    rec.size_bytes = next_size_bytes;
+                    rec.updated_at = now_iso.to_string();
+                    rec.path = next_path;
+                    rec.link_only = next_link_only;
+                    self.upsert_catalog_record_and_project(rec)?;
+
                     if let Some(ref tags) = input.tags {
                         for tag in tags {
                             self.state
-                                .bulk_add_tag(std::slice::from_ref(&updated.id), tag)?;
+                                .bulk_add_tag(std::slice::from_ref(&existing.id), tag)?;
                         }
                     }
-                    self.sync_item_index(&updated.id)?;
-                    let refreshed = self.get_item(&updated.id)?.unwrap_or(updated);
+                    self.sync_item_index(&existing.id)?;
+                    let refreshed = self
+                        .get_item(&existing.id)?
+                        .ok_or_else(|| CoreError::NotFound(existing.id.clone()))?;
+                    self.content_item_ids_since_baseline
+                        .insert(existing.id.clone());
                     return Ok(IngestClipResult {
                         status: "updated".into(),
                         item: refreshed,
@@ -739,6 +1089,9 @@ impl LibraryWorkspace {
                 && !html.is_empty()
             {
                 write_text_atomic(&item_dir.join("original.html"), html)?;
+            }
+            if let Some(ref bytes) = staged_asset {
+                write_bytes_atomic(&item_dir.join(original_file_name(input)), bytes)?;
             }
         }
 
@@ -805,13 +1158,18 @@ impl LibraryWorkspace {
 
     /// Checks whether `<file_stem>_note.md` on disk changed externally relative to `last_known_hash` (ADR-09).
     pub fn check_external_note_change(
-        &self,
+        &mut self,
         item_id: &str,
         last_known_hash: &str,
     ) -> CoreResult<ExternalNoteChange> {
         let disk_note = self.get_note(item_id)?;
         let disk_hash = hash_text_deterministic(&disk_note);
         let changed = !last_known_hash.is_empty() && disk_hash != last_known_hash;
+        if changed {
+            self.state
+                .set_item_has_note(item_id, !disk_note.trim().is_empty())?;
+            self.sync_item_index(item_id)?;
+        }
         Ok(ExternalNoteChange {
             item_id: item_id.to_string(),
             disk_note,
@@ -1039,6 +1397,104 @@ impl LibraryWorkspace {
         Ok(Some((bytes, mime_type_for_path(&canon_file))))
     }
 
+    fn read_catalog_records(&self) -> CoreResult<Vec<CatalogRecord>> {
+        read_catalog_jsonl(&self.root.join("catalog.jsonl"))
+    }
+
+    fn write_catalog_records(&self, records: &[CatalogRecord]) -> CoreResult<()> {
+        write_catalog_jsonl_atomic(&self.root.join("catalog.jsonl"), records)
+    }
+
+    /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
+    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+        let mut records = self.read_catalog_records()?;
+        if let Some(pos) = records.iter().position(|r| r.id == rec.id) {
+            records[pos] = rec.clone();
+        } else {
+            records.push(rec.clone());
+        }
+        self.write_catalog_records(&records)?;
+        self.state.project_catalog(&[rec])?;
+        Ok(())
+    }
+
+    fn catalog_record_from_item(
+        &self,
+        item: &ClipItem,
+        now_iso: &str,
+    ) -> CoreResult<CatalogRecord> {
+        let children = if item.format == crate::model::ClipFormat::Bundle {
+            self.state
+                .get_bundle_children(&item.id)?
+                .iter()
+                .map(Self::catalog_child_from_bundle_child)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let size_bytes = children.iter().map(|c| c.size_bytes).sum();
+        Ok(CatalogRecord {
+            schema: 1,
+            id: item.id.clone(),
+            title: item.title.clone(),
+            url: item.url.clone(),
+            host: item.host.clone(),
+            format: item.format,
+            path: item.path.clone(),
+            file_stem: item
+                .file_stem
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item.id.clone()),
+            saved_at: Self::item_date_to_iso(&item.saved, now_iso),
+            updated_at: Self::item_date_to_iso(&item.updated, now_iso),
+            size_bytes,
+            excerpt: item.excerpt.clone(),
+            cover_url: item.cover_url.clone(),
+            cover_path: item.cover_path.clone(),
+            link_only: item.link_only.unwrap_or(false),
+            pages: item.pages,
+            duration_sec: None,
+            dimensions: item.dimensions.clone(),
+            children,
+        })
+    }
+
+    fn catalog_child_from_bundle_child(child: &BundleChild) -> CatalogBundleChild {
+        CatalogBundleChild {
+            id: child.id.clone(),
+            title: child.title.clone(),
+            url: child.url.clone(),
+            host: child.host.clone(),
+            file_rel_path: child.file_rel_path.clone(),
+            saved_at: Self::item_date_to_iso(&child.saved, "1970-01-01T00:00:00Z"),
+            updated_at: Self::item_date_to_iso(&child.updated, "1970-01-01T00:00:00Z"),
+            size_bytes: child.size_bytes,
+            excerpt: child.excerpt.clone(),
+            headings: child.headings.clone(),
+        }
+    }
+
+    fn item_date_to_iso(date: &str, fallback: &str) -> String {
+        if date.len() == 10 {
+            format!("{date}T00:00:00Z")
+        } else if date.is_empty() {
+            fallback.to_string()
+        } else {
+            date.to_string()
+        }
+    }
+
+    fn clip_rel_path(date_part: &str, item_id: &str, file_stem: &str) -> String {
+        let ymd: Vec<&str> = date_part.split('-').collect();
+        let (yyyy, mm, dd) = (
+            ymd.first().copied().unwrap_or("2026"),
+            ymd.get(1).copied().unwrap_or("12"),
+            ymd.get(2).copied().unwrap_or("15"),
+        );
+        format!("clips/{yyyy}/{mm}/{dd}/{item_id}-{file_stem}/")
+    }
+
     fn persist_quotation_file(&self, item_id: &str) -> CoreResult<()> {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(());
@@ -1058,9 +1514,9 @@ impl LibraryWorkspace {
         Ok(())
     }
 
-    fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
+    fn build_index_document(&self, item_id: &str) -> CoreResult<Option<IndexDocument>> {
         let Some(item) = self.state.get_item(item_id)? else {
-            return Ok(());
+            return Ok(None);
         };
         let markers = self.state.get_markers(item_id)?;
         let quotes = markers
@@ -1073,7 +1529,7 @@ impl LibraryWorkspace {
             .join("\n");
         let note = self.get_note(item_id)?;
         let body = self.read_item_body(&item).unwrap_or_default();
-        self.index.upsert_document(&IndexDocument {
+        Ok(Some(IndexDocument {
             item_id: item.id,
             title: item.title,
             url: item.url,
@@ -1083,7 +1539,14 @@ impl LibraryWorkspace {
             tags: item.tags.join(" "),
             excerpt: item.excerpt,
             content_hash: format!("v2a-{}-{}", item.updated, markers.len()),
-        })
+        }))
+    }
+
+    fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
+        let Some(doc) = self.build_index_document(item_id)? else {
+            return Ok(());
+        };
+        self.index.upsert_document(&doc)
     }
 
     fn read_item_body(&self, item: &ClipItem) -> CoreResult<String> {
@@ -1143,6 +1606,58 @@ impl LibraryWorkspace {
     }
 }
 
+fn current_iso_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    let rem = secs.rem_euclid(86_400);
+    let h = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z")
+}
+
+fn original_file_name(input: &IngestClipInput) -> String {
+    let ext_from_name = input.file_name.as_deref().and_then(|name| {
+        let (_, ext) = name.rsplit_once('.')?;
+        let cleaned: String = ext
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .take(12)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    });
+    let fallback = match input.format {
+        ClipFormat::Html => "html",
+        ClipFormat::Pdf => "pdf",
+        ClipFormat::Image => "png",
+        ClipFormat::Video => "mp4",
+        ClipFormat::Epub => "epub",
+        ClipFormat::Bundle => "bin",
+    };
+    format!(
+        "original.{}",
+        ext_from_name.unwrap_or_else(|| fallback.into())
+    )
+}
+
 fn mime_type_for_path(path: &Path) -> &'static str {
     match path
         .extension()
@@ -1169,7 +1684,8 @@ fn extract_host(raw_url: &str) -> String {
     let Some((_, rest)) = trimmed.split_once("://") else {
         return String::new();
     };
-    let authority = rest.split('/').next().unwrap_or(rest);
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     authority
         .split(':')
         .next()
@@ -1283,6 +1799,63 @@ mod tests {
         sort: SortOption,
         #[serde(rename = "expectedIds")]
         expected_ids: Vec<String>,
+    }
+
+    fn make_catalog_record(
+        id: &str,
+        title: &str,
+        url: &str,
+        format: ClipFormat,
+        path: &str,
+        file_stem: &str,
+        link_only: bool,
+    ) -> CatalogRecord {
+        CatalogRecord {
+            schema: 1,
+            id: id.into(),
+            title: title.into(),
+            url: url.into(),
+            host: extract_host(url),
+            format,
+            path: path.into(),
+            file_stem: file_stem.into(),
+            saved_at: "2026-12-15T10:00:00Z".into(),
+            updated_at: "2026-12-15T10:00:00Z".into(),
+            size_bytes: 128,
+            excerpt: format!("{title} excerpt"),
+            cover_url: None,
+            cover_path: None,
+            link_only,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        }
+    }
+
+    fn ingest_html_input(
+        title: &str,
+        url: &str,
+        body: Option<&str>,
+        link_only: bool,
+        policy: DuplicatePolicy,
+    ) -> IngestClipInput {
+        IngestClipInput {
+            title: title.into(),
+            url: url.into(),
+            format: ClipFormat::Html,
+            collection: None,
+            tags: None,
+            body: body.map(ToOwned::to_owned),
+            original_html: body.map(|b| format!("<article><p>{b}</p></article>")),
+            excerpt: None,
+            size_bytes: None,
+            file_name: None,
+            asset_token: None,
+            link_only: Some(link_only),
+            failure_reason: None,
+            duplicate_policy: policy,
+        }
     }
 
     #[test]
@@ -1673,6 +2246,7 @@ mod tests {
             exported_at: "2026-12-15T12:00:00Z".into(),
             base_snapshot_at: "2026-12-15T10:00:00Z".into(),
             source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
             items: vec![
                 WebclipPatchItemChange {
                     item_id: "wc-2b-a".into(),
@@ -1809,6 +2383,7 @@ mod tests {
                     excerpt: None,
                     size_bytes: None,
                     file_name: None,
+                    asset_token: None,
                     link_only: None,
                     failure_reason: None,
                     duplicate_policy: DuplicatePolicy::Detect,
@@ -1837,6 +2412,7 @@ mod tests {
                     excerpt: None,
                     size_bytes: None,
                     file_name: None,
+                    asset_token: None,
                     link_only: None,
                     failure_reason: None,
                     duplicate_policy: DuplicatePolicy::Detect,
@@ -1861,6 +2437,7 @@ mod tests {
                     excerpt: None,
                     size_bytes: None,
                     file_name: None,
+                    asset_token: None,
                     link_only: None,
                     failure_reason: None,
                     duplicate_policy: DuplicatePolicy::Update,
@@ -1887,6 +2464,7 @@ mod tests {
                     excerpt: None,
                     size_bytes: None,
                     file_name: None,
+                    asset_token: None,
                     link_only: None,
                     failure_reason: None,
                     duplicate_policy: DuplicatePolicy::Detect,
@@ -1966,5 +2544,559 @@ mod tests {
             .expect("export backup");
         assert!(Path::new(&backup.destination).exists());
         assert!(backup.size_bytes > 0);
+    }
+
+    #[test]
+    fn keeps_catalog_state_and_restart_projection_consistent_for_url_edit_and_bundles() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "First Article",
+                    "https://example.test/first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first");
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Second Article",
+                    "https://example.test/second",
+                    Some("second body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("ingest second");
+
+        ws.update_item_url(
+            &first.item.id,
+            "https://docs.example.test/first-updated",
+            "2026-12-15T10:02:00Z",
+        )
+        .expect("update url");
+        let catalog_after_url =
+            read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let first_rec = catalog_after_url
+            .iter()
+            .find(|r| r.id == first.item.id)
+            .expect("first catalog record");
+        assert_eq!(first_rec.url, "https://docs.example.test/first-updated");
+        assert_eq!(first_rec.host, "docs.example.test");
+
+        let ids = vec![first.item.id.clone(), second.item.id.clone()];
+        let bundle = ws
+            .create_bundle(&ids, Some("Merged Bundle"), "2026-12-15T10:03:00Z")
+            .expect("create bundle")
+            .expect("bundle");
+        let catalog_after_bundle =
+            read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        assert!(!catalog_after_bundle.iter().any(|r| r.id == first.item.id));
+        assert!(!catalog_after_bundle.iter().any(|r| r.id == second.item.id));
+        let bundle_rec = catalog_after_bundle
+            .iter()
+            .find(|r| r.id == bundle.id)
+            .expect("bundle catalog record");
+        assert_eq!(bundle_rec.children.len(), 2);
+
+        let children = ws.get_bundle_children(&bundle.id).expect("children");
+        let reversed = vec![children[1].id.clone(), children[0].id.clone()];
+        ws.reorder_bundle_children(&bundle.id, &reversed)
+            .expect("reorder children");
+        let catalog_after_reorder =
+            read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let reordered_rec = catalog_after_reorder
+            .iter()
+            .find(|r| r.id == bundle.id)
+            .expect("bundle catalog record");
+        assert_eq!(reordered_rec.children[0].id, reversed[0]);
+        assert_eq!(reordered_rec.children[1].id, reversed[1]);
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        let restored_bundle = reopened
+            .get_item(&bundle.id)
+            .expect("get bundle")
+            .expect("bundle survives restart");
+        assert_eq!(restored_bundle.title, "Merged Bundle");
+        assert!(
+            reopened
+                .get_item(&first.item.id)
+                .expect("source lookup")
+                .is_none()
+        );
+        assert!(
+            reopened
+                .get_item(&second.item.id)
+                .expect("source lookup")
+                .is_none()
+        );
+        let restored_children = reopened
+            .get_bundle_children(&bundle.id)
+            .expect("children after restart");
+        assert_eq!(restored_children[0].id, reversed[0]);
+        let first_child = restored_children
+            .iter()
+            .find(|c| c.id == format!("{}-p1", bundle.id))
+            .expect("first source child");
+        assert_eq!(first_child.url, "https://docs.example.test/first-updated");
+    }
+
+    #[test]
+    fn duplicate_update_promotes_link_only_item_to_real_clip_and_survives_restart() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Link Only Article",
+                    "https://example.test/link-only",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        assert_eq!(created.item.path, "");
+
+        let updated = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Link Only Article",
+                    "https://example.test/link-only",
+                    Some("recovered full body"),
+                    false,
+                    DuplicatePolicy::Update,
+                ),
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("update link-only");
+        assert_eq!(updated.status, "updated");
+        assert!(!updated.item.path.is_empty());
+        assert_ne!(updated.item.link_only, Some(true));
+
+        let clip_dir = dir.path().join(&updated.item.path);
+        assert_eq!(
+            fs::read_to_string(clip_dir.join("article.md")).expect("article body"),
+            "recovered full body"
+        );
+        assert!(clip_dir.join("original.html").exists());
+        let catalog = read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let rec = catalog
+            .iter()
+            .find(|r| r.id == updated.item.id)
+            .expect("catalog record");
+        assert_eq!(rec.path, updated.item.path);
+        assert!(!rec.link_only);
+
+        let item_id = updated.item.id.clone();
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        let restored = reopened
+            .get_item(&item_id)
+            .expect("get item")
+            .expect("item survives restart");
+        assert_eq!(restored.body, "recovered full body");
+        assert_ne!(restored.link_only, Some(true));
+    }
+
+    #[test]
+    fn export_patch_reports_out_of_scope_new_content_removed_and_structure_counts() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let seeded = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Baseline Article",
+                    "https://example.test/baseline",
+                    Some("baseline body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T09:00:00Z",
+            )
+            .expect("seed baseline item");
+        let baseline_id = seeded.item.id.clone();
+        let purged_seed = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Purged Baseline Article",
+                    "https://example.test/purged-baseline",
+                    Some("purged body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T09:01:00Z",
+            )
+            .expect("seed item to purge");
+        let purged_id = purged_seed.item.id.clone();
+        drop(ws);
+
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        ws.update_item_url(
+            &baseline_id,
+            "https://example.test/baseline-edited",
+            "2026-12-15T10:00:00Z",
+        )
+        .expect("url edit is outside patch scope");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "New Out Of Scope",
+                    "https://example.test/new-out-of-scope",
+                    Some("new body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("new item is outside patch scope");
+        ws.add_item_link(&baseline_id, &created.item.id, "2026-12-15T10:02:00Z")
+            .expect("structure operation");
+        ws.purge_items(std::slice::from_ref(&purged_id))
+            .expect("purge baseline item");
+        ws.save_note(&created.item.id, "note on new item")
+            .expect("note on new item is still not portable without the item");
+
+        let patch = ws
+            .export_patch("2026-12-15T10:03:00Z")
+            .expect("export patch");
+        assert!(patch.items.is_empty());
+        let out_of_scope = patch.out_of_scope.expect("out-of-scope metadata");
+        assert_eq!(out_of_scope.new_items, 1);
+        assert_eq!(out_of_scope.content_items, 1);
+        assert_eq!(out_of_scope.removed_items, 1);
+        assert_eq!(out_of_scope.structure_changes, 1);
+    }
+
+    #[test]
+    fn binary_duplicate_update_persists_original_file_and_survives_restart() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        let mut link_only_input = ingest_html_input(
+            "Paper PDF",
+            "file:///local/paper.pdf",
+            None,
+            true,
+            DuplicatePolicy::Detect,
+        );
+        link_only_input.format = ClipFormat::Pdf;
+        link_only_input.file_name = Some("paper.pdf".into());
+        let created = ws
+            .ingest_clip(&link_only_input, "2026-12-15T10:00:00Z")
+            .expect("create link-only pdf");
+        assert_eq!(created.item.path, "");
+
+        let pdf_bytes = b"%PDF-1.7\nbinary-original\n".to_vec();
+        let asset_token = ws.stage_ingest_asset(pdf_bytes.clone());
+        let mut update_input = ingest_html_input(
+            "Paper PDF",
+            "file:///local/paper.pdf",
+            Some("PDF の抽出本文"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update_input.format = ClipFormat::Pdf;
+        update_input.file_name = Some("paper.pdf".into());
+        update_input.size_bytes = Some(pdf_bytes.len() as u64);
+        update_input.asset_token = Some(asset_token);
+
+        let updated = ws
+            .ingest_clip(&update_input, "2026-12-15T10:01:00Z")
+            .expect("update with original binary");
+        assert_eq!(updated.status, "updated");
+        assert!(!updated.item.path.is_empty());
+        assert_ne!(updated.item.link_only, Some(true));
+        let clip_dir = dir.path().join(&updated.item.path);
+        assert_eq!(
+            fs::read(clip_dir.join("original.pdf")).expect("original pdf"),
+            pdf_bytes
+        );
+
+        let item_id = updated.item.id.clone();
+        let item_path = updated.item.path.clone();
+        drop(ws);
+        let mut reopened = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        let restored = reopened
+            .get_item(&item_id)
+            .expect("get item")
+            .expect("item survives restart");
+        assert_eq!(restored.path, item_path);
+        assert_ne!(restored.link_only, Some(true));
+        assert_eq!(
+            fs::read(dir.path().join(&restored.path).join("original.pdf")).expect("pdf survives"),
+            pdf_bytes
+        );
+
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let mut create_input = ingest_html_input(
+            "Diagram Image",
+            "file:///local/diagram.png",
+            Some("画像の説明"),
+            false,
+            DuplicatePolicy::CreateNew,
+        );
+        create_input.format = ClipFormat::Image;
+        create_input.file_name = Some("diagram.png".into());
+        create_input.asset_token = Some(reopened.stage_ingest_asset(png_bytes.clone()));
+        let created_binary = reopened
+            .ingest_clip(&create_input, "2026-12-15T10:02:00Z")
+            .expect("create with original binary");
+        assert_eq!(
+            fs::read(
+                dir.path()
+                    .join(&created_binary.item.path)
+                    .join("original.png")
+            )
+            .expect("created original png"),
+            png_bytes
+        );
+    }
+
+    #[test]
+    fn external_note_adoption_updates_has_note_counts_and_search_index() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "External Note Target",
+                    "https://example.test/external-note",
+                    Some("body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest");
+
+        let note_path = ws
+            .ensure_companion_file(&created.item.id, "note")
+            .expect("companion path");
+        write_text_atomic(
+            &note_path,
+            &format_note_for_disk(&created.item.title, "外部メモ固有語 external-note-keyword"),
+        )
+        .expect("external write");
+
+        let base_hash = hash_text_deterministic("");
+        let change = ws
+            .check_external_note_change(&created.item.id, &base_hash)
+            .expect("check external note");
+        assert!(change.changed);
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 1);
+
+        let hits = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "external-note-keyword".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("search external note");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.id, created.item.id);
+        assert_eq!(hits[0].match_reason, "メモ");
+
+        fs::remove_file(&note_path).expect("delete external note");
+        let removal = ws
+            .check_external_note_change(&created.item.id, &change.disk_hash)
+            .expect("check external removal");
+        assert!(removal.changed);
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 0);
+        let after_removal = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "external-note-keyword".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("search after removal");
+        assert!(after_removal.is_empty());
+    }
+
+    #[test]
+    fn missing_index_is_rebuilt_from_catalog_clip_files_and_companion_notes_on_open() {
+        let dir = tempdir().expect("tempdir");
+        let rel = "clips/2026/12/15/wc-rebuild-demo-rebuild-index/";
+        let clip_dir = dir.path().join(rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir clip");
+        fs::write(
+            clip_dir.join("article.md"),
+            "restore body contains reconstruction-token",
+        )
+        .expect("write article");
+        fs::write(
+            clip_dir.join("demo_note.md"),
+            "# Rebuild Demo_note\n\nrestored note unique-note-token\n",
+        )
+        .expect("write note");
+        let rec = make_catalog_record(
+            "wc-rebuild-demo",
+            "Rebuild Async Demo",
+            "https://example.test/rebuild",
+            ClipFormat::Html,
+            rel,
+            "demo",
+            false,
+        );
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &[rec]).expect("catalog");
+
+        let ws = LibraryWorkspace::open(dir.path()).expect("open restored workspace");
+        let body_hits = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "reconstruction-token".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("search body");
+        assert_eq!(body_hits.len(), 1);
+        assert_eq!(body_hits[0].item.id, "wc-rebuild-demo");
+
+        let note_hits = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "unique-note-token".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("search note");
+        assert_eq!(note_hits.len(), 1);
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 1);
+    }
+
+    #[test]
+    fn free_text_operator_search_is_not_truncated_before_structured_filters() {
+        let dir = tempdir().expect("tempdir");
+        let mut records = Vec::new();
+        let pdf_id = "wc-cap-000000";
+        records.push(make_catalog_record(
+            pdf_id,
+            "commonterm pdf target",
+            "https://example.test/commonterm-pdf",
+            ClipFormat::Pdf,
+            "",
+            "commonterm-pdf",
+            true,
+        ));
+        for idx in 1..=5_000usize {
+            let id = format!("wc-cap-{idx:06}");
+            records.push(make_catalog_record(
+                &id,
+                &format!("commonterm html {idx}"),
+                &format!("https://example.test/commonterm-{idx}"),
+                ClipFormat::Html,
+                "",
+                &id,
+                true,
+            ));
+        }
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &records).expect("catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let docs: Vec<IndexDocument> = records
+            .iter()
+            .map(|r| IndexDocument {
+                item_id: r.id.clone(),
+                title: r.title.clone(),
+                url: format!("{} {}", r.host, r.url),
+                quotes: String::new(),
+                note: String::new(),
+                body: String::new(),
+                tags: String::new(),
+                excerpt: r.excerpt.clone(),
+                content_hash: "cap-test".into(),
+            })
+            .collect();
+        ws.index_mut().bulk_upsert(&docs).expect("bulk index");
+
+        let hits = ws
+            .query_items(
+                &ListQuery {
+                    nav: "all".into(),
+                    search: "type:pdf commonterm".into(),
+                    sort: SortOption::SavedDesc,
+                    ..Default::default()
+                },
+                "2026-12-15",
+            )
+            .expect("query pdf commonterm");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.id, pdf_id);
+    }
+
+    #[test]
+    fn export_patch_contains_real_workspace_annotation_diff_and_skips_new_items() {
+        let dir = tempdir().expect("tempdir");
+        let rec = make_catalog_record(
+            "wc-patch-base",
+            "Patch Base",
+            "https://example.test/patch-base",
+            ClipFormat::Html,
+            "",
+            "patch-base",
+            true,
+        );
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &[rec]).expect("catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+        ws.toggle_fav("wc-patch-base").expect("toggle fav");
+        ws.add_tag_to_items(&["wc-patch-base".to_string()], "desktop-tag")
+            .expect("add tag");
+        ws.save_note("wc-patch-base", "Desktop で書いたメモ")
+            .expect("save note");
+        ws.ingest_clip(
+            &ingest_html_input(
+                "New After Baseline",
+                "https://example.test/new-after-baseline",
+                Some("new item body"),
+                false,
+                DuplicatePolicy::Detect,
+            ),
+            "2026-12-15T11:00:00Z",
+        )
+        .expect("ingest new item");
+
+        let patch = ws
+            .export_patch("2026-12-15T12:00:00Z")
+            .expect("export patch");
+        assert_eq!(patch.schema, 1);
+        assert_eq!(patch.source_runtime, "tauri");
+        assert!(!patch.base_snapshot_at.is_empty());
+        assert_eq!(patch.items.len(), 1);
+        let change = &patch.items[0];
+        assert_eq!(change.item_id, "wc-patch-base");
+        assert_eq!(change.fav, Some(true));
+        assert_eq!(
+            change.tags_add.as_ref().expect("tags add"),
+            &vec!["desktop-tag".to_string()]
+        );
+        assert_eq!(change.note.as_deref(), Some("Desktop で書いたメモ"));
+        assert_eq!(
+            change.base_note_hash.as_deref(),
+            Some(hash_text_deterministic("").as_str())
+        );
     }
 }

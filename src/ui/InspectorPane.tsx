@@ -93,7 +93,11 @@ export interface InspectorPaneProps {
   readonly onUpdateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
   readonly onDeleteMarker: (itemId: string, markerId: string) => Promise<void>;
   readonly onDeleteAllMarkers: (itemId: string) => Promise<void>;
-  readonly onSaveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => void;
+  readonly onSaveNote: (
+    itemId: string,
+    markdown: string,
+    options?: SaveNoteOptions,
+  ) => Promise<boolean>;
   readonly onMoveCollection: (itemId: string, collectionName: string) => Promise<void>;
   readonly onAddTag: (itemId: string, tag: string) => Promise<void>;
   readonly onRemoveTag: (itemId: string, tag: string) => Promise<void>;
@@ -458,16 +462,22 @@ export function InspectorPane({
   const commitManualQuote = async () => {
     const trimmed = draftQuote.trim();
     const targetIdx = insertAt;
-    setInsertAt(null);
-    setDraftQuote('');
-    if (!trimmed || targetIdx === null) return;
-    await onCreateMarker({
+    if (!trimmed || targetIdx === null) {
+      setInsertAt(null);
+      setDraftQuote('');
+      return;
+    }
+    const saved = await onCreateMarker({
       itemId: item.id,
       quote: trimmed,
       color: draftColor,
       order: computeInsertOrder(targetIdx),
       manual: true,
     });
+    if (saved) {
+      setInsertAt(null);
+      setDraftQuote('');
+    }
   };
 
   const commitTag = async (raw: string) => {
@@ -791,7 +801,7 @@ export function InspectorPane({
                       role="menuitem"
                       className="vw-menu-row is-danger"
                       onClick={() => {
-                        onSaveNote(item.id, '', { recordUndo: true, previousNote: note });
+                        void onSaveNote(item.id, '', { recordUndo: true, previousNote: note });
                         setMenuOpen(false);
                       }}
                     >

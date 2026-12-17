@@ -5,8 +5,8 @@ use std::path::Path;
 use crate::CoreResult;
 use crate::model::{Marker, MarkerColor};
 
-/// Atomically writes UTF-8 text via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
-pub fn write_text_atomic(path: &Path, content: &str) -> CoreResult<()> {
+/// Atomically writes bytes via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
+pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> CoreResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -20,12 +20,17 @@ pub fn write_text_atomic(path: &Path, content: &str) -> CoreResult<()> {
     {
         let file = File::create(&tmp_path)?;
         let mut writer = BufWriter::new(&file);
-        writer.write_all(content.as_bytes())?;
+        writer.write_all(content)?;
         writer.flush()?;
         file.sync_all()?;
     }
     fs::rename(&tmp_path, path)?;
     Ok(())
+}
+
+/// Atomically writes UTF-8 text via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
+pub fn write_text_atomic(path: &Path, content: &str) -> CoreResult<()> {
+    write_bytes_atomic(path, content.as_bytes())
 }
 
 /// Strips the canonical leading `# <title>_note` H1 header used on disk (ADR-02).

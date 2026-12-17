@@ -123,6 +123,27 @@ export function PatchDialog({
                 変更アイテム: {exportedPatch?.items.length ?? 0} 件
               </span>
             </div>
+            <div className="vw-patch-scope" role="note">
+              <div>
+                このパッチに含まれるのは、既存アイテムへのタグ・お気に入り・既読・コレクション・ゴミ箱・マーカー・メモ変更だけです。
+              </div>
+              <div>
+                {exportedPatch ? (
+                  <>
+                    対象外（検出分）: 新規取り込み {exportedPatch.outOfScope?.newItems ?? 0} 件 /
+                    URL・本文などの内容変更 {exportedPatch.outOfScope?.contentItems ?? 0} 件 /
+                    完全削除 {exportedPatch.outOfScope?.removedItems ?? 0} 件 / 構造変更{' '}
+                    {exportedPatch.outOfScope?.structureChanges ?? 0} 件
+                  </>
+                ) : (
+                  '対象外変更を集計中…'
+                )}
+              </div>
+              <div>
+                完全な持ち出しには Desktop
+                バックアップまたはスナップショット書き出しを使用してください。
+              </div>
+            </div>
             <textarea
               className="vw-patch-textarea"
               readOnly

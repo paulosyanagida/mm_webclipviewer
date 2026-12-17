@@ -42,6 +42,15 @@ pub struct WebclipPatchItemChange {
     pub base_note_hash: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebclipPatchOutOfScope {
+    pub new_items: usize,
+    pub content_items: usize,
+    pub removed_items: usize,
+    pub structure_changes: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebclipPatch {
@@ -50,6 +59,8 @@ pub struct WebclipPatch {
     pub base_snapshot_at: String,
     pub source_runtime: String,
     pub items: Vec<WebclipPatchItemChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_of_scope: Option<WebclipPatchOutOfScope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

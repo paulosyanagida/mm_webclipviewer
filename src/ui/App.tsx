@@ -89,13 +89,11 @@ export function App({ backend }: AppProps) {
     };
   }, [actions]);
 
-  const activeEntry =
-    state.entries.find((e) => e.item.id === state.selectedId) ?? state.entries[0] ?? null;
+  const selectedListEntry = state.entries.find((e) => e.item.id === state.selectedId) ?? null;
+  const activeItem = state.selectedItem ?? selectedListEntry?.item ?? null;
 
   const activeBundleChildren =
-    activeEntry?.item.format === 'bundle'
-      ? (state.bundleChildrenById[activeEntry.item.id] ?? [])
-      : [];
+    activeItem?.format === 'bundle' ? (state.bundleChildrenById[activeItem.id] ?? []) : [];
 
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
@@ -253,8 +251,7 @@ export function App({ backend }: AppProps) {
         return;
       }
 
-      const isHtmlCapable =
-        activeEntry?.item.format === 'html' || activeEntry?.item.format === 'bundle';
+      const isHtmlCapable = activeItem?.format === 'html' || activeItem?.format === 'bundle';
 
       if (e.key === '?') {
         e.preventDefault();
@@ -277,21 +274,21 @@ export function App({ backend }: AppProps) {
       } else if (e.key === '3' && isHtmlCapable) {
         e.preventDefault();
         actions.setDocViewMode('split');
-      } else if (e.key === 'e' && activeEntry) {
+      } else if (e.key === 'e' && activeItem) {
         e.preventDefault();
-        void actions.toggleRead(activeEntry.item.id);
-      } else if (e.key === 'f' && activeEntry) {
+        void actions.toggleRead(activeItem.id);
+      } else if (e.key === 'f' && activeItem) {
         e.preventDefault();
-        void actions.toggleFav(activeEntry.item.id);
-      } else if (e.key === 't' && activeEntry) {
+        void actions.toggleFav(activeItem.id);
+      } else if (e.key === 't' && activeItem) {
         e.preventDefault();
         actions.openInfoTagFocus();
-      } else if (e.key === 'm' && activeEntry) {
+      } else if (e.key === 'm' && activeItem) {
         e.preventDefault();
         actions.toggleInspectorTab('note');
-      } else if (e.key === '#' && activeEntry && !activeEntry.item.trashedAt) {
+      } else if (e.key === '#' && activeItem && !activeItem.trashedAt) {
         e.preventDefault();
-        void actions.trashItems([activeEntry.item.id]);
+        void actions.trashItems([activeItem.id]);
       } else if (e.key === 'z' || e.key === 'Z') {
         e.preventDefault();
         void actions.undo();
@@ -305,7 +302,7 @@ export function App({ backend }: AppProps) {
     };
   }, [
     actions,
-    activeEntry,
+    activeItem,
     focusSearch,
     state.checkedIds.length,
     state.importDialogOpen,
@@ -322,7 +319,7 @@ export function App({ backend }: AppProps) {
   const showDockedNav = isWide && state.leftStage === 2;
   const showListPane = isNarrow ? state.mobilePane === 'list' : !isWide || state.leftStage > 0;
   const showDocPane = isNarrow ? state.mobilePane === 'doc' : true;
-  const showInspector = showDocPane && state.inspectorTab !== null && activeEntry !== null;
+  const showInspector = showDocPane && state.inspectorTab !== null && activeItem !== null;
 
   const gridStyle: CSSProperties = {
     '--nav-w': `${state.paneWidths.nav}px`,
@@ -349,10 +346,10 @@ export function App({ backend }: AppProps) {
   };
 
   const inspectorProps =
-    state.inspectorTab && activeEntry
+    state.inspectorTab && activeItem
       ? {
           tab: state.inspectorTab,
-          item: activeEntry.item,
+          item: activeItem,
           collections: state.collections,
           knownTags: state.knownTags,
           allEntries: state.entries,
@@ -370,11 +367,7 @@ export function App({ backend }: AppProps) {
           onUpdateMarkerNote: actions.updateMarkerNote,
           onDeleteMarker: actions.deleteMarker,
           onDeleteAllMarkers: actions.deleteAllMarkers,
-          onSaveNote: (
-            itemId: string,
-            md: string,
-            opts?: { recordUndo?: boolean; previousNote?: string },
-          ) => void actions.saveNote(itemId, md, opts),
+          onSaveNote: actions.saveNote,
           onMoveCollection: actions.moveItemCollection,
           onAddTag: actions.addItemTag,
           onRemoveTag: actions.removeItemTag,
@@ -383,7 +376,7 @@ export function App({ backend }: AppProps) {
           onRemoveLink: actions.removeItemLink,
           onSelectItem: (id: string) => actions.selectItem(id, isNarrow),
           onSelectBundleChild: (childId: string) =>
-            actions.selectBundleChild(activeEntry.item.id, childId),
+            actions.selectBundleChild(activeItem.id, childId),
           onCheckExternalNoteChange: actions.checkExternalNoteChange,
           onResolveExternalConflict: actions.resolveExternalConflict,
           onOpenExternalEditor: actions.openExternalEditor,
@@ -394,7 +387,7 @@ export function App({ backend }: AppProps) {
 
   return (
     <div
-      className="vw-app"
+      className={`vw-app${state.capabilities?.runtime === 'singlehtml-memory' ? ' has-portable-banner' : ''}`}
       style={gridStyle}
       data-runtime={state.capabilities?.runtime ?? 'booting'}
       data-viewport={viewport}
@@ -410,6 +403,15 @@ export function App({ backend }: AppProps) {
         onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
         onOpenSettings={() => actions.setSettingsOpen(true)}
       />
+
+      {state.capabilities?.runtime === 'singlehtml-memory' && (
+        <div className="vw-portable-banner" role="note" aria-label="Portable mode の保存範囲">
+          <strong>Portable mode:</strong>{' '}
+          <span>
+            閲覧と仮注記用です。新規取り込み・URL/本文編集・構造変更はセッション限定の下書きです。差分パッチに含まれるのは既存アイテムへの注記と状態変更だけです。
+          </span>
+        </div>
+      )}
 
       <main className={mainClassName}>
         {showDockedNav && (
@@ -438,7 +440,7 @@ export function App({ backend }: AppProps) {
             <ListPane
               entries={state.entries}
               collections={state.collections}
-              selectedId={activeEntry?.item.id ?? null}
+              selectedId={state.selectedId}
               expandedBundleIds={state.expandedBundleIds}
               bundleChildrenById={state.bundleChildrenById}
               activeBundleChildId={state.activeBundleChildId}
@@ -508,8 +510,13 @@ export function App({ backend }: AppProps) {
 
         {showDocPane && (
           <div className={`vw-doc-cluster${showInspector && !isNarrow ? ' has-inspector' : ''}`}>
+            {state.detailErrorMessage && (
+              <div className="vw-detail-error" role="alert">
+                詳細の読み込みに失敗しました: {state.detailErrorMessage}
+              </div>
+            )}
             <DocViewerPane
-              item={activeEntry?.item ?? null}
+              item={activeItem ?? null}
               markers={state.selectedMarkers}
               hasNote={state.selectedNote.trim().length > 0}
               originalHtml={state.selectedOriginalHtml}
@@ -530,13 +537,13 @@ export function App({ backend }: AppProps) {
               onAdjustImageZoom={actions.adjustImageZoom}
               onResetImageZoom={actions.resetImageZoom}
               onSelectBundleChild={(childId) => {
-                if (activeEntry) actions.selectBundleChild(activeEntry.item.id, childId);
+                if (activeItem) actions.selectBundleChild(activeItem.id, childId);
               }}
               onToggleFav={() => {
-                if (activeEntry) void actions.toggleFav(activeEntry.item.id);
+                if (activeItem) void actions.toggleFav(activeItem.id);
               }}
               onToggleRead={() => {
-                if (activeEntry) void actions.toggleRead(activeEntry.item.id);
+                if (activeItem) void actions.toggleRead(activeItem.id);
               }}
               onTrashItem={(itemId) => void actions.trashItems([itemId])}
               onRestoreItem={(itemId) => void actions.restoreItems([itemId])}
@@ -544,9 +551,9 @@ export function App({ backend }: AppProps) {
               onToggleFullscreenDoc={handleToggleFullscreenDoc}
               onFocusMarker={actions.focusMarker}
               onCreateMarkerFromSelection={(quote, color) => {
-                if (!activeEntry) return;
+                if (!activeItem) return;
                 void actions.createMarker({
-                  itemId: activeEntry.item.id,
+                  itemId: activeItem.id,
                   quote,
                   color,
                 });
@@ -605,12 +612,51 @@ export function App({ backend }: AppProps) {
         </div>
       )}
 
+      {state.operationError && (
+        <div className="vw-toast vw-error-toast" role="alert">
+          <span className="vw-toast-text">{state.operationError}</span>
+          <button
+            type="button"
+            className="vw-btn"
+            aria-label="操作エラーを閉じる"
+            onClick={actions.dismissOperationError}
+          >
+            閉じる
+          </button>
+        </div>
+      )}
+
+      {state.ingestNotice && (
+        <div className="vw-toast" role="status">
+          <span className="vw-toast-text">
+            {state.ingestNotice.title} を
+            {state.ingestNotice.status === 'created' ? '取り込みました' : '更新しました'}
+            。現在の絞り込み対象外です。
+          </span>
+          <button
+            type="button"
+            className="vw-btn"
+            onClick={() => actions.openIngestedItem(isNarrow)}
+          >
+            追加した記事を開く
+          </button>
+          <button
+            type="button"
+            className="vw-btn"
+            aria-label="取り込み通知を閉じる"
+            onClick={actions.dismissIngestNotice}
+          >
+            閉じる
+          </button>
+        </div>
+      )}
+
       <CommandPalette
         open={state.paletteOpen}
         theme={state.theme}
         viewMode={state.viewMode}
         entries={state.entries}
-        selectedId={activeEntry?.item.id ?? null}
+        selectedId={activeItem?.id ?? null}
         onClose={() => actions.setPaletteOpen(false)}
         onSelectNav={actions.setNav}
         onToggleTheme={actions.toggleTheme}
@@ -619,14 +665,14 @@ export function App({ backend }: AppProps) {
         onClearFilters={actions.clearAllFilters}
         onSelectItem={(id) => actions.selectItem(id, isNarrow)}
         onToggleFavSelected={() => {
-          if (activeEntry) void actions.toggleFav(activeEntry.item.id);
+          if (activeItem) void actions.toggleFav(activeItem.id);
         }}
         onToggleReadSelected={() => {
-          if (activeEntry) void actions.toggleRead(activeEntry.item.id);
+          if (activeItem) void actions.toggleRead(activeItem.id);
         }}
         onTrashSelected={() => {
-          if (activeEntry && !activeEntry.item.trashedAt) {
-            void actions.trashItems([activeEntry.item.id]);
+          if (activeItem && !activeItem.trashedAt) {
+            void actions.trashItems([activeItem.id]);
           }
         }}
         onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
@@ -656,6 +702,7 @@ export function App({ backend }: AppProps) {
 
       <ImportDialog
         open={state.importDialogOpen}
+        {...(state.capabilities ? { runtime: state.capabilities.runtime } : {})}
         collections={state.collections}
         maxImportSizeMb={state.settings.maxImportSizeMb}
         initialFile={droppedFile}

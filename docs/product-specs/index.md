@@ -24,8 +24,8 @@ Webclip Viewer（`mm_webclipviewer`）のプロダクト要件の正本索引。
 
 ### 優先度（MVP スコープ：ADR-10）
 
-- `[P0]`：**v1.0 MVP 必須**（HTML/MD/Split・画像・動画リンク・バンドル・5 タブインスペクター・12 色マーカー＋引用内メモ・独立メモ MD・30,000 件検索・ゴミ箱・Single-HTML ポータブル閲覧／差分書き出し）
-- `[P1]`：**v1.1 拡張**（PDF/EPUB 高度ビューア・Raindrop 双方向同期［Test Token］・Single-HTML FS Access・自動既読オプション）
+- `[P0]`：**v1.0 MVP 必須**（HTML/MD/Split・画像・動画リンク・バンドル・5 タブインスペクター・12 色マーカー＋引用内メモ・独立メモ MD・30,000 件検索・ゴミ箱・Single-HTML Portable mode（ポータブル閲覧／差分書き出し））
+- `[P1]`：**v1.1 拡張**（PDF/EPUB 高度ビューア・Raindrop 双方向同期［Test Token］・Single-HTML Workspace mode（FS Access）・自動既読オプション）
 - `[P2]`：**v1.2+ 拡張**（Raindrop OAuth 2.0・Desktop→Single-HTML 一括書き出し・一般配布向け強化）
 
 ## 要件 ID 体系

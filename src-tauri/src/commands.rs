@@ -3,6 +3,7 @@ use std::process::Command;
 use std::sync::Mutex;
 
 use tauri::State;
+use tauri::ipc::{InvokeBody, Request};
 use webclip_core::model::{
     AppSettings, BackupResult, BundleChild, ClipItem, CollectionNode, ConflictResolution,
     ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinksData,
@@ -287,6 +288,13 @@ pub fn replace_markers(
 }
 
 #[tauri::command]
+pub fn export_patch(state: State<'_, WorkspaceState>) -> Result<WebclipPatch, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.export_patch(&now_iso_timestamp())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn apply_patch(
     state: State<'_, WorkspaceState>,
     patch: WebclipPatch,
@@ -350,6 +358,18 @@ pub fn update_item_url(
 }
 
 #[tauri::command]
+pub fn stage_ingest_asset(
+    state: State<'_, WorkspaceState>,
+    request: Request<'_>,
+) -> Result<String, String> {
+    let InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected raw binary ingest asset payload".into());
+    };
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    Ok(ws.stage_ingest_asset(bytes.clone()))
+}
+
+#[tauri::command]
 pub fn ingest_clip(
     state: State<'_, WorkspaceState>,
     input: IngestClipInput,
@@ -365,7 +385,7 @@ pub fn check_external_note_change(
     item_id: String,
     last_known_hash: String,
 ) -> Result<ExternalNoteChange, String> {
-    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
     ws.check_external_note_change(&item_id, &last_known_hash)
         .map_err(|e| e.to_string())
 }
@@ -495,4 +515,103 @@ pub fn reveal_in_file_manager(
             .map_err(|e| e.to_string())?;
     }
     Ok(path_str)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::Mutex;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::get_ipc_response;
+    use tauri::webview::InvokeRequest;
+    use webclip_core::model::{ClipFormat, DuplicatePolicy, IngestClipInput, IngestClipResult};
+
+    use super::{LibraryWorkspace, WorkspaceState, ingest_clip, stage_ingest_asset};
+
+    fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "tauri://localhost".parse().expect("tauri url"),
+            body,
+            headers: Default::default(),
+            invoke_key: tauri::test::INVOKE_KEY.to_string(),
+        }
+    }
+
+    fn unique_temp_root() -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "mm-webclipviewer-ipc-test-{}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn raw_binary_stage_asset_ipc_round_trips_into_original_file() {
+        let root = unique_temp_root();
+        fs::create_dir_all(&root).expect("create temp root");
+        let workspace = LibraryWorkspace::open(&root).expect("open workspace");
+        let state = WorkspaceState {
+            workspace: Mutex::new(workspace),
+        };
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![stage_ingest_asset, ingest_clip])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        let pdf_bytes = b"%PDF-1.7\nraw-ipc-binary\n".to_vec();
+        let token: String = get_ipc_response(
+            &webview,
+            ipc_request("stage_ingest_asset", InvokeBody::Raw(pdf_bytes.clone())),
+        )
+        .expect("stage raw asset")
+        .deserialize()
+        .expect("token response");
+        assert!(!token.is_empty());
+
+        let input = IngestClipInput {
+            title: "Raw IPC PDF".into(),
+            url: "file:///local/raw-ipc.pdf".into(),
+            format: ClipFormat::Pdf,
+            collection: None,
+            tags: None,
+            body: Some("PDF の抽出本文".into()),
+            original_html: None,
+            excerpt: Some("PDF".into()),
+            size_bytes: Some(pdf_bytes.len() as u64),
+            file_name: Some("raw-ipc.pdf".into()),
+            asset_token: Some(token),
+            link_only: None,
+            failure_reason: None,
+            duplicate_policy: DuplicatePolicy::CreateNew,
+        };
+        let result: IngestClipResult = get_ipc_response(
+            &webview,
+            ipc_request(
+                "ingest_clip",
+                InvokeBody::Json(serde_json::json!({ "input": input })),
+            ),
+        )
+        .expect("ingest with staged token")
+        .deserialize()
+        .expect("ingest response");
+
+        assert_eq!(result.status, "created");
+        assert_eq!(
+            fs::read(root.join(&result.item.path).join("original.pdf")).expect("original pdf"),
+            pdf_bytes
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 }

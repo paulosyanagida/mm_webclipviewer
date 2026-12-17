@@ -15,7 +15,11 @@ import type { SaveNoteOptions } from '../state/useViewerController';
 export interface NoteEditorProps {
   readonly itemId: string;
   readonly value: string;
-  readonly onSave: (itemId: string, markdownText: string, options?: SaveNoteOptions) => void;
+  readonly onSave: (
+    itemId: string,
+    markdownText: string,
+    options?: SaveNoteOptions,
+  ) => Promise<boolean>;
   readonly onDraftChange?: (draft: string, isDirty: boolean) => void;
 }
 
@@ -194,17 +198,38 @@ export function NoteEditor({ itemId, value, onSave, onDraftChange }: NoteEditorP
       const current = view.state.doc.toString();
       if (recordUndo) {
         if (current.trim() !== sessionStartRef.current.trim()) {
-          onSaveRef.current(itemIdRef.current, current, {
-            recordUndo: true,
-            previousNote: sessionStartRef.current,
-          });
-          sessionStartRef.current = current;
-          lastCommittedRef.current = current;
-          onDraftChangeRef.current?.(current, false);
+          const previousNote = sessionStartRef.current;
+          void Promise.resolve(
+            onSaveRef.current(itemIdRef.current, current, {
+              recordUndo: true,
+              previousNote,
+            }),
+          )
+            .then((saved) => {
+              if (!saved) {
+                onDraftChangeRef.current?.(current, true);
+                return;
+              }
+              sessionStartRef.current = current;
+              lastCommittedRef.current = current;
+              onDraftChangeRef.current?.(current, false);
+            })
+            .catch(() => {
+              onDraftChangeRef.current?.(current, true);
+            });
         }
       } else if (current !== lastCommittedRef.current) {
-        lastCommittedRef.current = current;
-        onSaveRef.current(itemIdRef.current, current, { recordUndo: false });
+        void Promise.resolve(onSaveRef.current(itemIdRef.current, current, { recordUndo: false }))
+          .then((saved) => {
+            if (saved) {
+              lastCommittedRef.current = current;
+            } else {
+              onDraftChangeRef.current?.(current, true);
+            }
+          })
+          .catch(() => {
+            onDraftChangeRef.current?.(current, true);
+          });
       }
     };
 
@@ -240,7 +265,11 @@ export function NoteEditor({ itemId, value, onSave, onDraftChange }: NoteEditorP
           },
           focus: () => {
             const view = viewRef.current;
-            if (view) sessionStartRef.current = view.state.doc.toString();
+            if (!view) return false;
+            const current = view.state.doc.toString();
+            if (current.trim() === lastCommittedRef.current.trim()) {
+              sessionStartRef.current = current;
+            }
             return false;
           },
           blur: () => {

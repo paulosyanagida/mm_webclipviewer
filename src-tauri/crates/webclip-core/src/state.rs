@@ -186,10 +186,9 @@ pub fn normalize_canonical_url(raw: &str) -> String {
         return without_frag.to_string();
     };
     let scheme_l = scheme.to_ascii_lowercase();
-    let (authority, path_and_query) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, ""),
-    };
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let path_and_query = &rest[authority_end..];
     let mut auth_l = authority.to_ascii_lowercase();
     let has_default_port = (scheme_l == "https" && auth_l.ends_with(":443"))
         || (scheme_l == "http" && auth_l.ends_with(":80"));
@@ -818,6 +817,7 @@ impl StateStore {
             .resolve_collection_id(&first.collection)?
             .unwrap_or_else(|| UNSORTED_COLLECTION_ID.to_string());
         let excerpt = format!("{} つのページをまとめたバンドル", sources.len());
+        let canonical_url = normalize_canonical_url(&first.url);
 
         let tx = self.conn.transaction()?;
         tx.execute(
@@ -826,7 +826,7 @@ impl StateStore {
                 id, title, url, canonical_url, host, format, path, file_stem, excerpt,
                 saved_at, updated_at, size_bytes, collection_id, unread, fav, has_note, quote_count
             )
-            VALUES (?1, ?2, ?3, '', ?4, 'bundle', '', ?1, ?5, ?6, ?6, 0, ?7, 1, 0, 0, 0)
+            VALUES (?1, ?2, ?3, ?8, ?4, 'bundle', '', ?1, ?5, ?6, ?6, 0, ?7, 1, 0, 0, 0)
             ",
             params![
                 bundle_id,
@@ -835,7 +835,8 @@ impl StateStore {
                 first.host,
                 excerpt,
                 now_iso,
-                col_id
+                col_id,
+                canonical_url
             ],
         )?;
 
@@ -1768,6 +1769,14 @@ mod tests {
         assert_eq!(
             normalize_canonical_url("http://example.com:80/a?b=1"),
             "http://example.com/a?b=1"
+        );
+        assert_eq!(
+            normalize_canonical_url("HTTPS://Example.COM?id=AbC#frag"),
+            "https://example.com?id=AbC"
+        );
+        assert_eq!(
+            normalize_canonical_url("https://example.com?x=A/bC"),
+            "https://example.com?x=A/bC"
         );
     }
 }

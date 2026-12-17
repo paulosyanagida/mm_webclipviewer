@@ -92,6 +92,30 @@ button {
   border-bottom: 1px solid var(--border-subtle);
 }
 
+.vw-app.has-portable-banner {
+  grid-template-rows: var(--title-h) auto minmax(0, 1fr);
+}
+
+.vw-portable-banner {
+  display: block;
+  min-height: 28px;
+  padding: 4px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-sunken);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.vw-portable-banner strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.vw-portable-banner span {
+  min-width: 0;
+}
+
 .vw-spacer {
   flex: 1;
   min-width: 0;
@@ -2390,6 +2414,19 @@ dialog.vw-alert-dialog::backdrop {
   color: var(--text-primary);
 }
 
+.vw-patch-scope {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-base);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .vw-patch-textarea {
   width: 100%;
   padding: 8px 10px;
@@ -2984,6 +3021,44 @@ dialog.vw-alert-dialog::backdrop {
   font-size: var(--typescale-ui-body-size, 13px);
   font-weight: 600;
   box-shadow: var(--elevation-5);
+}
+
+.vw-toast {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: var(--layer-toast, 50);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(520px, calc(100vw - 32px));
+  padding: 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-overlay, 12px);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  box-shadow: var(--elevation-4);
+}
+
+.vw-error-toast {
+  bottom: 72px;
+  border-color: var(--border-danger, var(--border-focus));
+}
+
+.vw-toast-text {
+  min-width: 0;
+  overflow: hidden;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.vw-detail-error {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  color: var(--text-danger);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
 }
 
 /* Compact & Touch Responsive Rules (REQ-SHELL-05b) */

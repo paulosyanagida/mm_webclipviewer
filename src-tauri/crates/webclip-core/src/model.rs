@@ -416,6 +416,8 @@ pub struct IngestClipInput {
     #[serde(default)]
     pub file_name: Option<String>,
     #[serde(default)]
+    pub asset_token: Option<String>,
+    #[serde(default)]
     pub link_only: Option<bool>,
     #[serde(default)]
     pub failure_reason: Option<String>,

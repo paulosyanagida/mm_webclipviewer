@@ -190,12 +190,20 @@ export interface WebclipPatchItemChange {
   readonly baseNoteHash?: string;
 }
 
+export interface WebclipPatchOutOfScope {
+  readonly newItems: number;
+  readonly contentItems: number;
+  readonly removedItems: number;
+  readonly structureChanges: number;
+}
+
 export interface WebclipPatch {
   readonly schema: 1;
   readonly exportedAt: string;
   readonly baseSnapshotAt: string;
   readonly sourceRuntime: RuntimeCapabilities['runtime'];
   readonly items: readonly WebclipPatchItemChange[];
+  readonly outOfScope?: WebclipPatchOutOfScope;
 }
 
 export interface PatchConflict {
@@ -256,6 +264,7 @@ export interface IngestClipInput {
   readonly tags?: readonly string[];
   readonly body?: string;
   readonly originalHtml?: string;
+  readonly originalFileBytes?: Uint8Array;
   readonly excerpt?: string;
   readonly sizeBytes?: number;
   readonly fileName?: string;

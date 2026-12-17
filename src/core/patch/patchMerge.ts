@@ -68,14 +68,26 @@ export function buildWebclipPatch(params: {
   readonly currentMarkersByItem: ReadonlyMap<string, readonly Marker[]>;
   readonly currentNotes: ReadonlyMap<string, string>;
   readonly sourceRuntime: RuntimeCapabilities['runtime'];
+  readonly contentItemIds?: ReadonlySet<string>;
+  readonly structureChanges?: number;
   readonly nowIso?: string;
 }): WebclipPatch {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const changes: WebclipPatchItemChange[] = [];
+  const currentIds = new Set<string>();
+  let newItems = 0;
+  let contentItems = 0;
 
   for (const cur of params.currentItems) {
+    currentIds.add(cur.id);
     const base = params.baseline.items.get(cur.id);
-    if (!base) continue;
+    if (!base) {
+      newItems += 1;
+      continue;
+    }
+    if (params.contentItemIds?.has(cur.id)) {
+      contentItems += 1;
+    }
 
     const tagsAdd = cur.tags.filter((t) => !base.tags.includes(t));
     const tagsRemove = base.tags.filter((t) => !cur.tags.includes(t));
@@ -130,12 +142,23 @@ export function buildWebclipPatch(params: {
     });
   }
 
+  let removedItems = 0;
+  for (const baseId of params.baseline.items.keys()) {
+    if (!currentIds.has(baseId)) removedItems += 1;
+  }
+
   return {
     schema: 1,
     exportedAt: nowIso,
     baseSnapshotAt: params.baseline.exportedAt,
     sourceRuntime: params.sourceRuntime,
     items: changes,
+    outOfScope: {
+      newItems,
+      contentItems,
+      removedItems,
+      structureChanges: params.structureChanges ?? 0,
+    },
   };
 }
 

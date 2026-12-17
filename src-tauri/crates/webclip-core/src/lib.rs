@@ -27,6 +27,8 @@ pub enum CoreError {
     PathTraversal { path: String },
     #[error("Entity not found: {0}")]
     NotFound(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;

@@ -17,8 +17,8 @@ Webclip Viewer（`mm_webclipviewer`）のレイヤー構成・依存方向・デ
 │       ▼                                                                 │
 │  src/adapters/    ランタイム別実装 (runtime.ts がビルド/起動時に選択)     │
 │   ├─ tauri/       Tauri 2 IPC ラッパー (唯一 @tauri-apps/* import 許可)  │
-│   ├─ singlehtml/  File System Access API + IndexedDB + JS 検索エンジン   │
-│   └─ memory/      フィクスチャ／スナップショット駆動インメモリーアダプター  │
+│   ├─ memory/      Single-HTML Portable mode: snapshot/in-memory adapter  │
+│   └─ singlehtml/  (Phase 3.2) Chromium Workspace mode FS Access adapter  │
 │       │ implements                                                      │
 │       ▼                                                                 │
 │  src/core/ports/  BackendPort インターフェース & RuntimeCapabilities     │

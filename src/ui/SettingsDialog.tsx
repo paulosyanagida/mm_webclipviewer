@@ -28,7 +28,7 @@ export interface SettingsDialogProps {
   readonly capabilities: RuntimeCapabilities | null;
   readonly lastBackup: BackupResult | null;
   readonly onClose: () => void;
-  readonly onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  readonly onUpdateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   readonly onExportBackup: () => Promise<BackupResult | null>;
   readonly onClearCache: () => Promise<void>;
   readonly onOpenImportDialog: () => void;
@@ -80,11 +80,22 @@ export function SettingsDialog({
     }
   };
 
+  const finishSettingsSave = async (save: () => Promise<boolean>, successMessage: string) => {
+    try {
+      const saved = await save();
+      setFeedback(saved ? successMessage : '設定の保存に失敗しました');
+    } catch {
+      setFeedback('設定の保存に失敗しました');
+    }
+  };
+
   const handleSaveEditorCmd = async () => {
     const trimmed = editorCmd.trim();
     if (trimmed === settings.externalEditorCommand) return;
-    await onUpdateSettings({ externalEditorCommand: trimmed });
-    setFeedback('外部エディター設定を保存しました');
+    await finishSettingsSave(
+      () => onUpdateSettings({ externalEditorCommand: trimmed }),
+      '外部エディター設定を保存しました',
+    );
   };
 
   const handleSaveMaxSize = async () => {
@@ -92,8 +103,10 @@ export function SettingsDialog({
     const clamped = Number.isFinite(parsed) ? Math.max(1, Math.min(2048, parsed)) : 100;
     setMaxSizeMb(String(clamped));
     if (clamped !== settings.maxImportSizeMb) {
-      await onUpdateSettings({ maxImportSizeMb: clamped });
-      setFeedback(`取り込みサイズ警告上限を ${clamped} MB に保存しました`);
+      await finishSettingsSave(
+        () => onUpdateSettings({ maxImportSizeMb: clamped }),
+        `取り込みサイズ警告上限を ${clamped} MB に保存しました`,
+      );
     }
   };
 
@@ -102,8 +115,10 @@ export function SettingsDialog({
     const clamped = Number.isFinite(parsed) ? Math.max(100, Math.min(5000, parsed)) : 300;
     setDebounceMs(String(clamped));
     if (clamped !== settings.watchDebounceMs) {
-      await onUpdateSettings({ watchDebounceMs: clamped });
-      setFeedback(`ファイル監視デバウンスを ${clamped} ms に保存しました`);
+      await finishSettingsSave(
+        () => onUpdateSettings({ watchDebounceMs: clamped }),
+        `ファイル監視デバウンスを ${clamped} ms に保存しました`,
+      );
     }
   };
 
@@ -127,6 +142,10 @@ export function SettingsDialog({
       setFeedback(
         `バックアップを作成しました: ${result.destination}（${formatSizeLabel(result.sizeBytes)}）`,
       );
+    } catch (err) {
+      setFeedback(
+        `バックアップに失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       setBusyAction(null);
     }
@@ -138,6 +157,10 @@ export function SettingsDialog({
     try {
       await onClearCache();
       setFeedback('キャッシュを削除しました（索引・正本データは保持されます）');
+    } catch (err) {
+      setFeedback(
+        `キャッシュ削除に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
+      );
     } finally {
       setBusyAction(null);
     }

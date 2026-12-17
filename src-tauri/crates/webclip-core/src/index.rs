@@ -158,13 +158,30 @@ impl SearchIndex {
         &self.conn
     }
 
+    pub fn document_count(&self) -> CoreResult<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM doc_meta", [], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Removes every derived document so the index can be rebuilt from catalog + clip files.
+    pub fn clear_all(&mut self) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM doc_bigrams", [])?;
+        tx.execute("DELETE FROM doc_body", [])?;
+        tx.execute("DELETE FROM doc_meta", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Stage 1 fast metadata search (`<15ms` for >=3 chars, `<4ms` for 2 chars, `~35ms` for 1 char on 30k docs).
     pub fn search_stage1(&self, term: &str, limit: usize) -> CoreResult<Vec<SearchHit>> {
         let normalized = normalize_search_text(term.trim());
         if normalized.is_empty() {
             return Ok(Vec::new());
         }
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let limit_i64 = sqlite_limit(limit);
         let char_len = normalized.chars().count();
 
         if char_len == 2 {
@@ -246,7 +263,7 @@ impl SearchIndex {
         if normalized.is_empty() {
             return Ok(Vec::new());
         }
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let limit_i64 = sqlite_limit(limit);
 
         if normalized.chars().count() < 3 {
             let pattern = format!("%{}%", escape_like(&normalized));
@@ -297,17 +314,24 @@ impl SearchIndex {
             return Ok(hits);
         }
         let mut seen: HashSet<String> = hits.iter().map(|h| h.item_id.clone()).collect();
-        let remaining = limit - hits.len();
         for body_hit in self.search_body(term, limit)? {
             if seen.insert(body_hit.item_id.clone()) {
                 hits.push(body_hit);
-                if hits.len() >= limit || hits.len() >= seen.len() + remaining {
+                if hits.len() >= limit {
                     break;
                 }
             }
         }
         hits.truncate(limit);
         Ok(hits)
+    }
+}
+
+fn sqlite_limit(limit: usize) -> i64 {
+    if limit == usize::MAX {
+        -1
+    } else {
+        i64::try_from(limit).unwrap_or(100)
     }
 }
 
@@ -507,6 +531,33 @@ mod tests {
             .expect("note search");
         assert_eq!(hits_note.len(), 1);
         assert_eq!(hits_note[0].item_id, "wc-1");
+    }
+
+    #[test]
+    fn trigram_candidates_are_exact_filtered_for_underscored_near_matches() {
+        let mut idx = SearchIndex::open_in_memory().expect("open index");
+        idx.upsert_document(&sample_doc(
+            "wc-pdf",
+            "PDF fixture",
+            "prefix REAL_DEVICE_PDF_BODY_TOKEN suffix",
+            "",
+        ))
+        .expect("upsert pdf");
+        idx.upsert_document(&sample_doc(
+            "wc-png",
+            "PNG fixture",
+            "prefix REAL_DEVICE_PNG_BODY_TOKEN suffix",
+            "",
+        ))
+        .expect("upsert png");
+
+        // REQ-LIST-01b / REQ-NFR-02: trigram FTS may generate candidates, but free-text
+        // search must remain exact substring semantics rather than returning near-matches.
+        let hits = idx
+            .search("REAL_DEVICE_PDF_BODY_TOKEN", 10)
+            .expect("underscored near-match search");
+        let actual_ids: Vec<String> = hits.into_iter().map(|h| h.item_id).collect();
+        assert_eq!(actual_ids, vec!["wc-pdf"]);
     }
 
     #[test]

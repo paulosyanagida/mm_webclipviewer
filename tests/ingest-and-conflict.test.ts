@@ -20,6 +20,10 @@ describe('Phase 3: Ingest logic, SVG sanitization, Outline tree, ADR-07 duplicat
       'http://example.com/docs?q=1',
     );
     expect(normalizeCanonicalUrl('https://example.com/')).toBe('https://example.com/');
+    expect(normalizeCanonicalUrl('HTTPS://Example.COM?id=AbC#frag')).toBe(
+      'https://example.com?id=AbC',
+    );
+    expect(normalizeCanonicalUrl('https://example.com?x=A/bC')).toBe('https://example.com?x=A/bC');
   });
 
   it('detects ClipFormat from file names and URLs and warns above 100 MB threshold (REQ-INGEST-01/03)', () => {
@@ -144,6 +148,48 @@ describe('Phase 3: Ingest logic, SVG sanitization, Outline tree, ADR-07 duplicat
     });
     expect(separate.status).toBe('created');
     expect(separate.item.id).not.toBe(targetId);
+  });
+
+  it('promotes a MemoryBackend link-only item on duplicate update instead of keeping the link-only flag (REQ-INGEST-02/03)', async () => {
+    const backend = new MemoryBackend();
+    const created = await backend.ingestClip({
+      title: '認証壁の記事',
+      url: 'https://example.test/paywalled',
+      format: 'html',
+      linkOnly: true,
+      failureReason: 'HTTP 403',
+      duplicatePolicy: 'detect',
+    });
+    expect(created.item.linkOnly).toBe(true);
+
+    const updated = await backend.ingestClip({
+      title: '認証壁の記事',
+      url: 'https://example.test/paywalled',
+      format: 'html',
+      body: '再取得できた本文',
+      duplicatePolicy: 'update',
+    });
+
+    expect(updated.status).toBe('updated');
+    expect(updated.item.body).toBe('再取得できた本文');
+    expect(updated.item.linkOnly).not.toBe(true);
+    expect((await backend.getItem(created.item.id))?.linkOnly).not.toBe(true);
+
+    const noPayload = await backend.ingestClip({
+      title: '本文未取得のまま',
+      url: 'https://example.test/paywalled-2',
+      format: 'html',
+      linkOnly: true,
+      duplicatePolicy: 'detect',
+    });
+    const metadataOnlyUpdate = await backend.ingestClip({
+      title: '本文未取得のまま（改名）',
+      url: 'https://example.test/paywalled-2',
+      format: 'html',
+      duplicatePolicy: 'update',
+    });
+    expect(metadataOnlyUpdate.item.linkOnly).toBe(true);
+    expect((await backend.getItem(noPayload.item.id))?.linkOnly).toBe(true);
   });
 
   it('detects external note edits and resolves both conflict choices with immutable backup files (ADR-09)', async () => {

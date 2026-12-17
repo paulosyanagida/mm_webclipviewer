@@ -37,4 +37,19 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     const countsAfterClear = await backend.getNavCounts();
     expect(countsAfterClear.noted).toBe(2);
   });
+
+  it('reports Portable mode until Workspace mode is implemented, even when the browser exposes FS Access (REQ-DUAL-03a/03c)', () => {
+    const picker = () => Promise.resolve({});
+    Object.defineProperty(window, 'showDirectoryPicker', {
+      configurable: true,
+      value: picker,
+    });
+    try {
+      const capabilities = new MemoryBackend().capabilities();
+      expect(capabilities.runtime).toBe('singlehtml-memory');
+      expect(capabilities.canOpenLocalFolder).toBe(false);
+    } finally {
+      delete (window as { showDirectoryPicker?: unknown }).showDirectoryPicker;
+    }
+  });
 });

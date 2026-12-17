@@ -5,13 +5,17 @@ import type { ListQuery, Marker } from '../src/core/types/clip';
 
 describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validation', () => {
   it('invokes exact Rust command names with camelCase wire payloads and normalizes legacy colors', async () => {
-    const calls: { cmd: string; args?: Record<string, unknown> }[] = [];
+    const calls: { cmd: string; args?: unknown }[] = [];
 
-    const mockInvoke: IpcInvokeFn = async <T>(
-      cmd: string,
-      args?: Record<string, unknown>,
-    ): Promise<T> => {
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
       calls.push(args ? { cmd, args } : { cmd });
+      const recordArgs =
+        args &&
+        typeof args === 'object' &&
+        !ArrayBuffer.isView(args) &&
+        !(args instanceof ArrayBuffer)
+          ? (args as Record<string, unknown>)
+          : {};
       switch (cmd) {
         case 'list_collections':
           return [{ id: 'unsorted', name: '未分類', isSystem: true, children: [] }] as T;
@@ -69,9 +73,9 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
         case 'delete_marker':
           return undefined as T;
         case 'upsert_marker':
-          return (args?.marker ?? null) as T;
+          return (recordArgs.marker ?? null) as T;
         case 'replace_markers':
-          return (args?.markers ?? []) as T;
+          return (recordArgs.markers ?? []) as T;
         case 'get_bundle_children':
         case 'reorder_bundle_children':
           return [
@@ -113,7 +117,7 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
         case 'create_collection':
           return {
             id: 'col-new',
-            name: String(args?.name ?? '新規'),
+            name: String(recordArgs.name ?? '新規'),
             children: [],
           } as T;
         case 'get_item_links':
@@ -337,6 +341,109 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       'open_in_external_editor',
       'reveal_in_file_manager',
     ]);
+  });
+
+  it('never falls back to MemoryBackend after IPC failure by default (REQ-DUAL-01, REQ-NFR-02)', async () => {
+    const failingInvoke: IpcInvokeFn = async <T>(): Promise<T> => {
+      throw new Error('sqlite write failed');
+    };
+    const backend = new TauriBackend({ invoker: failingInvoke });
+
+    await expect(backend.exportBackup()).rejects.toThrow('sqlite write failed');
+    await expect(backend.saveNote('wc-1', 'draft')).rejects.toThrow('sqlite write failed');
+    await expect(
+      backend.queryItems({ nav: 'all', search: '', sort: 'saved-desc' }),
+    ).rejects.toThrow('sqlite write failed');
+  });
+
+  it('stages original binary bytes as raw IPC and sends only an asset token to ingest_clip (REQ-DATA-01/03)', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === 'stage_ingest_asset') return 'asset-token-1' as T;
+      if (cmd === 'ingest_clip') {
+        return {
+          status: 'created',
+          canonicalUrl: 'file:///local/paper.pdf',
+          item: {
+            id: 'wc-pdf-1',
+            title: 'paper',
+            host: 'local',
+            url: 'file:///local/paper.pdf',
+            format: 'pdf',
+            saved: '2026-12-16',
+            updated: '2026-12-16',
+            collection: '未分類',
+            tags: [],
+            unread: true,
+            fav: false,
+            path: 'clips/2026/12/16/wc-pdf-1/',
+            excerpt: 'PDF',
+            size: '3 B',
+            body: 'PDF の抽出本文',
+          },
+        } as T;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke });
+
+    await backend.ingestClip({
+      title: 'paper',
+      url: 'file:///local/paper.pdf',
+      format: 'pdf',
+      fileName: 'paper.pdf',
+      body: 'PDF の抽出本文',
+      originalFileBytes: new Uint8Array([1, 2, 3]),
+      sizeBytes: 3,
+    });
+
+    expect(calls.map((c) => c.cmd)).toEqual(['stage_ingest_asset', 'ingest_clip']);
+    expect(calls[0]?.args).toBeInstanceOf(Uint8Array);
+    const ingestArgs = calls[1]?.args as { input?: Record<string, unknown> } | undefined;
+    expect(ingestArgs?.input?.assetToken).toBe('asset-token-1');
+    expect(ingestArgs?.input).not.toHaveProperty('originalFileBytes');
+  });
+
+  it('exports Desktop patch through real export_patch IPC instead of empty memory fallback (REQ-DUAL-03a/03b)', async () => {
+    const calls: string[] = [];
+    const patch = {
+      schema: 1,
+      exportedAt: '2026-12-16T00:00:00Z',
+      baseSnapshotAt: '2026-12-15T00:00:00Z',
+      sourceRuntime: 'tauri',
+      items: [
+        {
+          itemId: 'wc-real-1',
+          updatedAt: '2026-12-16T00:00:00Z',
+          fav: true,
+        },
+      ],
+      outOfScope: {
+        newItems: 1,
+        contentItems: 2,
+        removedItems: 0,
+        structureChanges: 3,
+      },
+    } as const;
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string): Promise<T> => {
+      calls.push(cmd);
+      if (cmd === 'export_patch') return patch as T;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke, strictIpc: true });
+
+    const exported = await backend.exportPatch();
+
+    expect(calls).toEqual(['export_patch']);
+    expect(exported.items).toHaveLength(1);
+    expect(exported.items[0]?.itemId).toBe('wc-real-1');
+    expect(exported.outOfScope).toEqual({
+      newItems: 1,
+      contentItems: 2,
+      removedItems: 0,
+      structureChanges: 3,
+    });
   });
 
   it('rejects malformed IPC responses in strictIpc mode instead of silently corrupting state', async () => {
