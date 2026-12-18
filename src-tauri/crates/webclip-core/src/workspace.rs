@@ -2192,6 +2192,30 @@ impl LibraryWorkspace {
             } else {
                 item.path.clone()
             };
+            let stem = Self::annotation_file_stem(&item);
+            let target_is_unsafe = [
+                CompanionAnnotationKind::Note,
+                CompanionAnnotationKind::Quotation,
+            ]
+            .into_iter()
+            .any(|kind| {
+                let target_rel = Self::join_rel_file(&target_rel_dir, &kind.file_name(&stem));
+                let Ok(path) = self.safe_join(&target_rel) else {
+                    return true;
+                };
+                let normalized = Self::normalize_path_components(&path);
+                if self.path_or_parent_is_symlink(&normalized) {
+                    return true;
+                }
+                match fs::symlink_metadata(&normalized) {
+                    Ok(metadata) => !metadata.file_type().is_file(),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                }
+            });
+            if target_is_unsafe {
+                continue;
+            }
             for kind in [
                 CompanionAnnotationKind::Note,
                 CompanionAnnotationKind::Quotation,
@@ -7244,6 +7268,143 @@ mod tests {
         assert!(!LibraryWorkspace::is_generated_clip_item_id(
             "wc-20261031-0142-A9K2"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_keeps_symlinked_promotion_journal_as_evidence_without_blocking_workspace() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside clips");
+        let legacy_id = "wc-20261215-1000";
+        write_catalog_jsonl_atomic(
+            &dir.path().join("catalog.jsonl"),
+            &[CatalogRecord {
+                schema: 1,
+                id: legacy_id.into(),
+                title: "Legacy symlink promotion".into(),
+                url: "https://example.test/legacy-symlink-promotion".into(),
+                host: "example.test".into(),
+                format: ClipFormat::Html,
+                path: String::new(),
+                file_stem: "legacy".into(),
+                saved_at: "2026-12-15T10:00:00Z".into(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                size_bytes: 0,
+                excerpt: String::new(),
+                cover_url: None,
+                cover_path: None,
+                link_only: true,
+                pages: None,
+                duration_sec: None,
+                dimensions: None,
+                children: Vec::new(),
+            }],
+        )
+        .expect("write catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        ws.save_note(legacy_id, "legacy note before promotion")
+            .expect("seed legacy note");
+        std::os::unix::fs::symlink(outside.path().join("clips"), dir.path().join("clips"))
+            .expect("symlink clips outside workspace");
+
+        let mut update = ingest_html_input(
+            "Legacy symlink promotion",
+            "https://example.test/legacy-symlink-promotion",
+            Some("promoted body"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update.link_only = Some(false);
+        let error = ws
+            .ingest_clip(&update, "2026-12-15T10:02:00Z")
+            .expect_err("promotion must refuse to write through the symlinked clips parent");
+        assert!(
+            error.to_string().contains("symlink")
+                || error.to_string().contains("traversal")
+                || error.to_string().contains("unsafe"),
+            "unexpected promotion error: {error}"
+        );
+        let journal_path = ws.promotion_journal_path(legacy_id).expect("journal path");
+        assert!(
+            journal_path.exists(),
+            "the failed promotion must leave its recovery journal"
+        );
+        drop(ws);
+
+        let reopened = LibraryWorkspace::open(dir.path()).expect(
+            "a journal whose target is blocked by a symlinked parent must not brick workspace open",
+        );
+        assert!(
+            journal_path.exists(),
+            "the unrecoverable journal should remain as recovery evidence"
+        );
+        assert_eq!(
+            reopened.get_note(legacy_id).expect("read legacy note"),
+            "legacy note before promotion"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_keeps_journal_with_symlinked_annotation_target_without_blocking_workspace() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside note");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Symlinked Note Target",
+                    "https://example.test/symlinked-note-target",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "note before blocked promotion")
+            .expect("seed note");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let target_dir = dir.path().join(&target_rel);
+        fs::create_dir_all(&target_dir).expect("mkdir target");
+        let outside_note = outside.path().join("note.md");
+        fs::write(&outside_note, "outside").expect("write outside note");
+        std::os::unix::fs::symlink(&outside_note, target_dir.join(format!("{stem}_note.md")))
+            .expect("preplace symlinked note target");
+
+        let mut update = ingest_html_input(
+            "Symlinked Note Target",
+            "https://example.test/symlinked-note-target",
+            Some("promoted body"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update.link_only = Some(false);
+        ws.ingest_clip(&update, "2026-12-15T10:02:00Z")
+            .expect_err("promotion must refuse the preplaced symlinked annotation target");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        assert!(journal_path.exists());
+        drop(ws);
+
+        let reopened = LibraryWorkspace::open(dir.path()).expect(
+            "a journal blocked by a symlinked annotation target must not brick workspace open",
+        );
+        assert!(journal_path.exists());
+        assert_eq!(
+            reopened.get_note(&item_id).expect("read link-only note"),
+            "note before blocked promotion"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_note).expect("outside note remains"),
+            "outside"
+        );
     }
 
     #[cfg(unix)]
