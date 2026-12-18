@@ -234,13 +234,23 @@ export function mergeWebclipPatchInMemory(params: {
       if (!markerOwner.has(marker.id)) markerOwner.set(marker.id, itemId);
     }
   }
-  const collisionFreeMarkerId = (baseId: string): string => {
-    for (let attempt = 1; ; attempt += 1) {
-      const candidate = `${baseId}-rescued-${attempt}`;
-      if (!reservedMarkerIds.has(candidate)) {
-        reservedMarkerIds.add(candidate);
-        return candidate;
-      }
+  const patchOriginalMarkerIds = new Set<string>();
+  for (const change of params.patch.items) {
+    for (const marker of change.markers ?? []) {
+      patchOriginalMarkerIds.add(marker.id);
+    }
+  }
+  const assignedPatchMarkerIds = new Set<string>();
+  const collisionFreeMarkerId = (baseId: string, itemId: string): string => {
+    for (let attempt = 0; ; attempt += 1) {
+      const provenance = `${itemId}\u001f${baseId}\u001f${attempt}`;
+      const candidate = `${baseId}-rescued-${hashTextDeterministic(provenance)}`;
+      if (patchOriginalMarkerIds.has(candidate) || assignedPatchMarkerIds.has(candidate)) continue;
+      const owner = markerOwner.get(candidate);
+      if (owner && owner !== itemId) continue;
+      if (!owner && reservedMarkerIds.has(candidate)) continue;
+      reservedMarkerIds.add(candidate);
+      return candidate;
     }
   };
 
@@ -299,15 +309,21 @@ export function mergeWebclipPatchInMemory(params: {
       const existing = nextMarkers.get(current.id) ?? [];
       const mergedById = new Map<string, Marker>(existing.map((m) => [m.id, m]));
       for (const incoming of change.markers) {
-        const owner = markerOwner.get(incoming.id);
-        const id = owner && owner !== current.id ? collisionFreeMarkerId(incoming.id) : incoming.id;
-        if (!markerOwner.has(id)) markerOwner.set(id, current.id);
-        reservedMarkerIds.add(id);
-        mergedById.set(id, {
+        const normalizedIncoming: Marker = {
           ...incoming,
-          id,
           itemId: current.id,
           color: normalizeMarkerColor(incoming.color),
+        };
+        const owner = markerOwner.get(incoming.id);
+        const canReuseBaseId =
+          !assignedPatchMarkerIds.has(incoming.id) && (!owner || owner === current.id);
+        const id = canReuseBaseId ? incoming.id : collisionFreeMarkerId(incoming.id, current.id);
+        if (!markerOwner.has(id)) markerOwner.set(id, current.id);
+        reservedMarkerIds.add(id);
+        assignedPatchMarkerIds.add(id);
+        mergedById.set(id, {
+          ...normalizedIncoming,
+          id,
         });
       }
       const mergedList = [...mergedById.values()].sort(

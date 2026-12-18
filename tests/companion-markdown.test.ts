@@ -116,6 +116,59 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(parsed[1]?.color).toBe('teal');
   });
 
+  it('keeps thematic breaks inside a fenced code example in an inline note', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      'コード例:',
+      '',
+      '```md',
+      '---',
+      '   > 例',
+      '---',
+      '```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.note).toBe('コード例:\n\n```md\n---\n   > 例\n---\n```');
+    expect(parsed[1]?.id).toBe('next');
+    expect(parsed[1]?.quote).toBe('本物の次の引用');
+  });
+
+  it('keeps thematic breaks inside a list-item fenced code example', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '- ```md',
+      '  ---',
+      '  > 例',
+      '  ---',
+      '  ```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.note).toBe('- ```md\n  ---\n  > 例\n  ---\n  ```');
+    expect(parsed[1]?.id).toBe('next');
+  });
+
   it('treats a four-space-indented thematic line as code inside an inline note', () => {
     const markdown = [
       '# Review_quotation',

@@ -151,6 +151,65 @@ fn file_only_rescue_preserves_thematic_break_and_real_next_quote_after_later_edi
 }
 
 #[test]
+fn file_only_rescue_preserves_fenced_code_example_and_real_next_quote_after_later_edit() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest(&mut ws, false);
+    let stem = item.file_stem.clone().unwrap();
+    drop(ws);
+
+    let markdown = [
+        "# Review_quotation",
+        "",
+        "> 元の引用",
+        "<!-- wc:id=first color=blue order=10 anchor=§1 created=2026-12-15T10:00:00Z manual=1 -->",
+        "",
+        "コード例:",
+        "",
+        "```md",
+        "---",
+        "   > 例",
+        "---",
+        "```",
+        "",
+        "---",
+        "",
+        "> 本物の次の引用",
+        "<!-- wc:id=next color=teal order=20 anchor=§2 created=2026-12-15T10:00:00Z manual=1 -->",
+        "",
+    ]
+    .join("\n");
+    let legacy = dir.path().join("notes").join(&item.id);
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join(format!("{stem}_quotation.md")), markdown).unwrap();
+
+    let ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let markers = ws.get_markers(&item.id).unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(
+        markers[0].note.as_deref(),
+        Some("コード例:\n\n```md\n---\n   > 例\n---\n```")
+    );
+    assert_eq!(markers[1].id, "next");
+    drop(ws);
+
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let mut edited_next = ws.get_markers(&item.id).unwrap()[1].clone();
+    edited_next.note = Some("次の引用メモを編集".into());
+    ws.upsert_marker(&edited_next).unwrap();
+    drop(ws);
+
+    let ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let markers = ws.get_markers(&item.id).unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(
+        markers[0].note.as_deref(),
+        Some("コード例:\n\n```md\n---\n   > 例\n---\n```")
+    );
+    assert_eq!(markers[1].note.as_deref(), Some("次の引用メモを編集"));
+}
+
+#[test]
 fn restored_clip_can_be_found_by_note_rescued_while_trashed() {
     let dir = tempdir().unwrap();
     let mut ws = LibraryWorkspace::open(dir.path()).unwrap();

@@ -871,6 +871,14 @@ impl LibraryWorkspace {
         let mut updated_markers = 0usize;
         let mut updated_notes = 0usize;
         let mut conflicts = Vec::new();
+        let mut reserved_patch_marker_ids: HashSet<String> = patch
+            .items
+            .iter()
+            .filter_map(|change| change.markers.as_ref())
+            .flatten()
+            .map(|marker| marker.id.clone())
+            .collect();
+        let mut assigned_patch_marker_ids = HashSet::new();
 
         for change in &patch.items {
             let Some(current) = self.state.get_item_including_trashed(&change.item_id)? else {
@@ -915,6 +923,14 @@ impl LibraryWorkspace {
                 for inc in incoming_markers {
                     let mut normalized = inc.clone();
                     normalized.item_id = current.id.clone();
+                    normalized.id = self.collision_free_patch_marker_id(
+                        &normalized.id,
+                        &current.id,
+                        &reserved_patch_marker_ids,
+                        &assigned_patch_marker_ids,
+                    )?;
+                    reserved_patch_marker_ids.insert(normalized.id.clone());
+                    assigned_patch_marker_ids.insert(normalized.id.clone());
                     if let Some(slot) = existing.iter_mut().find(|m| m.id == normalized.id) {
                         *slot = normalized;
                     } else {
@@ -1288,6 +1304,36 @@ impl LibraryWorkspace {
         self.preserve_annotation_conflict_copy(target_path, kind, file_stem, bytes, now_iso)
     }
 
+    fn collision_free_patch_marker_id(
+        &self,
+        base_id: &str,
+        item_id: &str,
+        reserved_patch_marker_ids: &HashSet<String>,
+        assigned_patch_marker_ids: &HashSet<String>,
+    ) -> CoreResult<String> {
+        let owner_item_id = self.state.get_marker_item_id(base_id)?;
+        if !assigned_patch_marker_ids.contains(base_id)
+            && (owner_item_id.as_deref() == Some(item_id) || owner_item_id.is_none())
+        {
+            return Ok(base_id.to_owned());
+        }
+
+        for attempt in 0usize.. {
+            let provenance = format!("{item_id}\u{1f}{base_id}\u{1f}{attempt}");
+            let candidate = format!("{base_id}-rescued-{}", hash_text_deterministic(&provenance));
+            if reserved_patch_marker_ids.contains(&candidate)
+                || assigned_patch_marker_ids.contains(&candidate)
+            {
+                continue;
+            }
+            let candidate_owner = self.state.get_marker_item_id(&candidate)?;
+            if candidate_owner.as_deref() == Some(item_id) || candidate_owner.is_none() {
+                return Ok(candidate);
+            }
+        }
+        unreachable!("unbounded marker ID search never exhausts usize")
+    }
+
     fn collision_free_single_marker_id(&self, base_id: &str) -> CoreResult<String> {
         let grouped = self.state.get_all_markers_grouped()?;
         let reserved: HashSet<String> = grouped
@@ -1425,11 +1471,21 @@ impl LibraryWorkspace {
             )));
         }
         let legacy_authoritative = item.path.is_empty() || item.link_only.unwrap_or(false);
-        let target_bytes = if self.is_safe_workspace_regular_file(&target_path) {
+        let mut target_bytes = if self.is_safe_workspace_regular_file(&target_path) {
             Some(fs::read(&target_path)?)
         } else {
             None
         };
+        if kind == CompanionAnnotationKind::Note
+            && let Some(bytes) = target_bytes.as_ref()
+            && std::str::from_utf8(bytes).is_err()
+        {
+            if !bytes.is_empty() {
+                self.preserve_annotation_conflict_copy(&target_path, kind, &stem, bytes, now_iso)?;
+            }
+            fs::remove_file(&target_path)?;
+            target_bytes = None;
+        }
 
         if legacy_files.is_empty() {
             if legacy_authoritative && let Some(stale_bytes) = target_bytes {
@@ -1464,11 +1520,22 @@ impl LibraryWorkspace {
                 unique_files.push(file);
             }
         }
-        let primary = unique_files[0];
+        let mut valid_files: Vec<&LegacyAnnotationFile> = Vec::new();
+        for file in unique_files {
+            if kind == CompanionAnnotationKind::Note && std::str::from_utf8(&file.bytes).is_err() {
+                self.preserve_annotation_conflict(&target_path, kind, &stem, &file.bytes, now_iso)?;
+            } else {
+                valid_files.push(file);
+            }
+        }
+        if valid_files.is_empty() {
+            return Ok(());
+        }
+        let primary = valid_files[0];
         let authoritative = if legacy_authoritative {
             if let Some(existing_bytes) = target_bytes
                 && existing_bytes != primary.bytes
-                && !unique_files.iter().any(|file| file.bytes == existing_bytes)
+                && !valid_files.iter().any(|file| file.bytes == existing_bytes)
             {
                 self.preserve_annotation_conflict_copy(
                     &target_path,
@@ -1494,7 +1561,7 @@ impl LibraryWorkspace {
             primary.bytes.clone()
         };
 
-        for file in unique_files {
+        for file in valid_files {
             if file.bytes != authoritative {
                 self.preserve_annotation_conflict(&target_path, kind, &stem, &file.bytes, now_iso)?;
             }
@@ -5222,6 +5289,429 @@ mod tests {
         assert_eq!(first_markers.len(), 1);
         assert_eq!(first_markers[0].id, "patch-shared-marker");
         assert_eq!(first_markers[0].quote, "first owner quote");
+    }
+
+    #[test]
+    fn apply_patch_marker_id_collision_is_idempotent_without_owner_overwrite() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Idempotent Owner First",
+                    "https://example.test/patch-idempotent-owner-first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Idempotent Owner Second",
+                    "https://example.test/patch-idempotent-owner-second",
+                    Some("second body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest second")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "patch-collision-marker",
+            10.0,
+            "first owner quote",
+            None,
+        );
+        let third = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Idempotent Owner Third",
+                    "https://example.test/patch-idempotent-owner-third",
+                    Some("third body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest third")
+            .item;
+        let provenance = format!("{}\u{1f}patch-collision-marker\u{1f}0", second.id);
+        let pre_existing_collision_id = format!(
+            "patch-collision-marker-rescued-{}",
+            hash_text_deterministic(&provenance)
+        );
+        upsert_test_marker(
+            &mut ws,
+            &third.id,
+            &pre_existing_collision_id,
+            15.0,
+            "pre-existing local quote",
+            None,
+        );
+        let incoming = Marker {
+            id: "patch-collision-marker".into(),
+            item_id: second.id.clone(),
+            child_id: None,
+            order: 20.0,
+            color: MarkerColor::Teal,
+            quote: "incoming patch quote".into(),
+            note: Some("incoming patch note".into()),
+            anchor: "incoming patch quote".into(),
+            created: "2026-12-15T09:40:00Z".into(),
+            manual: Some(true),
+        };
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T10:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T09:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
+            items: vec![WebclipPatchItemChange {
+                item_id: second.id.clone(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                fav: None,
+                unread: None,
+                collection: None,
+                tags_add: None,
+                tags_remove: None,
+                trashed_at: None,
+                markers: Some(vec![incoming]),
+                note: None,
+                base_note_hash: None,
+            }],
+        };
+
+        ws.apply_patch(&patch, "2026-12-15T10:05:00Z")
+            .expect("first patch apply");
+        let first_generated_id = ws
+            .get_markers(&second.id)
+            .expect("second markers after first apply")
+            .into_iter()
+            .find(|marker| marker.quote == "incoming patch quote")
+            .expect("first rescued incoming marker")
+            .id;
+        let mut locally_edited = ws
+            .get_markers(&second.id)
+            .expect("second markers before local edit")
+            .into_iter()
+            .find(|marker| marker.id == first_generated_id)
+            .expect("locally editable rescued marker");
+        locally_edited.quote = "locally edited rescued quote".into();
+        locally_edited.anchor = "locally edited rescued quote".into();
+        ws.upsert_marker(&locally_edited)
+            .expect("edit rescued marker locally");
+        ws.apply_patch(&patch, "2026-12-15T10:06:00Z")
+            .expect("second patch apply");
+
+        let first_markers = ws.get_markers(&first.id).expect("first markers");
+        assert_eq!(first_markers.len(), 1);
+        assert_eq!(first_markers[0].id, "patch-collision-marker");
+        assert_eq!(first_markers[0].quote, "first owner quote");
+        let third_markers = ws.get_markers(&third.id).expect("third markers");
+        assert_eq!(third_markers.len(), 1);
+        assert_eq!(third_markers[0].id, pre_existing_collision_id);
+        assert_eq!(third_markers[0].quote, "pre-existing local quote");
+        let second_markers = ws.get_markers(&second.id).expect("second markers");
+        assert_eq!(second_markers.len(), 1);
+        let incoming_markers: Vec<_> = second_markers
+            .iter()
+            .filter(|marker| marker.quote == "incoming patch quote")
+            .collect();
+        assert_eq!(incoming_markers.len(), 1);
+        assert_eq!(incoming_markers[0].id, first_generated_id);
+        assert_eq!(
+            incoming_markers[0].note.as_deref(),
+            Some("incoming patch note")
+        );
+    }
+
+    #[test]
+    fn apply_patch_reserves_marker_ids_used_later_in_same_patch() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Reserve First",
+                    "https://example.test/patch-reserve-first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Reserve Second",
+                    "https://example.test/patch-reserve-second",
+                    Some("second body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest second")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "patch-shared-marker",
+            10.0,
+            "first owner quote",
+            None,
+        );
+        let provenance = format!("{}\u{1f}patch-shared-marker\u{1f}0", second.id);
+        let reserved_later_id = format!(
+            "patch-shared-marker-rescued-{}",
+            hash_text_deterministic(&provenance)
+        );
+        let colliding = Marker {
+            id: "patch-shared-marker".into(),
+            item_id: second.id.clone(),
+            child_id: None,
+            order: 20.0,
+            color: MarkerColor::Teal,
+            quote: "collision incoming quote".into(),
+            note: None,
+            anchor: "collision incoming quote".into(),
+            created: "2026-12-15T09:40:00Z".into(),
+            manual: Some(true),
+        };
+        let legitimate_later = Marker {
+            id: reserved_later_id.clone(),
+            item_id: second.id.clone(),
+            child_id: None,
+            order: 30.0,
+            color: MarkerColor::Purple,
+            quote: "legitimate later quote".into(),
+            note: None,
+            anchor: "legitimate later quote".into(),
+            created: "2026-12-15T09:45:00Z".into(),
+            manual: Some(true),
+        };
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T10:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T09:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
+            items: vec![WebclipPatchItemChange {
+                item_id: second.id.clone(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                fav: None,
+                unread: None,
+                collection: None,
+                tags_add: None,
+                tags_remove: None,
+                trashed_at: None,
+                markers: Some(vec![colliding, legitimate_later]),
+                note: None,
+                base_note_hash: None,
+            }],
+        };
+
+        ws.apply_patch(&patch, "2026-12-15T10:05:00Z")
+            .expect("first patch apply");
+        let assert_both_quotes = |ws: &LibraryWorkspace| {
+            let second_markers = ws.get_markers(&second.id).expect("second markers");
+            assert_eq!(second_markers.len(), 2);
+            assert!(
+                second_markers
+                    .iter()
+                    .any(|marker| marker.quote == "collision incoming quote")
+            );
+            assert!(
+                second_markers
+                    .iter()
+                    .any(|marker| marker.id == reserved_later_id
+                        && marker.quote == "legitimate later quote")
+            );
+        };
+        assert_both_quotes(&ws);
+        ws.apply_patch(&patch, "2026-12-15T10:06:00Z")
+            .expect("second patch apply");
+        assert_both_quotes(&ws);
+        let first_markers = ws.get_markers(&first.id).expect("first markers");
+        assert_eq!(first_markers.len(), 1);
+        assert_eq!(first_markers[0].quote, "first owner quote");
+    }
+
+    #[test]
+    fn apply_patch_preserves_duplicate_incoming_marker_ids_without_overwrite() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
+
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Duplicate Target",
+                    "https://example.test/patch-duplicate-target",
+                    Some("target body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest target")
+            .item;
+        let duplicate_marker = |order: f64, quote: &str| Marker {
+            id: "patch-duplicate-marker".into(),
+            item_id: second.id.clone(),
+            child_id: None,
+            order,
+            color: MarkerColor::Teal,
+            quote: quote.into(),
+            note: None,
+            anchor: quote.into(),
+            created: "2026-12-15T09:40:00Z".into(),
+            manual: Some(true),
+        };
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T10:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T09:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
+            items: vec![WebclipPatchItemChange {
+                item_id: second.id.clone(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                fav: None,
+                unread: None,
+                collection: None,
+                tags_add: None,
+                tags_remove: None,
+                trashed_at: None,
+                markers: Some(vec![
+                    duplicate_marker(20.0, "first duplicate incoming quote"),
+                    duplicate_marker(30.0, "second duplicate incoming quote"),
+                ]),
+                note: None,
+                base_note_hash: None,
+            }],
+        };
+
+        ws.apply_patch(&patch, "2026-12-15T10:05:00Z")
+            .expect("first patch apply");
+        let assert_both_duplicates = |ws: &LibraryWorkspace| {
+            let markers = ws.get_markers(&second.id).expect("second markers");
+            let incoming: Vec<_> = markers
+                .iter()
+                .filter(|marker| marker.quote.contains("duplicate incoming quote"))
+                .collect();
+            assert_eq!(incoming.len(), 2);
+            assert_ne!(incoming[0].id, incoming[1].id);
+            assert!(
+                incoming
+                    .iter()
+                    .any(|marker| marker.quote == "first duplicate incoming quote")
+            );
+            assert!(
+                incoming
+                    .iter()
+                    .any(|marker| marker.quote == "second duplicate incoming quote")
+            );
+        };
+        assert_both_duplicates(&ws);
+        ws.apply_patch(&patch, "2026-12-15T10:06:00Z")
+            .expect("second patch apply");
+        assert_both_duplicates(&ws);
+    }
+
+    #[test]
+    fn invalid_utf8_legacy_note_is_conflict_preserved_without_blocking_workspace_open() {
+        let dir = tempdir().expect("tempdir");
+        let (invalid_item, valid_item) = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let invalid = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Invalid Utf8 Note",
+                        "https://example.test/invalid-utf8-note",
+                        Some("invalid item body"),
+                        false,
+                        DuplicatePolicy::CreateNew,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("ingest invalid-note item")
+                .item;
+            let valid = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Valid Neighbor Note",
+                        "https://example.test/valid-neighbor-note",
+                        Some("valid item body"),
+                        false,
+                        DuplicatePolicy::CreateNew,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("ingest valid-note item")
+                .item;
+            (invalid, valid)
+        };
+        let invalid_stem = invalid_item.file_stem.clone().expect("invalid stem");
+        let valid_stem = valid_item.file_stem.clone().expect("valid stem");
+        let invalid_bytes = vec![0xff, 0xfe, b'n', b'o', b't', b'e', 0x80];
+        let invalid_legacy_dir = dir.path().join("notes").join(&invalid_item.id);
+        fs::create_dir_all(&invalid_legacy_dir).expect("mkdir invalid legacy notes");
+        let invalid_legacy_path = invalid_legacy_dir.join(format!("{invalid_stem}_note.md"));
+        fs::write(&invalid_legacy_path, &invalid_bytes).expect("write invalid utf8 note");
+        let valid_legacy_dir = dir.path().join("notes").join(&valid_item.id);
+        fs::create_dir_all(&valid_legacy_dir).expect("mkdir valid legacy notes");
+        fs::write(
+            valid_legacy_dir.join(format!("{valid_stem}_note.md")),
+            "valid rescued neighbor note",
+        )
+        .expect("write valid utf8 note");
+
+        let ws = LibraryWorkspace::open(dir.path())
+            .expect("invalid utf8 note must not block workspace open");
+        assert_eq!(
+            ws.get_note(&valid_item.id).expect("valid rescued note"),
+            "valid rescued neighbor note"
+        );
+        assert_eq!(
+            ws.get_note(&invalid_item.id)
+                .expect("invalid note is not active text"),
+            ""
+        );
+        let clip_dir = dir.path().join(&invalid_item.path);
+        let preserved = fs::read_dir(&clip_dir)
+            .expect("read invalid clip dir")
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                name.contains("conflict-promotion")
+                    .then(|| fs::read(entry.path()).ok())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            preserved
+                .iter()
+                .any(|bytes| bytes.as_slice() == invalid_bytes.as_slice()),
+            "invalid legacy bytes must be preserved byte-for-byte as a conflict copy"
+        );
+        assert!(
+            !invalid_legacy_path.exists(),
+            "verified malformed legacy bytes may leave the legacy scan path after preservation"
+        );
     }
 
     #[test]

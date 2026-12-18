@@ -213,17 +213,90 @@ fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
     true
 }
 
+fn strip_list_marker_prefixes(mut rest: &str) -> &str {
+    loop {
+        let before = rest;
+        for marker in ["- ", "+ ", "* "] {
+            if let Some(stripped) = rest.strip_prefix(marker) {
+                rest = stripped;
+                break;
+            }
+        }
+        if rest.len() != before.len() {
+            continue;
+        }
+        let digit_len = rest
+            .bytes()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if (1..=9).contains(&digit_len) {
+            let after_digits = &rest[digit_len..];
+            if let Some(stripped) = after_digits
+                .strip_prefix(". ")
+                .or_else(|| after_digits.strip_prefix(") "))
+            {
+                rest = stripped;
+            }
+        }
+        if rest.len() == before.len() {
+            break;
+        }
+    }
+    rest
+}
+
+fn update_code_fence_state(line: &str, state: &mut Option<(u8, usize)>) {
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return;
+    }
+    let container_stripped = strip_list_marker_prefixes(&line[leading_spaces..]);
+    let nested_spaces = container_stripped
+        .bytes()
+        .take_while(|byte| *byte == b' ')
+        .count();
+    if nested_spaces > 3 {
+        return;
+    }
+    let bytes = &container_stripped.as_bytes()[nested_spaces..];
+    let Some(marker) = bytes.first().copied() else {
+        return;
+    };
+    if marker != b'`' && marker != b'~' {
+        return;
+    }
+    let fence_len = bytes.iter().take_while(|byte| **byte == marker).count();
+    if fence_len < 3 {
+        return;
+    }
+    match state {
+        Some((active_marker, required_len))
+            if *active_marker == marker && fence_len >= *required_len =>
+        {
+            *state = None;
+        }
+        Some(_) => {}
+        None => *state = Some((marker, fence_len)),
+    }
+}
+
 fn split_quotation_blocks(body: &str) -> Vec<String> {
     let lines: Vec<&str> = body.split('\n').collect();
     let mut blocks = Vec::new();
     let mut current = Vec::new();
+    let mut code_fence = None;
     for (index, line) in lines.iter().enumerate() {
-        if is_thematic_break(line) && thematic_break_introduces_quote(&lines, index) {
+        let in_code_fence = code_fence.is_some();
+        if !in_code_fence
+            && is_thematic_break(line)
+            && thematic_break_introduces_quote(&lines, index)
+        {
             blocks.push(current.join("\n"));
             current.clear();
         } else {
             current.push(*line);
         }
+        update_code_fence_state(line, &mut code_fence);
     }
     blocks.push(current.join("\n"));
     blocks
@@ -430,6 +503,31 @@ mod tests {
         assert_eq!(parsed[1].id, "indented");
         assert_eq!(parsed[1].quote, "字下げ外部引用\n続き");
         assert_eq!(parsed[1].color, MarkerColor::Teal);
+    }
+
+    #[test]
+    fn fenced_code_example_thematic_breaks_stay_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\nコード例:\n\n```md\n---\n   > 例\n---\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("コード例:\n\n```md\n---\n   > 例\n---\n```")
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn list_item_fenced_code_example_thematic_breaks_stay_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n- ```md\n  ---\n  > 例\n  ---\n  ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("- ```md\n  ---\n  > 例\n  ---\n  ```")
+        );
+        assert_eq!(parsed[1].id, "next");
     }
 
     #[test]

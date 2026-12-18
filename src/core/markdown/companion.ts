@@ -87,18 +87,57 @@ function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: numb
   return true;
 }
 
+function stripListMarkerPrefixes(input: string): string {
+  let rest = input;
+  for (;;) {
+    const before = rest;
+    for (const marker of ['- ', '+ ', '* ']) {
+      if (rest.startsWith(marker)) {
+        rest = rest.slice(marker.length);
+        break;
+      }
+    }
+    if (rest !== before) continue;
+    const ordered = rest.match(/^\d{1,9}[.)] /);
+    if (ordered) rest = rest.slice(ordered[0].length);
+    if (rest === before) return rest;
+  }
+}
+
+function updateCodeFenceState(
+  line: string,
+  state: { marker: '`' | '~'; length: number } | null,
+): { marker: '`' | '~'; length: number } | null {
+  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  if (leadingSpaces > 3) return state;
+  const containerStripped = stripListMarkerPrefixes(line.slice(leadingSpaces));
+  const nestedSpaces = containerStripped.match(/^ */)?.[0].length ?? 0;
+  if (nestedSpaces > 3) return state;
+  const rest = containerStripped.slice(nestedSpaces);
+  const marker = rest[0];
+  if (marker !== '`' && marker !== '~') return state;
+  let fenceLength = 0;
+  while (rest[fenceLength] === marker) fenceLength += 1;
+  if (fenceLength < 3) return state;
+  if (!state) return { marker, length: fenceLength };
+  if (state.marker === marker && fenceLength >= state.length) return null;
+  return state;
+}
+
 function splitQuotationBlocks(body: string): string[] {
   const lines = body.split('\n');
   const blocks: string[] = [];
   let current: string[] = [];
+  let codeFence: { marker: '`' | '~'; length: number } | null = null;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? '';
-    if (isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
+    if (!codeFence && isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
       blocks.push(current.join('\n'));
       current = [];
     } else {
       current.push(line);
     }
+    codeFence = updateCodeFenceState(line, codeFence);
   }
   blocks.push(current.join('\n'));
   return blocks;
