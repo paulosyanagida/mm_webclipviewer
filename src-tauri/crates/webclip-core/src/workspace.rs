@@ -620,6 +620,14 @@ impl LibraryWorkspace {
 
     fn promotion_journal_target_belongs_to_item(target_rel: &str, item_id: &str) -> bool {
         let normalized = target_rel.trim_end_matches('/');
+        let rel_path = Path::new(normalized);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+        {
+            return false;
+        }
         if !normalized.starts_with("clips/") {
             return false;
         }
@@ -1280,6 +1288,33 @@ impl LibraryWorkspace {
         Ok(())
     }
 
+    /// Clears quotation marker state when an authoritative legacy quotation disappeared after it
+    /// had already been staged. The removed state is first preserved as a conflict copy so
+    /// state-only or divergent marker data remains recoverable, while a later marker write cannot
+    /// regenerate the file that the user deleted before projection.
+    fn clear_deleted_authoritative_quotation_markers(
+        &mut self,
+        item: &ClipItem,
+        target_path: &Path,
+        file_stem: &str,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        let existing = self.state.get_markers(&item.id)?;
+        if existing.is_empty() {
+            return Ok(());
+        }
+        let serialized = serialize_quotation_markdown(&item.title, &existing);
+        self.preserve_annotation_conflict(
+            target_path,
+            CompanionAnnotationKind::Quotation,
+            file_stem,
+            serialized.as_bytes(),
+            now_iso,
+        )?;
+        self.state.replace_markers(&item.id, &[])?;
+        Ok(())
+    }
+
     /// Copies link-only annotations into the promoted clip directory without deleting legacy files.
     /// Every write is read back byte-for-byte; differing pre-existing content is preserved as a
     /// conflict copy instead of being overwritten (REQ-DATA-03 / REQ-INGEST-02).
@@ -1320,6 +1355,14 @@ impl LibraryWorkspace {
                     )?;
                 }
                 fs::remove_file(&target_path)?;
+                if kind == CompanionAnnotationKind::Quotation {
+                    self.clear_deleted_authoritative_quotation_markers(
+                        item,
+                        &target_path,
+                        &stem,
+                        now_iso,
+                    )?;
+                }
             }
             return Ok(());
         }
@@ -1580,6 +1623,26 @@ impl LibraryWorkspace {
         Ok(verified)
     }
 
+    /// Re-reads authoritative legacy annotations immediately before catalog/state projection.
+    /// This narrows the external-editor race after the first staging pass: deletion removes the
+    /// staged active copy, and a newer edit replaces it while preserving displaced bytes as
+    /// conflict copies. Filesystem ordering cannot make that race perfectly atomic, but the final
+    /// pre-projection observation must not be the stale first snapshot.
+    fn refresh_link_only_promotion_staging(
+        &mut self,
+        item: &ClipItem,
+        journal: &LinkOnlyPromotionJournal,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        for kind in [
+            CompanionAnnotationKind::Note,
+            CompanionAnnotationKind::Quotation,
+        ] {
+            self.stage_annotation_files_for_promotion(item, &journal.target_path, kind, now_iso)?;
+        }
+        Ok(())
+    }
+
     /// Records that the catalog write and `state.db` projection for this promotion have both
     /// succeeded. Cleanup is keyed to this explicit boundary rather than to file copying alone.
     fn record_link_only_promotion_projected(
@@ -1647,7 +1710,9 @@ impl LibraryWorkspace {
             {
                 continue;
             }
-            let raw = fs::read_to_string(entry.path())?;
+            let Ok(raw) = fs::read_to_string(entry.path()) else {
+                continue;
+            };
             let Ok(journal) = serde_json::from_str::<LinkOnlyPromotionJournal>(&raw) else {
                 continue;
             };
@@ -1658,6 +1723,12 @@ impl LibraryWorkspace {
                 continue;
             };
             let target_rel_dir = if item.path.is_empty() {
+                if !Self::promotion_journal_target_belongs_to_item(
+                    &journal.target_path,
+                    &journal.item_id,
+                ) {
+                    continue;
+                }
                 journal.target_path.clone()
             } else {
                 item.path.clone()
@@ -1910,6 +1981,9 @@ impl LibraryWorkspace {
                     rec.updated_at = now_iso.to_string();
                     rec.path = next_path;
                     rec.link_only = next_link_only;
+                    if let Some(ref journal) = promotion_journal {
+                        self.refresh_link_only_promotion_staging(&existing, journal, now_iso)?;
+                    }
                     self.upsert_catalog_record_and_project(rec)?;
                     if let Some(ref journal) = promotion_journal {
                         let projected_journal =
@@ -4784,6 +4858,228 @@ mod tests {
             "a note deleted while the item was still link-only must not be resurrected"
         );
         assert_eq!(ws.get_note(&item_id).expect("active note"), "");
+    }
+
+    #[test]
+    fn authoritative_legacy_delete_before_projection_removes_staged_target_copy() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Legacy Delete Race",
+                    "https://example.test/legacy-delete-race",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item = created.item.clone();
+        let item_id = item.id.clone();
+        let stem = item
+            .file_stem
+            .clone()
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "note deleted before projection")
+            .expect("write legacy note");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let journal = ws
+            .begin_link_only_promotion(&item, &target_rel, "2026-12-15T10:01:00Z")
+            .expect("stage promotion");
+        let target_note = dir
+            .path()
+            .join(&journal.target_path)
+            .join(format!("{stem}_note.md"));
+        assert!(target_note.exists(), "initial staging copied the note");
+
+        fs::remove_file(dir.path().join(format!("notes/{item_id}/{stem}_note.md")))
+            .expect("delete authoritative legacy note");
+        ws.refresh_link_only_promotion_staging(&item, &journal, "2026-12-15T10:01:30Z")
+            .expect("refresh authoritative staging");
+
+        assert!(
+            !target_note.exists(),
+            "a legacy note deleted before projection must not be resurrected as the active note"
+        );
+    }
+
+    #[test]
+    fn authoritative_quotation_delete_before_projection_clears_adopted_marker_state() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Legacy Quotation Delete Race",
+                    "https://example.test/legacy-quotation-delete-race",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item = created.item.clone();
+        let item_id = item.id.clone();
+        let stem = item
+            .file_stem
+            .clone()
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.upsert_marker(&Marker {
+            id: "mk-delete-race".into(),
+            item_id: item_id.clone(),
+            child_id: None,
+            order: 10.0,
+            color: MarkerColor::Yellow,
+            quote: "quotation deleted before projection".into(),
+            note: None,
+            anchor: String::new(),
+            created: "2026-12-15T10:00:30Z".into(),
+            manual: None,
+        })
+        .expect("write legacy quotation");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let journal = ws
+            .begin_link_only_promotion(&item, &target_rel, "2026-12-15T10:01:00Z")
+            .expect("stage promotion");
+        let target_quotation = dir
+            .path()
+            .join(&journal.target_path)
+            .join(format!("{stem}_quotation.md"));
+        assert!(
+            target_quotation.exists(),
+            "initial staging copied the quotation"
+        );
+        assert_eq!(ws.get_markers(&item_id).expect("markers").len(), 1);
+
+        fs::remove_file(
+            dir.path()
+                .join(format!("notes/{item_id}/{stem}_quotation.md")),
+        )
+        .expect("delete authoritative legacy quotation");
+        ws.refresh_link_only_promotion_staging(&item, &journal, "2026-12-15T10:01:30Z")
+            .expect("refresh authoritative staging");
+
+        assert!(
+            !target_quotation.exists(),
+            "a legacy quotation deleted before projection must not remain active"
+        );
+        assert!(
+            ws.get_markers(&item_id).expect("markers").is_empty(),
+            "adopted marker state must not regenerate a quotation deleted before projection"
+        );
+    }
+
+    #[test]
+    fn resume_rejects_journaled_target_that_does_not_belong_to_item() {
+        let dir = tempdir().expect("tempdir");
+        let (item_id, stem) = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let created = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Mismatched Journal Target",
+                        "https://example.test/mismatched-journal-target",
+                        None,
+                        true,
+                        DuplicatePolicy::Detect,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("create link-only");
+            let item_id = created.item.id.clone();
+            let stem = created
+                .item
+                .file_stem
+                .clone()
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| item_id.clone());
+            ws.save_note(&item_id, "legacy note must stay local")
+                .expect("write legacy note");
+            (item_id, stem)
+        };
+        let wrong_target = "clips/2026/12/15/wc-other-item-shared/";
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.clone(),
+            target_path: wrong_target.into(),
+            file_stem: stem.clone(),
+            note_target: format!("{wrong_target}{stem}_note.md"),
+            quotation_target: format!("{wrong_target}{stem}_quotation.md"),
+            legacy_note_paths: vec![format!("notes/{item_id}/{stem}_note.md")],
+            legacy_quotation_paths: vec![],
+            status: "started".into(),
+            created_at: "2026-12-15T10:02:00Z".into(),
+            updated_at: "2026-12-15T10:02:00Z".into(),
+        };
+        let journal_path = dir
+            .path()
+            .join(".webclip-migrations/link-only-promotion")
+            .join(format!("{item_id}.json"));
+        fs::create_dir_all(journal_path.parent().expect("journal parent"))
+            .expect("mkdir journal parent");
+        fs::write(
+            &journal_path,
+            serde_json::to_string_pretty(&journal).expect("serialize journal"),
+        )
+        .expect("write journal");
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            !dir.path().join(wrong_target).exists(),
+            "a mismatched journal must not write annotations into another item directory"
+        );
+        assert!(journal_path.exists(), "invalid journal remains as evidence");
+        assert!(
+            dir.path()
+                .join(format!("notes/{item_id}/{stem}_note.md"))
+                .exists(),
+            "legacy note remains in place for recovery"
+        );
+    }
+
+    #[test]
+    fn malformed_promotion_journal_does_not_block_workspace_open() {
+        let dir = tempdir().expect("tempdir");
+        let item_id = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let created = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Malformed Journal Open",
+                        "https://example.test/malformed-journal-open",
+                        None,
+                        true,
+                        DuplicatePolicy::Detect,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("create link-only");
+            created.item.id.clone()
+        };
+        let journal_path = dir
+            .path()
+            .join(".webclip-migrations/link-only-promotion")
+            .join(format!("{item_id}.json"));
+        fs::create_dir_all(journal_path.parent().expect("journal parent"))
+            .expect("mkdir journal parent");
+        fs::write(&journal_path, [0xff, 0xfe, 0x00]).expect("write non-utf8 journal");
+
+        let ws = LibraryWorkspace::open(dir.path()).expect("malformed journal must not block open");
+        assert!(
+            ws.state()
+                .get_item_including_trashed(&item_id)
+                .expect("load item")
+                .is_some()
+        );
+        assert!(
+            journal_path.exists(),
+            "the unrecoverable journal is left as recovery evidence"
+        );
     }
 
     #[test]
