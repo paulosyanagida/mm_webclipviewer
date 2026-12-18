@@ -380,6 +380,79 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     expect(reapplied.filter((marker) => marker.quote === 'incoming patch quote')).toHaveLength(1);
   });
 
+  it('reuses the prior rescued patch marker after the original owner is deleted', async () => {
+    const backend = emptyBackend();
+    const ownerId = (
+      await ingestPatchItem(
+        backend,
+        'Patch Reapply Owner',
+        'https://example.test/patch-reapply-owner',
+      )
+    ).id;
+    const targetId = (
+      await ingestPatchItem(
+        backend,
+        'Patch Reapply Target',
+        'https://example.test/patch-reapply-target',
+      )
+    ).id;
+    await backend.upsertMarker({
+      id: 'patch-reapply-marker',
+      itemId: ownerId,
+      order: 10,
+      color: 'blue',
+      quote: 'original owner quote',
+      anchor: 'original owner quote',
+      created: '2026-12-15T09:30:00Z',
+    });
+    const patch = {
+      schema: 1 as const,
+      exportedAt: '2026-12-15T10:00:00Z',
+      baseSnapshotAt: '2026-12-15T09:00:00Z',
+      sourceRuntime: 'singlehtml-memory' as const,
+      items: [
+        {
+          itemId: targetId,
+          updatedAt: '2026-12-15T10:00:00Z',
+          markers: [
+            {
+              id: 'patch-reapply-marker',
+              itemId: targetId,
+              order: 20,
+              color: 'teal' as const,
+              quote: 'reapplied rescued quote',
+              note: 'reapplied rescued note',
+              anchor: 'reapplied rescued quote',
+              created: '2026-12-15T09:40:00Z',
+              manual: true,
+            },
+          ],
+        },
+      ],
+    };
+
+    await backend.applyPatch(patch);
+    const firstApplied = await backend.getMarkers(targetId);
+    expect(firstApplied).toHaveLength(1);
+    const rescuedId = firstApplied[0]?.id;
+    expect(rescuedId).toBeDefined();
+    expect(rescuedId).not.toBe('patch-reapply-marker');
+    expect(firstApplied[0]?.quote).toBe('reapplied rescued quote');
+    expect(firstApplied[0]?.note).toBe('reapplied rescued note');
+
+    await backend.deleteMarker(ownerId, 'patch-reapply-marker');
+    await backend.applyPatch(patch);
+
+    const reapplied = await backend.getMarkers(targetId);
+    expect(reapplied).toHaveLength(1);
+    expect(reapplied[0]?.id).toBe(rescuedId);
+    expect(reapplied.filter((marker) => marker.quote === 'reapplied rescued quote')).toHaveLength(
+      1,
+    );
+    expect(reapplied.filter((marker) => marker.note === 'reapplied rescued note')).toHaveLength(1);
+    expect(await backend.getMarkers(ownerId)).toHaveLength(0);
+  });
+
   it('reserves marker IDs that legitimately appear later in the same patch', async () => {
     const backend = emptyBackend();
     const firstId = (

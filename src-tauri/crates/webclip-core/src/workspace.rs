@@ -1420,8 +1420,7 @@ impl LibraryWorkspace {
         assigned_patch_marker_ids: &HashSet<String>,
     ) -> CoreResult<String> {
         let owner_item_id = self.state.get_marker_item_id(base_id)?;
-        if !assigned_patch_marker_ids.contains(base_id)
-            && (owner_item_id.as_deref() == Some(item_id) || owner_item_id.is_none())
+        if !assigned_patch_marker_ids.contains(base_id) && owner_item_id.as_deref() == Some(item_id)
         {
             return Ok(base_id.to_owned());
         }
@@ -1441,6 +1440,9 @@ impl LibraryWorkspace {
         prior_rescues.sort_by_key(|(attempt, _)| *attempt);
         if let Some((_, id)) = prior_rescues.first() {
             return Ok((*id).to_owned());
+        }
+        if !assigned_patch_marker_ids.contains(base_id) && owner_item_id.is_none() {
+            return Ok(base_id.to_owned());
         }
 
         for attempt in 0usize.. {
@@ -5839,6 +5841,116 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn apply_patch_reuses_prior_rescued_marker_after_original_owner_is_deleted() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
+
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Reapply Owner",
+                    "https://example.test/patch-reapply-owner",
+                    Some("owner body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest owner")
+            .item;
+        let target = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Reapply Target",
+                    "https://example.test/patch-reapply-target",
+                    Some("target body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest target")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "patch-reapply-marker",
+            10.0,
+            "original owner quote",
+            None,
+        );
+        let incoming = Marker {
+            id: "patch-reapply-marker".into(),
+            item_id: target.id.clone(),
+            child_id: None,
+            order: 20.0,
+            color: MarkerColor::Teal,
+            quote: "reapplied rescued quote".into(),
+            note: Some("reapplied rescued note".into()),
+            anchor: "reapplied rescued quote".into(),
+            created: "2026-12-15T09:40:00Z".into(),
+            manual: Some(true),
+        };
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T10:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T09:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
+            items: vec![WebclipPatchItemChange {
+                item_id: target.id.clone(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                fav: None,
+                unread: None,
+                collection: None,
+                tags_add: None,
+                tags_remove: None,
+                trashed_at: None,
+                markers: Some(vec![incoming]),
+                note: None,
+                base_note_hash: None,
+            }],
+        };
+
+        ws.apply_patch(&patch, "2026-12-15T10:05:00Z")
+            .expect("first patch apply");
+        let first_applied = ws.get_markers(&target.id).expect("first applied markers");
+        assert_eq!(first_applied.len(), 1);
+        let rescued_id = first_applied[0].id.clone();
+        assert_ne!(rescued_id, "patch-reapply-marker");
+        assert_eq!(first_applied[0].quote, "reapplied rescued quote");
+        assert_eq!(
+            first_applied[0].note.as_deref(),
+            Some("reapplied rescued note")
+        );
+
+        ws.delete_marker(&first.id, "patch-reapply-marker")
+            .expect("delete original owner marker");
+        ws.apply_patch(&patch, "2026-12-15T10:06:00Z")
+            .expect("reapply after original owner deletion");
+
+        let reapplied = ws.get_markers(&target.id).expect("reapplied markers");
+        assert_eq!(reapplied.len(), 1);
+        assert_eq!(reapplied[0].id, rescued_id);
+        assert_eq!(
+            reapplied
+                .iter()
+                .filter(|marker| marker.quote == "reapplied rescued quote")
+                .count(),
+            1
+        );
+        assert_eq!(
+            reapplied
+                .iter()
+                .filter(|marker| marker.note.as_deref() == Some("reapplied rescued note"))
+                .count(),
+            1
+        );
+        assert!(ws.get_markers(&first.id).expect("owner markers").is_empty());
     }
 
     #[test]

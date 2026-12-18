@@ -291,6 +291,7 @@ export function mergeWebclipPatchInMemory(params: {
       .sort((a, b) => a.attempt - b.attempt);
     const priorRescue = priorRescues[0];
     if (priorRescue) return priorRescue.id;
+    if (!assignedPatchMarkerIds.has(baseId) && !markerOwner.has(baseId)) return baseId;
 
     for (let attempt = 0; ; attempt += 1) {
       const candidate = buildPatchRescueMarkerId(itemId, baseId, created, attempt);
@@ -364,9 +365,9 @@ export function mergeWebclipPatchInMemory(params: {
           color: normalizeMarkerColor(incoming.color),
         };
         const owner = markerOwner.get(incoming.id);
-        const canReuseBaseId =
-          !assignedPatchMarkerIds.has(incoming.id) && (!owner || owner === current.id);
-        const id = canReuseBaseId
+        const canReuseOwnedBaseId =
+          !assignedPatchMarkerIds.has(incoming.id) && owner === current.id;
+        const id = canReuseOwnedBaseId
           ? incoming.id
           : collisionFreeMarkerId(incoming.id, current.id, incoming.created, [
               ...mergedById.values(),
