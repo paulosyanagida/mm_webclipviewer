@@ -16,6 +16,9 @@ describe('Phase 2B: .webclip-patch.json deterministic hashing & non-destructive 
     );
     expect(hashTextDeterministic('日本語メモのテスト')).toMatch(/^[0-9a-f]{16}$/);
     expect(hashTextDeterministic('a')).not.toBe(hashTextDeterministic('b'));
+    expect(hashTextDeterministic('wc-target\u001fpatch-shared-marker\u001f0')).toBe(
+      '95b6a10130b7d1ea',
+    );
   });
 
   it('rejects invalid JSON and malformed patch payloads with descriptive errors', () => {

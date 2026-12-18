@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::model::{
     AppSettings, BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, ItemLinkRef,
@@ -516,8 +516,35 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn get_marker_item_id(&self, marker_id: &str) -> CoreResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT item_id FROM markers WHERE id = ?1",
+                params![marker_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn upsert_marker(&mut self, marker: &Marker) -> CoreResult<()> {
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(owner_item_id) = tx
+            .query_row(
+                "SELECT item_id FROM markers WHERE id = ?1",
+                params![marker.id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            && owner_item_id != marker.item_id
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "marker ID {} is already owned by item {owner_item_id}",
+                marker.id
+            )));
+        }
         tx.execute(
             "
             INSERT INTO markers (
@@ -1148,6 +1175,22 @@ impl StateStore {
         Ok(Some(item))
     }
 
+    /// Returns true when another persisted item ID is hyphen-adjacent to `item_id` in either
+    /// direction. Clip directory leaves encode the owning item ID as a prefix, so such adjacency
+    /// makes journal-only ownership validation ambiguous and must fail closed.
+    pub fn has_item_id_prefix_conflict(&self, item_id: &str) -> CoreResult<bool> {
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM items
+                WHERE substr(?1, 1, length(id) + 1) = (id || '-')
+                   OR substr(id, 1, length(?1) + 1) = (?1 || '-')
+            )",
+            params![item_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn get_item_including_trashed(&self, id: &str) -> CoreResult<Option<ClipItem>> {
         let row = self
             .conn
@@ -1621,6 +1664,23 @@ mod tests {
     use crate::model::CatalogBundleChild;
     use tempfile::tempdir;
 
+    static FIRST_WRITER_BLOCKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static SECOND_WRITER_BLOCKED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    fn first_writer_busy(count: i32) -> bool {
+        FIRST_WRITER_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        count < 5_000
+    }
+
+    fn second_writer_busy(count: i32) -> bool {
+        SECOND_WRITER_BLOCKED.store(true, std::sync::atomic::Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        count < 5_000
+    }
+
     fn sample_catalog_record(id: &str) -> CatalogRecord {
         CatalogRecord {
             schema: 1,
@@ -1777,6 +1837,105 @@ mod tests {
         assert_eq!(
             normalize_canonical_url("https://example.com?x=A/bC"),
             "https://example.com?x=A/bC"
+        );
+    }
+
+    #[test]
+    fn concurrent_upsert_same_marker_id_preserves_owner_and_content() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let first = sample_catalog_record("wc-race-first");
+        let second = sample_catalog_record("wc-race-second");
+        let mut lock_holder = StateStore::open_file(&db_path).expect("open lock holder");
+        lock_holder
+            .project_catalog(&[first.clone(), second.clone()])
+            .expect("project race items");
+        let mut first_store = StateStore::open_file(&db_path).expect("open first connection");
+        let mut second_store = StateStore::open_file(&db_path).expect("open second connection");
+        FIRST_WRITER_BLOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
+        SECOND_WRITER_BLOCKED.store(false, std::sync::atomic::Ordering::SeqCst);
+        first_store
+            .connection()
+            .busy_handler(Some(first_writer_busy))
+            .expect("set first busy handler");
+        second_store
+            .connection()
+            .busy_handler(Some(second_writer_busy))
+            .expect("set second busy handler");
+
+        lock_holder
+            .connection()
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold database write lock");
+        let marker_for = |item_id: &str, quote: &str| Marker {
+            id: "shared-race-marker".into(),
+            item_id: item_id.into(),
+            child_id: None,
+            order: 10.0,
+            color: MarkerColor::Blue,
+            quote: quote.into(),
+            note: None,
+            anchor: quote.into(),
+            created: "2026-12-15T10:00:00Z".into(),
+            manual: Some(true),
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(3));
+        let first_barrier = barrier.clone();
+        let first_id = first.id.clone();
+        let first_handle = std::thread::spawn(move || {
+            first_barrier.wait();
+            first_store.upsert_marker(&marker_for(&first_id, "first owner quote"))
+        });
+        let second_barrier = barrier.clone();
+        let second_id = second.id.clone();
+        let second_handle = std::thread::spawn(move || {
+            second_barrier.wait();
+            second_store.upsert_marker(&marker_for(&second_id, "second owner quote"))
+        });
+        barrier.wait();
+        let wait_started = std::time::Instant::now();
+        while !(FIRST_WRITER_BLOCKED.load(std::sync::atomic::Ordering::SeqCst)
+            && SECOND_WRITER_BLOCKED.load(std::sync::atomic::Ordering::SeqCst))
+        {
+            assert!(
+                wait_started.elapsed() < std::time::Duration::from_secs(2),
+                "both writers should be blocked behind the test write lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        lock_holder
+            .connection()
+            .execute_batch("ROLLBACK")
+            .expect("release database write lock");
+
+        let first_result = first_handle.join().expect("join first upsert");
+        let second_result = second_handle.join().expect("join second upsert");
+        let results = [first_result, second_result];
+        assert_eq!(
+            results.iter().filter(|result| result.is_ok()).count(),
+            1,
+            "exactly one concurrent writer may win the shared marker ID: {results:?}"
+        );
+        assert!(
+            results.iter().any(|result| matches!(
+                result,
+                Err(CoreError::InvalidInput(message)) if message.contains("already owned")
+            )),
+            "the losing writer must receive an ownership error rather than silently overwriting: {results:?}"
+        );
+
+        let (owner, quote): (String, String) = lock_holder
+            .connection()
+            .query_row(
+                "SELECT item_id, quote FROM markers WHERE id = 'shared-race-marker'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("load raced marker");
+        assert!(
+            (owner == first.id && quote == "first owner quote")
+                || (owner == second.id && quote == "second owner quote"),
+            "marker owner and content diverged after the race: owner={owner}, quote={quote}"
         );
     }
 }

@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use crate::CoreResult;
@@ -7,24 +7,13 @@ use crate::model::{Marker, MarkerColor};
 
 /// Atomically writes bytes via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
 pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("webclip")
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::new(&file);
-        writer.write_all(content)?;
-        writer.flush()?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+    temp_file.write_all(content)?;
+    temp_file.flush()?;
+    temp_file.as_file().sync_all()?;
+    temp_file.persist(path).map_err(std::io::Error::from)?;
     Ok(())
 }
 
@@ -169,6 +158,322 @@ fn parse_meta_comment(line: &str) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
+fn quote_line_content(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    if rest == ">" {
+        Some("")
+    } else {
+        rest.strip_prefix("> ")
+    }
+}
+
+fn is_quote_line(line: &str) -> bool {
+    quote_line_content(line).is_some()
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    line[leading_spaces..].trim_end_matches([' ', '\t']) == "---"
+}
+
+fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
+    let mut cursor = break_index + 1;
+    while cursor < lines.len() && lines[cursor].trim().is_empty() {
+        cursor += 1;
+    }
+    if cursor >= lines.len() || !is_quote_line(lines[cursor]) {
+        return false;
+    }
+    while cursor < lines.len() && is_quote_line(lines[cursor]) {
+        cursor += 1;
+    }
+    if cursor < lines.len() && parse_meta_comment(lines[cursor]).is_some() {
+        return true;
+    }
+
+    // Metadata-free legacy quotes are accepted only when the candidate is a pure quote block.
+    // Plain text after the quote makes the block indistinguishable from an inline-note thematic
+    // break, so the conservative migration behavior is to keep it inside the original note.
+    while cursor < lines.len() {
+        if is_thematic_break(lines[cursor]) {
+            return true;
+        }
+        if !lines[cursor].trim().is_empty() {
+            return false;
+        }
+        cursor += 1;
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+struct Indentation {
+    position: usize,
+    column: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ListContentLevel {
+    marker_column: usize,
+    content_column: usize,
+}
+
+struct ListContentPosition {
+    position: usize,
+    column: usize,
+    content_indent: usize,
+    levels: Vec<ListContentLevel>,
+}
+
+fn advance_whitespace_column(column: usize, byte: u8) -> usize {
+    if byte == b'\t' {
+        column + (4 - (column % 4))
+    } else {
+        column + 1
+    }
+}
+
+fn measure_leading_whitespace(line: &str) -> Indentation {
+    let mut position = 0;
+    let mut column = 0;
+    while let Some(byte) = line.as_bytes().get(position).copied() {
+        if byte != b' ' && byte != b'\t' {
+            break;
+        }
+        column = advance_whitespace_column(column, byte);
+        position += 1;
+    }
+    Indentation { position, column }
+}
+
+fn is_markdown_thematic_break(content: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for byte in content.bytes() {
+        if byte == b' ' || byte == b'\t' {
+            continue;
+        }
+        if byte != b'-' && byte != b'_' && byte != b'*' {
+            return false;
+        }
+        if let Some(active) = marker {
+            if byte != active {
+                return false;
+            }
+        } else {
+            marker = Some(byte);
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn list_marker_content_position(line: &str, leading: Indentation) -> Option<ListContentPosition> {
+    let bytes = line.as_bytes();
+    let mut pos = leading.position;
+    let mut column = leading.column;
+    let mut levels = Vec::new();
+    let mut content_position = None;
+    loop {
+        if is_markdown_thematic_break(&line[pos..]) {
+            break;
+        }
+        let marker_len = if matches!(bytes.get(pos), Some(b'-' | b'+' | b'*'))
+            && matches!(bytes.get(pos + 1), Some(b' ' | b'\t'))
+        {
+            1
+        } else {
+            let digit_len = bytes
+                .iter()
+                .skip(pos)
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if (1..=9).contains(&digit_len)
+                && matches!(bytes.get(pos + digit_len), Some(b'.' | b')'))
+                && matches!(bytes.get(pos + digit_len + 1), Some(b' ' | b'\t'))
+            {
+                digit_len + 1
+            } else {
+                0
+            }
+        };
+        if marker_len == 0 {
+            break;
+        }
+        let marker_column = column;
+        pos += marker_len;
+        column += marker_len;
+        let marker_end_column = column;
+        let padding_start_column = column;
+        while let Some(byte) = bytes.get(pos).copied() {
+            if byte != b' ' && byte != b'\t' {
+                break;
+            }
+            column = advance_whitespace_column(column, byte);
+            pos += 1;
+        }
+        let padding = column - padding_start_column;
+        if padding == 0 {
+            break;
+        }
+        if padding > 4 {
+            let content_column = marker_end_column + 1;
+            levels.push(ListContentLevel {
+                marker_column,
+                content_column,
+            });
+            content_position = Some((pos, content_column, column - content_column));
+            break;
+        }
+        levels.push(ListContentLevel {
+            marker_column,
+            content_column: column,
+        });
+        content_position = Some((pos, column, 0));
+    }
+    content_position.map(|(position, column, content_indent)| ListContentPosition {
+        position,
+        column,
+        content_indent,
+        levels,
+    })
+}
+
+fn fence_candidate(content: &str) -> Option<(u8, usize, &str)> {
+    let bytes = content.as_bytes();
+    let marker = *bytes.first()?;
+    if marker != b'`' && marker != b'~' {
+        return None;
+    }
+    let fence_len = bytes.iter().take_while(|byte| **byte == marker).count();
+    if fence_len < 3 {
+        return None;
+    }
+    Some((marker, fence_len, &content[fence_len..]))
+}
+
+/// Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
+/// from becoming quotation boundaries. Opening backtick fences reject info strings containing
+/// backticks (so inline code is not mistaken for a fence), closing fences may only be followed
+/// by whitespace, and fences opened in a list measure indentation from that item's content column.
+/// Nested list content columns are kept as a stack so returning to a parent item restores the
+/// parent's column. Indentation is compared in tab-stop-expanded visual columns while string
+/// slices keep their original byte offsets.
+fn update_code_fence_state(
+    line: &str,
+    state: &mut Option<(u8, usize, usize)>,
+    list_content_columns: &mut Vec<usize>,
+) {
+    let leading = measure_leading_whitespace(line);
+    if line.trim().is_empty() {
+        return;
+    }
+
+    loop {
+        if let Some((active_marker, required_len, container_indent)) = *state {
+            if container_indent > 0 && leading.column < container_indent {
+                // An outdented line has left the list item that owned this fence. Do not carry
+                // the fence state into the following top-level quotation structure.
+                *state = None;
+                continue;
+            }
+            let effective_indent = leading.column.saturating_sub(container_indent);
+            if effective_indent <= 3 {
+                let content = &line[leading.position..];
+                if let Some((marker, fence_len, trailing)) = fence_candidate(content)
+                    && marker == active_marker
+                    && fence_len >= required_len
+                    && trailing.chars().all(|ch| ch == ' ' || ch == '\t')
+                {
+                    *state = None;
+                }
+            }
+            return;
+        }
+
+        while list_content_columns
+            .last()
+            .is_some_and(|column| *column > leading.column)
+        {
+            list_content_columns.pop();
+        }
+        let parent_column = list_content_columns.last().copied();
+        let list_content_position = list_marker_content_position(line, leading);
+        let can_start_list_item = list_content_position
+            .as_ref()
+            .and_then(|content_position| content_position.levels.first())
+            .is_some_and(|first_level| match parent_column {
+                None => first_level.marker_column <= 3,
+                Some(parent) => first_level.marker_column - parent <= 3,
+            });
+
+        let (container_indent, effective_indent, content) = if let Some(content_position) =
+            list_content_position
+            && can_start_list_item
+        {
+            for level in &content_position.levels {
+                while list_content_columns
+                    .last()
+                    .is_some_and(|column| *column > level.marker_column)
+                {
+                    list_content_columns.pop();
+                }
+                list_content_columns.push(level.content_column);
+            }
+            (
+                content_position.column,
+                content_position.content_indent,
+                &line[content_position.position..],
+            )
+        } else if let Some(parent) = parent_column {
+            (parent, leading.column - parent, &line[leading.position..])
+        } else {
+            (0, leading.column, &line[leading.position..])
+        };
+
+        if effective_indent > 3 {
+            return;
+        }
+        if let Some((marker, fence_len, trailing)) = fence_candidate(content) {
+            if marker == b'`' && trailing.contains('`') {
+                return;
+            }
+            *state = Some((marker, fence_len, container_indent));
+        }
+        return;
+    }
+}
+
+fn split_quotation_blocks(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut blocks = Vec::new();
+    let mut current = Vec::new();
+    let mut code_fence = None;
+    let mut list_content_columns = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        update_code_fence_state(line, &mut code_fence, &mut list_content_columns);
+        if code_fence.is_none()
+            && is_thematic_break(line)
+            && thematic_break_introduces_quote(&lines, index)
+        {
+            blocks.push(current.join("\n"));
+            current.clear();
+            list_content_columns.clear();
+        } else {
+            current.push(*line);
+        }
+    }
+    blocks.push(current.join("\n"));
+    blocks
+}
+
 /// Parses `<file_stem>_quotation.md` back into structured `Marker` records (12 colors + inline quote notes).
 pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
     let normalized = markdown.replace("\r\n", "\n");
@@ -191,7 +496,7 @@ pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
     }
 
     let mut markers = Vec::new();
-    for (idx, raw_block) in body.split("\n---\n").enumerate() {
+    for (idx, raw_block) in split_quotation_blocks(body).iter().enumerate() {
         let block = raw_block.trim();
         if block.is_empty() {
             continue;
@@ -201,11 +506,8 @@ pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
         let mut quote_lines = Vec::new();
         while cursor < lines.len() {
             let line = lines[cursor];
-            if let Some(rest) = line.strip_prefix("> ") {
+            if let Some(rest) = quote_line_content(line) {
                 quote_lines.push(rest);
-                cursor += 1;
-            } else if line == ">" {
-                quote_lines.push("");
                 cursor += 1;
             } else {
                 break;
@@ -316,6 +618,222 @@ mod tests {
         assert_eq!(parsed_legacy.len(), 1);
         assert_eq!(parsed_legacy[0].color, MarkerColor::Purple);
         assert_eq!(parsed_legacy[0].note.as_deref(), Some("注釈あり"));
+    }
+
+    #[test]
+    fn thematic_break_inside_inline_note_survives_before_real_next_quote() {
+        let markers = vec![
+            Marker {
+                id: "quote-note-break".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 10.0,
+                color: MarkerColor::Blue,
+                quote: "水平線を含む引用".into(),
+                note: Some("前半\n\n---\n\n後半".into()),
+                anchor: "§1".into(),
+                created: "2026-12-15T10:00:00Z".into(),
+                manual: Some(true),
+            },
+            Marker {
+                id: "real-next-quote".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 20.0,
+                color: MarkerColor::Teal,
+                quote: "本物の次の引用".into(),
+                note: Some("次の引用メモ".into()),
+                anchor: "§2".into(),
+                created: "2026-12-15T10:00:00Z".into(),
+                manual: Some(true),
+            },
+        ];
+
+        let markdown = serialize_quotation_markdown("Review", &markers);
+        let parsed = parse_quotation_markdown("wc-1", &markdown);
+        assert_eq!(parsed, markers);
+        assert_eq!(serialize_quotation_markdown("Review", &parsed), markdown);
+    }
+
+    #[test]
+    fn ambiguous_metadata_free_quote_text_stays_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n前半\n\n---\n\n> メモ内の引用表現\n\n後半\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "quote1");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("前半\n\n---\n\n> メモ内の引用表現\n\n後半")
+        );
+    }
+
+    #[test]
+    fn up_to_three_space_indented_external_quote_keeps_metadata_and_id() {
+        let markdown = "# Review_quotation\n\n> 最初の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15T10:00:00Z manual=1 -->\n\n---\n\n   > 字下げ外部引用\n   > 続き\n<!-- wc:id=indented color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].id, "indented");
+        assert_eq!(parsed[1].quote, "字下げ外部引用\n続き");
+        assert_eq!(parsed[1].color, MarkerColor::Teal);
+    }
+
+    #[test]
+    fn fenced_code_example_thematic_breaks_stay_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\nコード例:\n\n```md\n---\n   > 例\n---\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("コード例:\n\n```md\n---\n   > 例\n---\n```")
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn list_item_fenced_code_example_thematic_breaks_stay_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n- ```md\n  ---\n  > 例\n  ---\n  ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("- ```md\n  ---\n  > 例\n  ---\n  ```")
+        );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn tab_indented_list_fence_content_does_not_split_following_quote() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some(
+                "- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```"
+            )
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn returning_from_nested_list_restores_parent_fence_indentation() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- outer\n  \t- inner\n  ```md\n  example\n  \t```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("- outer\n  \t- inner\n  ```md\n  example\n  \t```")
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn thematic_break_is_not_tracked_as_nested_list_before_fence() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n* * *\n\n  ```md\n  example\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("* * *\n\n  ```md\n  example\n```")
+        );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn quotation_boundary_clears_prior_list_state() {
+        let markdown = "# Review_quotation\n\n> 最初の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- outer\n  - inner\n  ---\n  > 二件目の引用\n  <!-- wc:id=second color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n\n  ```md\n  example\n```\n\n---\n\n> 三件目の引用\n<!-- wc:id=third color=blue order=30 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(parsed[0].note.as_deref(), Some("- outer\n  - inner"));
+        assert_eq!(parsed[1].id, "second");
+        assert_eq!(parsed[1].note.as_deref(), Some("```md\n  example\n```"));
+        assert_eq!(parsed[2].id, "third");
+    }
+
+    #[test]
+    fn inline_backtick_code_line_does_not_hide_following_quote() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n```inline```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].note.as_deref(), Some("```inline```"));
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn closing_fence_with_trailing_text_is_code_not_a_fence_close() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n```md\n```example\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].note.as_deref(), Some("```md\n```example\n```"));
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn ordered_list_item_fence_close_uses_list_content_indentation() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n10. ```\n    code\n    ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("10. ```\n    code\n    ```")
+        );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn four_space_indented_ordered_list_like_fence_is_indented_code_not_a_container_fence() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n    10. ```\n    code\n    ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn four_space_indented_thematic_line_is_code_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n設定例:\n\n    ---\n\n> 仕様書からの補足\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("設定例:\n\n    ---\n\n> 仕様書からの補足")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_follow_preplaced_temp_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "outside original").expect("write victim");
+        let target = dir.path().join("sample_note.md");
+        std::os::unix::fs::symlink(&victim, dir.path().join(".sample_note.md.tmp"))
+            .expect("preplace temp symlink");
+
+        write_text_atomic(&target, "new workspace content").expect("atomic write");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim must remain unchanged"),
+            "outside original"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("target content"),
+            "new workspace content"
+        );
+        assert!(
+            !fs::symlink_metadata(&target)
+                .expect("target metadata")
+                .file_type()
+                .is_symlink(),
+            "atomic write must not leave the preplaced symlink as the target"
+        );
     }
 
     #[test]

@@ -95,5 +95,9 @@ mod tests {
             hash_text_deterministic("hello\nworld")
         );
         assert_eq!(hash_text_deterministic("日本語メモ").len(), 16);
+        assert_eq!(
+            hash_text_deterministic("wc-target\u{1f}patch-shared-marker\u{1f}0"),
+            "95b6a10130b7d1ea"
+        );
     }
 }
