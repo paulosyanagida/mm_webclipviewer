@@ -834,6 +834,7 @@ button {
   font-size: var(--typescale-ui-badge-size, 10px);
   font-weight: 400;
   line-height: 1;
+  text-rendering: geometricPrecision;
   flex: none;
 }
 

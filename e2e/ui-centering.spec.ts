@@ -85,6 +85,7 @@ for (const target of TARGETS) {
     }, testInfo) => {
       const consoleErrors: string[] = [];
       const externalRequests: string[] = [];
+      const failedRequests: string[] = [];
       page.on('console', (msg) => {
         if (msg.type() === 'error') consoleErrors.push(msg.text());
       });
@@ -92,6 +93,12 @@ for (const target of TARGETS) {
       page.on('request', (req) => {
         const url = req.url();
         if (target.requireZeroNetwork && /^https?:\/\//i.test(url)) externalRequests.push(url);
+      });
+      page.on('requestfailed', (req) =>
+        failedRequests.push(`${req.url()} ${req.failure()?.errorText ?? ''}`),
+      );
+      page.on('response', (res) => {
+        if (res.status() >= 400) failedRequests.push(`${res.url()} HTTP ${res.status()}`);
       });
 
       await openTarget(page, target.url);
@@ -234,6 +241,7 @@ for (const target of TARGETS) {
       await expect(page.getByRole('button', { name: 'type:pdf を解除' })).toBeVisible();
 
       expect(consoleErrors).toEqual([]);
+      expect(failedRequests).toEqual([]);
       if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
     });
 
@@ -244,6 +252,7 @@ for (const target of TARGETS) {
       test.setTimeout(120_000);
       const consoleErrors: string[] = [];
       const externalRequests: string[] = [];
+      const failedRequests: string[] = [];
       page.on('console', (msg) => {
         if (msg.type() === 'error') consoleErrors.push(msg.text());
       });
@@ -251,6 +260,12 @@ for (const target of TARGETS) {
       page.on('request', (req) => {
         const url = req.url();
         if (target.requireZeroNetwork && /^https?:\/\//i.test(url)) externalRequests.push(url);
+      });
+      page.on('requestfailed', (req) =>
+        failedRequests.push(`${req.url()} ${req.failure()?.errorText ?? ''}`),
+      );
+      page.on('response', (res) => {
+        if (res.status() >= 400) failedRequests.push(`${res.url()} HTTP ${res.status()}`);
       });
 
       await openTarget(page, target.url);
@@ -665,6 +680,16 @@ for (const target of TARGETS) {
         ...realSearchPlaceholder,
       ];
 
+      for (const measurement of realMeasurements) {
+        const caseName = measurement.name.replace(/^actual\//, '');
+        const threshold = thresholdFor(caseName, browserName);
+        if (Math.abs(measurement.offset) > threshold) {
+          failures.push(
+            `${measurement.name}: offset ${measurement.offset}px exceeds ±${threshold}px (ink ${measurement.inkHeight}px)`,
+          );
+        }
+      }
+
       for (const measurement of probeMeasurements) {
         if (measurement.font !== 'actual-ui' && !exactFonts.get(measurement.font)) continue;
         const threshold = thresholdFor(measurement.caseName, browserName);
@@ -734,6 +759,7 @@ for (const target of TARGETS) {
 
       expect(failures).toEqual([]);
       expect(consoleErrors).toEqual([]);
+      expect(failedRequests).toEqual([]);
       if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
     });
   });
