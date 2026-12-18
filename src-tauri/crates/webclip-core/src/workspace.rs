@@ -139,6 +139,41 @@ pub struct LibraryWorkspace {
 static INGEST_ASSET_SEQ: AtomicU64 = AtomicU64::new(0);
 static ANNOTATION_ARCHIVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+fn hex_encode_utf8(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(input.len() * 2);
+    for byte in input.as_bytes() {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn patch_rescue_marker_prefix(item_id: &str, base_id: &str, created: &str) -> String {
+    format!(
+        "patch-rescue-{}-{}-{}-",
+        hex_encode_utf8(item_id),
+        hex_encode_utf8(base_id),
+        hex_encode_utf8(created)
+    )
+}
+
+fn patch_rescue_marker_id(item_id: &str, base_id: &str, created: &str, attempt: usize) -> String {
+    format!(
+        "{}{attempt}",
+        patch_rescue_marker_prefix(item_id, base_id, created)
+    )
+}
+
+fn patch_rescue_marker_attempt(candidate: &str, prefix: &str) -> Option<usize> {
+    let suffix = candidate.strip_prefix(prefix)?;
+    if suffix.is_empty() || !suffix.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let attempt = suffix.parse::<usize>().ok()?;
+    (attempt.to_string() == suffix).then_some(attempt)
+}
+
 impl LibraryWorkspace {
     /// Opens an existing or fresh workspace at `root`, runs forward SQLite migrations,
     /// and projects `catalog.jsonl` into `state.db` if present.
@@ -926,6 +961,8 @@ impl LibraryWorkspace {
                     normalized.id = self.collision_free_patch_marker_id(
                         &normalized.id,
                         &current.id,
+                        &normalized.created,
+                        &existing,
                         &reserved_patch_marker_ids,
                         &assigned_patch_marker_ids,
                     )?;
@@ -1308,6 +1345,8 @@ impl LibraryWorkspace {
         &self,
         base_id: &str,
         item_id: &str,
+        created: &str,
+        existing_markers: &[Marker],
         reserved_patch_marker_ids: &HashSet<String>,
         assigned_patch_marker_ids: &HashSet<String>,
     ) -> CoreResult<String> {
@@ -1318,16 +1357,31 @@ impl LibraryWorkspace {
             return Ok(base_id.to_owned());
         }
 
+        let rescue_prefix = patch_rescue_marker_prefix(item_id, base_id, created);
+        let mut prior_rescues = existing_markers
+            .iter()
+            .filter(|marker| marker.created == created)
+            .filter_map(|marker| {
+                patch_rescue_marker_attempt(&marker.id, &rescue_prefix)
+                    .map(|attempt| (attempt, marker.id.as_str()))
+            })
+            .filter(|(_, id)| {
+                !reserved_patch_marker_ids.contains(*id) && !assigned_patch_marker_ids.contains(*id)
+            })
+            .collect::<Vec<_>>();
+        prior_rescues.sort_by_key(|(attempt, _)| *attempt);
+        if let Some((_, id)) = prior_rescues.first() {
+            return Ok((*id).to_owned());
+        }
+
         for attempt in 0usize.. {
-            let provenance = format!("{item_id}\u{1f}{base_id}\u{1f}{attempt}");
-            let candidate = format!("{base_id}-rescued-{}", hash_text_deterministic(&provenance));
+            let candidate = patch_rescue_marker_id(item_id, base_id, created, attempt);
             if reserved_patch_marker_ids.contains(&candidate)
                 || assigned_patch_marker_ids.contains(&candidate)
             {
                 continue;
             }
-            let candidate_owner = self.state.get_marker_item_id(&candidate)?;
-            if candidate_owner.as_deref() == Some(item_id) || candidate_owner.is_none() {
+            if self.state.get_marker_item_id(&candidate)?.is_none() {
                 return Ok(candidate);
             }
         }
@@ -1367,6 +1421,10 @@ impl LibraryWorkspace {
             }
         }
 
+        let import_original_ids = markers
+            .iter()
+            .map(|marker| marker.id.clone())
+            .collect::<HashSet<_>>();
         let mut seen = HashSet::new();
         for marker in markers.iter_mut() {
             let original = marker.id.clone();
@@ -1376,7 +1434,10 @@ impl LibraryWorkspace {
             }
             for attempt in 1usize.. {
                 let candidate = format!("{original}-rescued-{attempt}");
-                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                if !reserved.contains(&candidate)
+                    && !seen.contains(&candidate)
+                    && !import_original_ids.contains(&candidate)
+                {
                     seen.insert(candidate.clone());
                     marker.id = candidate;
                     break;
@@ -1480,25 +1541,13 @@ impl LibraryWorkspace {
             && let Some(bytes) = target_bytes.as_ref()
             && std::str::from_utf8(bytes).is_err()
         {
-            if !bytes.is_empty() {
-                self.preserve_annotation_conflict_copy(&target_path, kind, &stem, bytes, now_iso)?;
-            }
-            fs::remove_file(&target_path)?;
+            self.retire_staged_annotation_file(&item.id, &target_path, kind, &stem, now_iso)?;
             target_bytes = None;
         }
 
         if legacy_files.is_empty() {
-            if legacy_authoritative && let Some(stale_bytes) = target_bytes {
-                if !stale_bytes.is_empty() {
-                    self.preserve_annotation_conflict_copy(
-                        &target_path,
-                        kind,
-                        &stem,
-                        &stale_bytes,
-                        now_iso,
-                    )?;
-                }
-                fs::remove_file(&target_path)?;
+            if legacy_authoritative && target_bytes.is_some() {
+                self.retire_staged_annotation_file(&item.id, &target_path, kind, &stem, now_iso)?;
                 if kind == CompanionAnnotationKind::Quotation {
                     self.clear_deleted_authoritative_quotation_markers(
                         item,
@@ -1529,6 +1578,9 @@ impl LibraryWorkspace {
             }
         }
         if valid_files.is_empty() {
+            if legacy_authoritative && self.is_safe_workspace_regular_file(&target_path) {
+                self.retire_staged_annotation_file(&item.id, &target_path, kind, &stem, now_iso)?;
+            }
             return Ok(());
         }
         let primary = valid_files[0];
@@ -1607,6 +1659,95 @@ impl LibraryWorkspace {
         fs::create_dir_all(&archive_dir)?;
         self.ensure_no_symlinked_workspace_path(&archive_dir)?;
         Ok(archive_dir.join(format!("{file_name}.archived-{stamp}-{nanos:x}-{seq:x}")))
+    }
+
+    /// Removes a staged canonical annotation without deleting a replacement written by an
+    /// external editor. The bytes observed before retirement are first copied to a visible
+    /// conflict file; the current path is then atomically renamed into the safety archive. If the
+    /// file was replaced just before the rename, the replacement is preserved from the archive as
+    /// a conflict copy as well, while the original snapshot remains in its own conflict copy.
+    fn retire_staged_annotation_file(
+        &self,
+        item_id: &str,
+        target_path: &Path,
+        kind: CompanionAnnotationKind,
+        file_stem: &str,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        self.retire_staged_annotation_file_with_after_snapshot_hook(
+            item_id,
+            target_path,
+            kind,
+            file_stem,
+            now_iso,
+            None,
+        )
+    }
+
+    fn retire_staged_annotation_file_with_after_snapshot_hook(
+        &self,
+        item_id: &str,
+        target_path: &Path,
+        kind: CompanionAnnotationKind,
+        file_stem: &str,
+        now_iso: &str,
+        after_snapshot_preserved: Option<fn(&Path)>,
+    ) -> CoreResult<()> {
+        let metadata = match fs::symlink_metadata(target_path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        if !metadata.file_type().is_file() || self.path_or_parent_is_symlink(target_path) {
+            return Err(CoreError::InvalidInput(format!(
+                "staged annotation target is not a regular workspace file: {}",
+                target_path.display()
+            )));
+        }
+
+        let source_bytes = fs::read(target_path)?;
+        self.preserve_annotation_conflict_copy(
+            target_path,
+            kind,
+            file_stem,
+            &source_bytes,
+            now_iso,
+        )?;
+        if !self.annotation_conflict_copy_is_preserved(
+            target_path,
+            kind,
+            file_stem,
+            &source_bytes,
+        )? {
+            return Err(CoreError::InvalidInput(format!(
+                "refusing to retire unpreserved staged annotation {}",
+                target_path.display()
+            )));
+        }
+
+        if let Some(hook) = after_snapshot_preserved {
+            hook(target_path);
+        }
+
+        let archive_path = self.annotation_archive_path(item_id, target_path, now_iso)?;
+        match fs::rename(target_path, &archive_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let archived_metadata = fs::symlink_metadata(&archive_path)?;
+        if archived_metadata.file_type().is_symlink() {
+            return Ok(());
+        }
+        let archived_bytes = fs::read(&archive_path)?;
+        self.preserve_annotation_conflict(target_path, kind, file_stem, &archived_bytes, now_iso)?;
+        if !self.annotation_bytes_are_preserved(target_path, kind, file_stem, &archived_bytes)? {
+            return Err(CoreError::InvalidInput(format!(
+                "refusing to discard unpreserved staged annotation archive {}",
+                archive_path.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Retires one legacy file by atomically renaming it into a workspace-local safety archive
@@ -3428,7 +3569,7 @@ mod tests {
 
     #[test]
     fn handles_bundles_bulk_ops_soft_purge_and_patch_conflict_merge_in_tempdir() {
-        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
 
         let dir = tempdir().expect("tempdir");
         let clip_a_rel = "clips/2026/12/15/wc-2b-a/";
@@ -5293,7 +5434,7 @@ mod tests {
 
     #[test]
     fn apply_patch_marker_id_collision_is_idempotent_without_owner_overwrite() {
-        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
 
         let dir = tempdir().expect("tempdir");
         let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
@@ -5344,10 +5485,11 @@ mod tests {
             )
             .expect("ingest third")
             .item;
-        let provenance = format!("{}\u{1f}patch-collision-marker\u{1f}0", second.id);
-        let pre_existing_collision_id = format!(
-            "patch-collision-marker-rescued-{}",
-            hash_text_deterministic(&provenance)
+        let pre_existing_collision_id = patch_rescue_marker_id(
+            &second.id,
+            "patch-collision-marker",
+            "2026-12-15T09:40:00Z",
+            0,
         );
         upsert_test_marker(
             &mut ws,
@@ -5435,8 +5577,130 @@ mod tests {
     }
 
     #[test]
+    fn patch_rescue_marker_id_uses_reversible_utf8_hex_provenance() {
+        assert_eq!(
+            patch_rescue_marker_id("item-1", "base/二者", "2026-12-15T09:40:00Z", 0),
+            "patch-rescue-6974656d2d31-626173652fe4ba8ce88085-323032362d31322d31355430393a34303a30305a-0"
+        );
+    }
+
+    #[test]
+    fn apply_patch_rescue_id_does_not_overwrite_unrelated_marker_in_target_item() {
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
+
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Target Collision First",
+                    "https://example.test/patch-target-collision-first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first")
+            .item;
+        let target = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Patch Target Collision Target",
+                    "https://example.test/patch-target-collision-target",
+                    Some("target body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest target")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "patch-target-marker",
+            10.0,
+            "first owner quote",
+            None,
+        );
+        let unrelated_id =
+            patch_rescue_marker_id(&target.id, "patch-target-marker", "2026-12-15T09:40:00Z", 0);
+        upsert_test_marker(
+            &mut ws,
+            &target.id,
+            &unrelated_id,
+            15.0,
+            "unrelated target quote",
+            Some("unrelated target note"),
+        );
+        let incoming = Marker {
+            id: "patch-target-marker".into(),
+            item_id: target.id.clone(),
+            child_id: None,
+            order: 20.0,
+            color: MarkerColor::Teal,
+            quote: "incoming patch quote".into(),
+            note: Some("incoming patch note".into()),
+            anchor: "incoming patch quote".into(),
+            created: "2026-12-15T09:40:00Z".into(),
+            manual: Some(true),
+        };
+        let patch = WebclipPatch {
+            schema: 1,
+            exported_at: "2026-12-15T10:00:00Z".into(),
+            base_snapshot_at: "2026-12-15T09:00:00Z".into(),
+            source_runtime: "singlehtml-memory".into(),
+            out_of_scope: None,
+            items: vec![WebclipPatchItemChange {
+                item_id: target.id.clone(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                fav: None,
+                unread: None,
+                collection: None,
+                tags_add: None,
+                tags_remove: None,
+                trashed_at: None,
+                markers: Some(vec![incoming]),
+                note: None,
+                base_note_hash: None,
+            }],
+        };
+
+        ws.apply_patch(&patch, "2026-12-15T10:05:00Z")
+            .expect("first patch apply");
+        let markers = ws.get_markers(&target.id).expect("target markers");
+        assert_eq!(markers.len(), 2);
+        let unrelated = markers
+            .iter()
+            .find(|marker| marker.id == unrelated_id)
+            .expect("unrelated marker must keep its ID");
+        assert_eq!(unrelated.quote, "unrelated target quote");
+        assert_eq!(unrelated.note.as_deref(), Some("unrelated target note"));
+        let incoming_marker = markers
+            .iter()
+            .find(|marker| marker.quote == "incoming patch quote")
+            .expect("incoming rescued marker");
+        assert_ne!(incoming_marker.id, unrelated_id);
+
+        ws.apply_patch(&patch, "2026-12-15T10:06:00Z")
+            .expect("idempotent reapply");
+        let markers = ws
+            .get_markers(&target.id)
+            .expect("target markers after reapply");
+        assert_eq!(markers.len(), 2);
+        assert_eq!(
+            markers
+                .iter()
+                .filter(|marker| marker.quote == "incoming patch quote")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
     fn apply_patch_reserves_marker_ids_used_later_in_same_patch() {
-        use crate::patch::{WebclipPatch, WebclipPatchItemChange, hash_text_deterministic};
+        use crate::patch::{WebclipPatch, WebclipPatchItemChange};
 
         let dir = tempdir().expect("tempdir");
         let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
@@ -5474,11 +5738,8 @@ mod tests {
             "first owner quote",
             None,
         );
-        let provenance = format!("{}\u{1f}patch-shared-marker\u{1f}0", second.id);
-        let reserved_later_id = format!(
-            "patch-shared-marker-rescued-{}",
-            hash_text_deterministic(&provenance)
-        );
+        let reserved_later_id =
+            patch_rescue_marker_id(&second.id, "patch-shared-marker", "2026-12-15T09:40:00Z", 0);
         let colliding = Marker {
             id: "patch-shared-marker".into(),
             item_id: second.id.clone(),
@@ -5715,6 +5976,145 @@ mod tests {
     }
 
     #[test]
+    fn invalid_legacy_note_does_not_resurrect_stale_staged_copy_on_retry() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Invalid Retry Note",
+                    "https://example.test/invalid-retry-note",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item = created.item;
+        let item_id = item.id.clone();
+        let stem = item
+            .file_stem
+            .clone()
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "中断前の古いメモ")
+            .expect("seed note");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        ws.begin_link_only_promotion(&item, &target_rel, "2026-12-15T10:00:30Z")
+            .expect("stage interrupted promotion");
+        let clip_dir = dir.path().join(&target_rel);
+        let target_note = clip_dir.join(format!("{stem}_note.md"));
+        assert!(
+            fs::read_to_string(&target_note)
+                .expect("staged note before interruption")
+                .contains("中断前の古いメモ")
+        );
+
+        let invalid_bytes = vec![0xff, b'i', b'n', b'v', b'a', b'l', b'i', b'd', 0x80];
+        let legacy_path = dir.path().join(format!("notes/{item_id}/{stem}_note.md"));
+        fs::write(&legacy_path, &invalid_bytes).expect("overwrite legacy note with invalid utf8");
+
+        let updated = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Invalid Retry Note",
+                    "https://example.test/invalid-retry-note",
+                    Some("retry body"),
+                    false,
+                    DuplicatePolicy::Update,
+                ),
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("retry interrupted promotion");
+        assert_eq!(updated.status, "updated");
+        assert_eq!(
+            ws.get_note(&item_id).expect("read active note"),
+            "",
+            "an invalid authoritative legacy note must not revive the stale staged copy"
+        );
+        assert!(
+            !target_note.exists(),
+            "the stale staged note must leave the canonical active path"
+        );
+        let conflict_bytes = fs::read_dir(&clip_dir)
+            .expect("read conflict dir")
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("_note.conflict-promotion-")
+                    .then(|| fs::read(entry.path()).ok())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            conflict_bytes
+                .iter()
+                .any(|bytes| bytes.as_slice() == invalid_bytes.as_slice()),
+            "invalid authoritative bytes remain byte-for-byte recoverable"
+        );
+    }
+
+    #[test]
+    fn external_target_replacement_before_staged_retire_rename_is_conflict_preserved() {
+        let dir = tempdir().expect("tempdir");
+        let ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let item_id = "wc-staged-race";
+        let stem = "staged-race";
+        let clip_dir = dir
+            .path()
+            .join("clips/2026/12/15/wc-staged-race-staged-race");
+        fs::create_dir_all(&clip_dir).expect("create clip dir");
+        let target_path = clip_dir.join(format!("{stem}_note.md"));
+        let invalid_bytes = vec![0xff, b'o', b'l', b'd', 0x80];
+        fs::write(&target_path, &invalid_bytes).expect("write invalid staged note");
+
+        fn replace_with_latest_save(path: &Path) {
+            let replacement = path.with_file_name("external-replacement.tmp");
+            fs::write(&replacement, "外部エディターの最新保存").expect("write replacement");
+            fs::rename(&replacement, path).expect("atomically replace staged note");
+        }
+
+        ws.retire_staged_annotation_file_with_after_snapshot_hook(
+            item_id,
+            &target_path,
+            CompanionAnnotationKind::Note,
+            stem,
+            "2026-12-15T10:01:00Z",
+            Some(replace_with_latest_save),
+        )
+        .expect("retire staged note");
+
+        assert!(!target_path.exists());
+        let conflict_bytes = fs::read_dir(&clip_dir)
+            .expect("read clip dir")
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains("_note.conflict-promotion-")
+                    .then(|| fs::read(entry.path()).ok())
+                    .flatten()
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            conflict_bytes
+                .iter()
+                .any(|bytes| bytes.as_slice() == invalid_bytes.as_slice()),
+            "the invalid snapshot observed before retirement remains preserved byte-for-byte"
+        );
+        assert!(
+            conflict_bytes
+                .iter()
+                .any(|bytes| bytes == "外部エディターの最新保存".as_bytes()),
+            "the replacement current at the atomic rename is also preserved"
+        );
+    }
+
+    #[test]
     fn duplicate_rescued_quotation_ids_do_not_block_workspace_open() {
         let dir = tempdir().expect("tempdir");
         let (item_id, stem) = {
@@ -5765,6 +6165,51 @@ mod tests {
             markers
                 .iter()
                 .any(|marker| marker.quote == "second duplicate quote")
+        );
+    }
+
+    #[test]
+    fn imported_rescue_suffixes_reserve_original_ids_used_later_in_same_file() {
+        let dir = tempdir().expect("tempdir");
+        let ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let item_id = "wc-imported-id-reservation";
+        let mut markers = ["x", "x", "x-rescued-1"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, id)| Marker {
+                id: id.into(),
+                item_id: item_id.into(),
+                child_id: None,
+                order: index as f64,
+                color: MarkerColor::Blue,
+                quote: format!("quote {id} #{index}"),
+                note: None,
+                anchor: format!("quote {id}"),
+                created: "2026-12-15T10:00:00Z".into(),
+                manual: Some(true),
+            })
+            .collect::<Vec<_>>();
+
+        ws.uniquify_adopted_marker_ids(item_id, &mut markers)
+            .expect("uniquify imported ids");
+
+        assert_eq!(markers[0].id, "x");
+        assert_eq!(
+            markers[2].id, "x-rescued-1",
+            "an originally unique later ID must keep its patch-matching identity"
+        );
+        assert_ne!(
+            markers[1].id, "x-rescued-1",
+            "the duplicate must not consume that original later ID"
+        );
+        assert_eq!(
+            markers
+                .iter()
+                .map(|marker| marker.id.as_str())
+                .collect::<HashSet<_>>()
+                .len(),
+            3,
+            "all imported quotation rows must remain distinct"
         );
     }
 

@@ -30,6 +30,34 @@ export function hashTextDeterministic(input: string): string {
   return hash.toString(16).padStart(16, '0');
 }
 
+function encodeUtf8Hex(input: string): string {
+  return [...new TextEncoder().encode(input)]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function patchRescueMarkerPrefix(itemId: string, baseId: string, created: string): string {
+  return `patch-rescue-${encodeUtf8Hex(itemId)}-${encodeUtf8Hex(baseId)}-${encodeUtf8Hex(created)}-`;
+}
+
+/** Builds the provenance-carrying marker ID specified for rescued patch quotations. */
+export function buildPatchRescueMarkerId(
+  itemId: string,
+  baseId: string,
+  created: string,
+  attempt: number,
+): string {
+  return `${patchRescueMarkerPrefix(itemId, baseId, created)}${attempt}`;
+}
+
+function patchRescueMarkerAttempt(candidate: string, prefix: string): number | null {
+  if (!candidate.startsWith(prefix)) return null;
+  const suffix = candidate.slice(prefix.length);
+  if (!/^\d+$/.test(suffix)) return null;
+  const attempt = Number(suffix);
+  return Number.isSafeInteger(attempt) && String(attempt) === suffix ? attempt : null;
+}
+
 export interface SnapshotBaseline {
   readonly exportedAt: string;
   readonly items: ReadonlyMap<string, ClipItem>;
@@ -241,14 +269,35 @@ export function mergeWebclipPatchInMemory(params: {
     }
   }
   const assignedPatchMarkerIds = new Set<string>();
-  const collisionFreeMarkerId = (baseId: string, itemId: string): string => {
+  const collisionFreeMarkerId = (
+    baseId: string,
+    itemId: string,
+    created: string,
+    existingMarkers: readonly Marker[],
+  ): string => {
+    const rescuePrefix = patchRescueMarkerPrefix(itemId, baseId, created);
+    const priorRescues = existingMarkers
+      .filter((marker) => marker.created === created)
+      .map((marker) => ({
+        id: marker.id,
+        attempt: patchRescueMarkerAttempt(marker.id, rescuePrefix),
+      }))
+      .filter(
+        (entry): entry is { id: string; attempt: number } =>
+          entry.attempt !== null &&
+          !patchOriginalMarkerIds.has(entry.id) &&
+          !assignedPatchMarkerIds.has(entry.id),
+      )
+      .sort((a, b) => a.attempt - b.attempt);
+    const priorRescue = priorRescues[0];
+    if (priorRescue) return priorRescue.id;
+
     for (let attempt = 0; ; attempt += 1) {
-      const provenance = `${itemId}\u001f${baseId}\u001f${attempt}`;
-      const candidate = `${baseId}-rescued-${hashTextDeterministic(provenance)}`;
+      const candidate = buildPatchRescueMarkerId(itemId, baseId, created, attempt);
       if (patchOriginalMarkerIds.has(candidate) || assignedPatchMarkerIds.has(candidate)) continue;
       const owner = markerOwner.get(candidate);
-      if (owner && owner !== itemId) continue;
-      if (!owner && reservedMarkerIds.has(candidate)) continue;
+      if (owner) continue;
+      if (reservedMarkerIds.has(candidate)) continue;
       reservedMarkerIds.add(candidate);
       return candidate;
     }
@@ -317,7 +366,11 @@ export function mergeWebclipPatchInMemory(params: {
         const owner = markerOwner.get(incoming.id);
         const canReuseBaseId =
           !assignedPatchMarkerIds.has(incoming.id) && (!owner || owner === current.id);
-        const id = canReuseBaseId ? incoming.id : collisionFreeMarkerId(incoming.id, current.id);
+        const id = canReuseBaseId
+          ? incoming.id
+          : collisionFreeMarkerId(incoming.id, current.id, incoming.created, [
+              ...mergedById.values(),
+            ]);
         if (!markerOwner.has(id)) markerOwner.set(id, current.id);
         reservedMarkerIds.add(id);
         assignedPatchMarkerIds.add(id);

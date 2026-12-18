@@ -169,6 +169,95 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(parsed[1]?.id).toBe('next');
   });
 
+  it('does not treat an inline backtick code line as a fence that hides the next quote', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '```inline```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.note).toBe('```inline```');
+    expect(parsed[1]?.id).toBe('next');
+  });
+
+  it('treats a closing fence with trailing text as code rather than a fence close', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '```md',
+      '```example',
+      '```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.note).toBe('```md\n```example\n```');
+    expect(parsed[1]?.id).toBe('next');
+  });
+
+  it('closes an ordered-list fence using the list content indentation', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '10. ```',
+      '    code',
+      '    ```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.note).toBe('10. ```\n    code\n    ```');
+    expect(parsed[1]?.id).toBe('next');
+  });
+
+  it('does not treat a four-space-indented ordered-list-like fence as a container fence', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '    10. ```',
+      '    code',
+      '    ```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[1]?.id).toBe('next');
+  });
+
   it('treats a four-space-indented thematic line as code inside an inline note', () => {
     const markdown = [
       '# Review_quotation',

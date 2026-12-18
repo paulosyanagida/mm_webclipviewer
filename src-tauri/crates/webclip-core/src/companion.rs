@@ -213,70 +213,128 @@ fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
     true
 }
 
-fn strip_list_marker_prefixes(mut rest: &str) -> &str {
+fn list_marker_content_position(line: &str, leading_spaces: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut pos = leading_spaces;
+    let mut content_position = None;
     loop {
-        let before = rest;
-        for marker in ["- ", "+ ", "* "] {
-            if let Some(stripped) = rest.strip_prefix(marker) {
-                rest = stripped;
-                break;
-            }
-        }
-        if rest.len() != before.len() {
-            continue;
-        }
-        let digit_len = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if (1..=9).contains(&digit_len) {
-            let after_digits = &rest[digit_len..];
-            if let Some(stripped) = after_digits
-                .strip_prefix(". ")
-                .or_else(|| after_digits.strip_prefix(") "))
+        let marker_len = if matches!(bytes.get(pos), Some(b'-' | b'+' | b'*'))
+            && matches!(bytes.get(pos + 1), Some(b' ' | b'\t'))
+        {
+            1
+        } else {
+            let digit_len = bytes[pos..]
+                .iter()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if (1..=9).contains(&digit_len)
+                && matches!(bytes.get(pos + digit_len), Some(b'.' | b')'))
+                && matches!(bytes.get(pos + digit_len + 1), Some(b' ' | b'\t'))
             {
-                rest = stripped;
+                digit_len + 1
+            } else {
+                0
             }
-        }
-        if rest.len() == before.len() {
+        };
+        if marker_len == 0 {
             break;
         }
+        pos += marker_len;
+        let padding_start = pos;
+        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+            pos += 1;
+        }
+        let padding = pos - padding_start;
+        if padding == 0 {
+            break;
+        }
+        if padding > 4 {
+            pos = padding_start + 1;
+        }
+        content_position = Some(pos);
     }
-    rest
+    content_position
 }
 
-fn update_code_fence_state(line: &str, state: &mut Option<(u8, usize)>) {
-    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
-    if leading_spaces > 3 {
-        return;
-    }
-    let container_stripped = strip_list_marker_prefixes(&line[leading_spaces..]);
-    let nested_spaces = container_stripped
-        .bytes()
-        .take_while(|byte| *byte == b' ')
-        .count();
-    if nested_spaces > 3 {
-        return;
-    }
-    let bytes = &container_stripped.as_bytes()[nested_spaces..];
-    let Some(marker) = bytes.first().copied() else {
-        return;
-    };
+fn fence_candidate(content: &str) -> Option<(u8, usize, &str)> {
+    let bytes = content.as_bytes();
+    let marker = *bytes.first()?;
     if marker != b'`' && marker != b'~' {
-        return;
+        return None;
     }
     let fence_len = bytes.iter().take_while(|byte| **byte == marker).count();
     if fence_len < 3 {
+        return None;
+    }
+    Some((marker, fence_len, &content[fence_len..]))
+}
+
+/// Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
+/// from becoming quotation boundaries. Opening backtick fences reject info strings containing
+/// backticks (so inline code is not mistaken for a fence), closing fences may only be followed
+/// by whitespace, and fences opened in a list measure indentation from that item's content column.
+fn update_code_fence_state(
+    line: &str,
+    state: &mut Option<(u8, usize, usize)>,
+    list_content_indent: &mut Option<usize>,
+) {
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if line.trim().is_empty() {
         return;
     }
-    match state {
-        Some((active_marker, required_len))
-            if *active_marker == marker && fence_len >= *required_len =>
-        {
-            *state = None;
+
+    loop {
+        if let Some((active_marker, required_len, container_indent)) = *state {
+            if container_indent > 0 && leading_spaces < container_indent {
+                // An outdented line has left the list item that owned this fence. Do not carry
+                // the fence state into the following top-level quotation structure.
+                *state = None;
+                *list_content_indent = None;
+                continue;
+            }
+            let effective_indent = leading_spaces.saturating_sub(container_indent);
+            if effective_indent <= 3 {
+                let content = &line[leading_spaces..];
+                if let Some((marker, fence_len, trailing)) = fence_candidate(content)
+                    && marker == active_marker
+                    && fence_len >= required_len
+                    && trailing.chars().all(|ch| ch == ' ' || ch == '\t')
+                {
+                    *state = None;
+                }
+            }
+            return;
         }
-        Some(_) => {}
-        None => *state = Some((marker, fence_len)),
+
+        let (container_indent, effective_indent, content) =
+            if let Some(content_position) = list_marker_content_position(line, leading_spaces) {
+                *list_content_indent = Some(content_position);
+                let rest = &line[content_position..];
+                let nested_spaces = rest.bytes().take_while(|byte| *byte == b' ').count();
+                (content_position, nested_spaces, &rest[nested_spaces..])
+            } else if let Some(list_indent) = *list_content_indent
+                && leading_spaces >= list_indent
+            {
+                (
+                    list_indent,
+                    leading_spaces - list_indent,
+                    &line[leading_spaces..],
+                )
+            } else {
+                *list_content_indent = None;
+                (0, leading_spaces, &line[leading_spaces..])
+            };
+
+        if effective_indent > 3 {
+            return;
+        }
+        if let Some((marker, fence_len, trailing)) = fence_candidate(content) {
+            if marker == b'`' && trailing.contains('`') {
+                return;
+            }
+            *state = Some((marker, fence_len, container_indent));
+        }
+        return;
     }
 }
 
@@ -285,9 +343,10 @@ fn split_quotation_blocks(body: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current = Vec::new();
     let mut code_fence = None;
+    let mut list_content_indent = None;
     for (index, line) in lines.iter().enumerate() {
-        let in_code_fence = code_fence.is_some();
-        if !in_code_fence
+        update_code_fence_state(line, &mut code_fence, &mut list_content_indent);
+        if code_fence.is_none()
             && is_thematic_break(line)
             && thematic_break_introduces_quote(&lines, index)
         {
@@ -296,7 +355,6 @@ fn split_quotation_blocks(body: &str) -> Vec<String> {
         } else {
             current.push(*line);
         }
-        update_code_fence_state(line, &mut code_fence);
     }
     blocks.push(current.join("\n"));
     blocks
@@ -527,6 +585,45 @@ mod tests {
             parsed[0].note.as_deref(),
             Some("- ```md\n  ---\n  > 例\n  ---\n  ```")
         );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn inline_backtick_code_line_does_not_hide_following_quote() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n```inline```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].note.as_deref(), Some("```inline```"));
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn closing_fence_with_trailing_text_is_code_not_a_fence_close() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n```md\n```example\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].note.as_deref(), Some("```md\n```example\n```"));
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn ordered_list_item_fence_close_uses_list_content_indentation() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n10. ```\n    code\n    ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("10. ```\n    code\n    ```")
+        );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn four_space_indented_ordered_list_like_fence_is_indented_code_not_a_container_fence() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n    10. ```\n    code\n    ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[1].id, "next");
     }
 

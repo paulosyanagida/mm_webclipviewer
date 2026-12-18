@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
-import { hashTextDeterministic } from '../src/core/patch/patchMerge';
+import { buildPatchRescueMarkerId } from '../src/core/patch/patchMerge';
 
 describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () => {
   const emptyBackend = () =>
@@ -183,9 +183,12 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     const thirdId = (
       await ingestPatchItem(backend, 'Patch Owner Third', 'https://example.test/patch-owner-third')
     ).id;
-    const preExistingCollisionId = `patch-owned-marker-rescued-${hashTextDeterministic(
-      `${secondId}\u001fpatch-owned-marker\u001f0`,
-    )}`;
+    const preExistingCollisionId = buildPatchRescueMarkerId(
+      secondId,
+      'patch-owned-marker',
+      '2026-12-15T09:40:00Z',
+      0,
+    );
     await backend.upsertMarker({
       id: preExistingCollisionId,
       itemId: thirdId,
@@ -254,6 +257,94 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     expect(incomingMarkers[0]?.id).not.toBe('patch-owned-marker');
   });
 
+  it('builds rescue marker IDs with reversible UTF-8 hex provenance', () => {
+    expect(buildPatchRescueMarkerId('item-1', 'base/二者', '2026-12-15T09:40:00Z', 0)).toBe(
+      'patch-rescue-6974656d2d31-626173652fe4ba8ce88085-323032362d31322d31355430393a34303a30305a-0',
+    );
+  });
+
+  it('does not overwrite an unrelated target-item marker whose ID matches a rescue candidate', async () => {
+    const backend = emptyBackend();
+    const firstId = (
+      await ingestPatchItem(
+        backend,
+        'Patch Target Collision First',
+        'https://example.test/patch-target-collision-first',
+      )
+    ).id;
+    const targetId = (
+      await ingestPatchItem(
+        backend,
+        'Patch Target Collision Target',
+        'https://example.test/patch-target-collision-target',
+      )
+    ).id;
+    await backend.upsertMarker({
+      id: 'patch-target-marker',
+      itemId: firstId,
+      order: 10,
+      color: 'blue',
+      quote: 'first owner quote',
+      anchor: 'first owner quote',
+      created: '2026-12-15T09:30:00Z',
+    });
+    const unrelatedId = buildPatchRescueMarkerId(
+      targetId,
+      'patch-target-marker',
+      '2026-12-15T09:40:00Z',
+      0,
+    );
+    await backend.upsertMarker({
+      id: unrelatedId,
+      itemId: targetId,
+      order: 15,
+      color: 'blue',
+      quote: 'unrelated target quote',
+      note: 'unrelated target note',
+      anchor: 'unrelated target quote',
+      created: '2026-12-15T09:35:00Z',
+    });
+
+    const patch = {
+      schema: 1 as const,
+      exportedAt: '2026-12-15T10:00:00Z',
+      baseSnapshotAt: '2026-12-15T09:00:00Z',
+      sourceRuntime: 'singlehtml-memory' as const,
+      items: [
+        {
+          itemId: targetId,
+          updatedAt: '2026-12-15T10:00:00Z',
+          markers: [
+            {
+              id: 'patch-target-marker',
+              itemId: targetId,
+              order: 20,
+              color: 'teal' as const,
+              quote: 'incoming patch quote',
+              anchor: 'incoming patch quote',
+              created: '2026-12-15T09:40:00Z',
+              manual: true,
+            },
+          ],
+        },
+      ],
+    };
+    await backend.applyPatch(patch);
+    const markers = await backend.getMarkers(targetId);
+    expect(markers).toHaveLength(2);
+    const unrelated = markers.find((marker) => marker.id === unrelatedId);
+    expect(unrelated?.quote).toBe('unrelated target quote');
+    expect(unrelated?.note).toBe('unrelated target note');
+    const incoming = markers.find((marker) => marker.quote === 'incoming patch quote');
+    expect(incoming).toBeDefined();
+    expect(incoming?.id).not.toBe(unrelatedId);
+
+    await backend.applyPatch(patch);
+    const reapplied = await backend.getMarkers(targetId);
+    expect(reapplied).toHaveLength(2);
+    expect(reapplied.filter((marker) => marker.quote === 'incoming patch quote')).toHaveLength(1);
+  });
+
   it('reserves marker IDs that legitimately appear later in the same patch', async () => {
     const backend = emptyBackend();
     const firstId = (
@@ -279,9 +370,12 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
       anchor: 'first owner quote',
       created: '2026-12-15T09:30:00Z',
     });
-    const reservedLaterId = `patch-shared-marker-rescued-${hashTextDeterministic(
-      `${secondId}\u001fpatch-shared-marker\u001f0`,
-    )}`;
+    const reservedLaterId = buildPatchRescueMarkerId(
+      secondId,
+      'patch-shared-marker',
+      '2026-12-15T09:40:00Z',
+      0,
+    );
 
     const patch = {
       schema: 1 as const,

@@ -87,57 +87,134 @@ function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: numb
   return true;
 }
 
-function stripListMarkerPrefixes(input: string): string {
-  let rest = input;
+function listMarkerContentPosition(line: string, leadingSpaces: number): number | null {
+  let pos = leadingSpaces;
+  let contentPosition: number | null = null;
   for (;;) {
-    const before = rest;
-    for (const marker of ['- ', '+ ', '* ']) {
-      if (rest.startsWith(marker)) {
-        rest = rest.slice(marker.length);
-        break;
+    let markerLength = 0;
+    const marker = line[pos];
+    if ((marker === '-' || marker === '+' || marker === '*') && /[ \t]/.test(line[pos + 1] ?? '')) {
+      markerLength = 1;
+    } else {
+      let digitLength = 0;
+      while (/^\d$/.test(line[pos + digitLength] ?? '')) digitLength += 1;
+      const delimiter = line[pos + digitLength];
+      if (
+        digitLength >= 1 &&
+        digitLength <= 9 &&
+        (delimiter === '.' || delimiter === ')') &&
+        /[ \t]/.test(line[pos + digitLength + 1] ?? '')
+      ) {
+        markerLength = digitLength + 1;
       }
     }
-    if (rest !== before) continue;
-    const ordered = rest.match(/^\d{1,9}[.)] /);
-    if (ordered) rest = rest.slice(ordered[0].length);
-    if (rest === before) return rest;
+    if (markerLength === 0) break;
+    pos += markerLength;
+    const paddingStart = pos;
+    while (line[pos] === ' ' || line[pos] === '\t') pos += 1;
+    const padding = pos - paddingStart;
+    if (padding === 0) break;
+    if (padding > 4) pos = paddingStart + 1;
+    contentPosition = pos;
   }
+  return contentPosition;
 }
 
+function fenceCandidate(
+  content: string,
+): { marker: '`' | '~'; length: number; trailing: string } | null {
+  const marker = content[0];
+  if (marker !== '`' && marker !== '~') return null;
+  let length = 0;
+  while (content[length] === marker) length += 1;
+  if (length < 3) return null;
+  return { marker, length, trailing: content.slice(length) };
+}
+
+/**
+ * Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
+ * from becoming quotation boundaries. Backtick fence info strings may not contain backticks,
+ * closing fences may only be followed by whitespace, and fences opened in a list measure
+ * indentation from that item's content column.
+ */
 function updateCodeFenceState(
   line: string,
-  state: { marker: '`' | '~'; length: number } | null,
-): { marker: '`' | '~'; length: number } | null {
+  state: { marker: '`' | '~'; length: number; containerIndent: number } | null,
+  listContentIndent: number | null,
+): {
+  codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null;
+  listContentIndent: number | null;
+} {
   const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
-  if (leadingSpaces > 3) return state;
-  const containerStripped = stripListMarkerPrefixes(line.slice(leadingSpaces));
-  const nestedSpaces = containerStripped.match(/^ */)?.[0].length ?? 0;
-  if (nestedSpaces > 3) return state;
-  const rest = containerStripped.slice(nestedSpaces);
-  const marker = rest[0];
-  if (marker !== '`' && marker !== '~') return state;
-  let fenceLength = 0;
-  while (rest[fenceLength] === marker) fenceLength += 1;
-  if (fenceLength < 3) return state;
-  if (!state) return { marker, length: fenceLength };
-  if (state.marker === marker && fenceLength >= state.length) return null;
-  return state;
+  if (line.trim().length === 0) return { codeFence: state, listContentIndent };
+
+  for (;;) {
+    if (state) {
+      if (state.containerIndent > 0 && leadingSpaces < state.containerIndent) {
+        state = null;
+        listContentIndent = null;
+        continue;
+      }
+      const effectiveIndent = Math.max(0, leadingSpaces - state.containerIndent);
+      if (effectiveIndent <= 3) {
+        const candidate = fenceCandidate(line.slice(leadingSpaces));
+        if (
+          candidate &&
+          candidate.marker === state.marker &&
+          candidate.length >= state.length &&
+          /^[ \t]*$/.test(candidate.trailing)
+        ) {
+          state = null;
+        }
+      }
+      return { codeFence: state, listContentIndent };
+    }
+
+    let containerIndent = 0;
+    let effectiveIndent = leadingSpaces;
+    let content = line.slice(leadingSpaces);
+    const listContentPosition = listMarkerContentPosition(line, leadingSpaces);
+    if (listContentPosition !== null) {
+      listContentIndent = listContentPosition;
+      containerIndent = listContentPosition;
+      const rest = line.slice(listContentPosition);
+      const nestedSpaces = rest.match(/^ */)?.[0].length ?? 0;
+      effectiveIndent = nestedSpaces;
+      content = rest.slice(nestedSpaces);
+    } else if (listContentIndent !== null && leadingSpaces >= listContentIndent) {
+      containerIndent = listContentIndent;
+      effectiveIndent = leadingSpaces - listContentIndent;
+    } else {
+      listContentIndent = null;
+    }
+
+    if (effectiveIndent <= 3) {
+      const candidate = fenceCandidate(content);
+      if (candidate && !(candidate.marker === '`' && candidate.trailing.includes('`'))) {
+        state = { marker: candidate.marker, length: candidate.length, containerIndent };
+      }
+    }
+    return { codeFence: state, listContentIndent };
+  }
 }
 
 function splitQuotationBlocks(body: string): string[] {
   const lines = body.split('\n');
   const blocks: string[] = [];
   let current: string[] = [];
-  let codeFence: { marker: '`' | '~'; length: number } | null = null;
+  let codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null = null;
+  let listContentIndent: number | null = null;
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? '';
+    const updated = updateCodeFenceState(line, codeFence, listContentIndent);
+    codeFence = updated.codeFence;
+    listContentIndent = updated.listContentIndent;
     if (!codeFence && isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
       blocks.push(current.join('\n'));
       current = [];
     } else {
       current.push(line);
     }
-    codeFence = updateCodeFenceState(line, codeFence);
   }
   blocks.push(current.join('\n'));
   return blocks;
