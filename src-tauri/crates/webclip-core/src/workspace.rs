@@ -698,7 +698,7 @@ impl LibraryWorkspace {
             && bytes[16] == b'-'
             && bytes[17..21]
                 .iter()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+                .all(|byte| byte.is_ascii_digit() || byte.is_ascii_lowercase())
     }
 
     /// Validates the stronger ownership invariant required when the item row is already gone:
@@ -726,11 +726,32 @@ impl LibraryWorkspace {
             .is_some_and(|suffix| suffix.len() > 1 && suffix.starts_with('-'))
     }
 
+    fn promotion_journal_target_has_item_leaf(target_rel: &str, item_id: &str) -> bool {
+        let normalized = target_rel.trim_end_matches('/');
+        let rel_path = Path::new(normalized);
+        if rel_path.is_absolute()
+            || rel_path
+                .components()
+                .any(|component| matches!(component, std::path::Component::ParentDir))
+            || !normalized.starts_with("clips/")
+        {
+            return false;
+        }
+        let Some(leaf) = normalized.rsplit('/').next() else {
+            return false;
+        };
+        leaf == item_id
+            || leaf
+                .strip_prefix(item_id)
+                .is_some_and(|suffix| suffix.len() > 1 && suffix.starts_with('-'))
+    }
+
     /// Validates a journal target during purge, while the item row handed to this operation is
     /// still trusted evidence. Once a clip path exists, only that exact path may be cleaned from
     /// the journal. For an interrupted pre-projection link-only item there is no trusted path yet,
-    /// so apply the stricter complete-generated-ID validation and fail closed when any persisted
-    /// item ID is hyphen-adjacent and could make the leaf owner ambiguous.
+    /// so require the full item-owned leaf and fail closed when any persisted item ID is
+    /// hyphen-adjacent and could make the leaf owner ambiguous. This still supports legacy
+    /// unsuffixed IDs because the row itself proves that the item exists.
     fn journal_target_is_valid_for_item(
         &self,
         journal: &LinkOnlyPromotionJournal,
@@ -743,7 +764,7 @@ impl LibraryWorkspace {
         if !item.path.is_empty() {
             return target == item.path.trim_end_matches('/');
         }
-        Self::orphaned_promotion_journal_target_is_valid(&journal.target_path, &journal.item_id)
+        Self::promotion_journal_target_has_item_leaf(&journal.target_path, &journal.item_id)
             && !self
                 .state
                 .has_item_id_prefix_conflict(&journal.item_id)
@@ -7134,6 +7155,81 @@ mod tests {
             journal_path.exists(),
             "the ambiguous journal must remain as recovery evidence"
         );
+    }
+
+    #[test]
+    fn purge_journal_cleanup_supports_legacy_unsuffixed_item_id_when_unambiguous() {
+        let dir = tempdir().expect("tempdir");
+        let legacy_id = "wc-20261215-1000";
+        let target_rel = format!("clips/2026/12/15/{legacy_id}-legacy/");
+        let target_dir = dir.path().join(target_rel.trim_end_matches('/'));
+        fs::create_dir_all(&target_dir).expect("mkdir target");
+        fs::write(target_dir.join("article.md"), "legacy leftover").expect("write leftover");
+        write_catalog_jsonl_atomic(
+            &dir.path().join("catalog.jsonl"),
+            &[CatalogRecord {
+                schema: 1,
+                id: legacy_id.into(),
+                title: "Legacy link-only".into(),
+                url: "https://example.test/legacy-link-only".into(),
+                host: "example.test".into(),
+                format: ClipFormat::Html,
+                path: String::new(),
+                file_stem: "legacy".into(),
+                saved_at: "2026-12-15T10:00:00Z".into(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                size_bytes: 0,
+                excerpt: String::new(),
+                cover_url: None,
+                cover_path: None,
+                link_only: true,
+                pages: None,
+                duration_sec: None,
+                dimensions: None,
+                children: Vec::new(),
+            }],
+        )
+        .expect("write catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: legacy_id.into(),
+            target_path: target_rel.clone(),
+            file_stem: "legacy".into(),
+            note_target: format!("{target_rel}legacy_note.md"),
+            quotation_target: format!("{target_rel}legacy_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal).expect("write journal");
+        let journal_path = ws.promotion_journal_path(legacy_id).expect("journal path");
+
+        ws.purge_items(&[legacy_id.into()])
+            .expect("purge legacy item");
+        assert!(
+            !target_dir.exists(),
+            "an unambiguous legacy item ID remains a valid owner for purge-time journal cleanup"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the journal can be removed once the validated legacy target is gone"
+        );
+    }
+
+    #[test]
+    fn generated_clip_item_id_validation_accepts_spec_base32_suffix() {
+        assert!(LibraryWorkspace::is_generated_clip_item_id(
+            "wc-20261031-0142-a9k2"
+        ));
+        assert!(!LibraryWorkspace::is_generated_clip_item_id(
+            "wc-20261031-0142"
+        ));
+        assert!(!LibraryWorkspace::is_generated_clip_item_id(
+            "wc-20261031-0142-A9K2"
+        ));
     }
 
     #[test]
