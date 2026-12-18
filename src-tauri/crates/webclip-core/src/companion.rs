@@ -213,9 +213,44 @@ fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
     true
 }
 
-fn list_marker_content_position(line: &str, leading_spaces: usize) -> Option<usize> {
+#[derive(Clone, Copy)]
+struct Indentation {
+    position: usize,
+    column: usize,
+}
+
+#[derive(Clone, Copy)]
+struct ListContentPosition {
+    position: usize,
+    column: usize,
+    content_indent: usize,
+}
+
+fn advance_whitespace_column(column: usize, byte: u8) -> usize {
+    if byte == b'\t' {
+        column + (4 - (column % 4))
+    } else {
+        column + 1
+    }
+}
+
+fn measure_leading_whitespace(line: &str) -> Indentation {
+    let mut position = 0;
+    let mut column = 0;
+    while let Some(byte) = line.as_bytes().get(position).copied() {
+        if byte != b' ' && byte != b'\t' {
+            break;
+        }
+        column = advance_whitespace_column(column, byte);
+        position += 1;
+    }
+    Indentation { position, column }
+}
+
+fn list_marker_content_position(line: &str, leading: Indentation) -> Option<ListContentPosition> {
     let bytes = line.as_bytes();
-    let mut pos = leading_spaces;
+    let mut pos = leading.position;
+    let mut column = leading.column;
     let mut content_position = None;
     loop {
         let marker_len = if matches!(bytes.get(pos), Some(b'-' | b'+' | b'*'))
@@ -223,8 +258,9 @@ fn list_marker_content_position(line: &str, leading_spaces: usize) -> Option<usi
         {
             1
         } else {
-            let digit_len = bytes[pos..]
+            let digit_len = bytes
                 .iter()
+                .skip(pos)
                 .take_while(|byte| byte.is_ascii_digit())
                 .count();
             if (1..=9).contains(&digit_len)
@@ -240,18 +276,34 @@ fn list_marker_content_position(line: &str, leading_spaces: usize) -> Option<usi
             break;
         }
         pos += marker_len;
-        let padding_start = pos;
-        while matches!(bytes.get(pos), Some(b' ' | b'\t')) {
+        column += marker_len;
+        let marker_end_column = column;
+        let padding_start_column = column;
+        while let Some(byte) = bytes.get(pos).copied() {
+            if byte != b' ' && byte != b'\t' {
+                break;
+            }
+            column = advance_whitespace_column(column, byte);
             pos += 1;
         }
-        let padding = pos - padding_start;
+        let padding = column - padding_start_column;
         if padding == 0 {
             break;
         }
         if padding > 4 {
-            pos = padding_start + 1;
+            let content_column = marker_end_column + 1;
+            content_position = Some(ListContentPosition {
+                position: pos,
+                column: content_column,
+                content_indent: column - content_column,
+            });
+            break;
         }
-        content_position = Some(pos);
+        content_position = Some(ListContentPosition {
+            position: pos,
+            column,
+            content_indent: 0,
+        });
     }
     content_position
 }
@@ -273,28 +325,30 @@ fn fence_candidate(content: &str) -> Option<(u8, usize, &str)> {
 /// from becoming quotation boundaries. Opening backtick fences reject info strings containing
 /// backticks (so inline code is not mistaken for a fence), closing fences may only be followed
 /// by whitespace, and fences opened in a list measure indentation from that item's content column.
+/// Indentation is compared in tab-stop-expanded visual columns while string slices keep their
+/// original byte offsets.
 fn update_code_fence_state(
     line: &str,
     state: &mut Option<(u8, usize, usize)>,
     list_content_indent: &mut Option<usize>,
 ) {
-    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    let leading = measure_leading_whitespace(line);
     if line.trim().is_empty() {
         return;
     }
 
     loop {
         if let Some((active_marker, required_len, container_indent)) = *state {
-            if container_indent > 0 && leading_spaces < container_indent {
+            if container_indent > 0 && leading.column < container_indent {
                 // An outdented line has left the list item that owned this fence. Do not carry
                 // the fence state into the following top-level quotation structure.
                 *state = None;
                 *list_content_indent = None;
                 continue;
             }
-            let effective_indent = leading_spaces.saturating_sub(container_indent);
+            let effective_indent = leading.column.saturating_sub(container_indent);
             if effective_indent <= 3 {
-                let content = &line[leading_spaces..];
+                let content = &line[leading.position..];
                 if let Some((marker, fence_len, trailing)) = fence_candidate(content)
                     && marker == active_marker
                     && fence_len >= required_len
@@ -307,22 +361,24 @@ fn update_code_fence_state(
         }
 
         let (container_indent, effective_indent, content) =
-            if let Some(content_position) = list_marker_content_position(line, leading_spaces) {
-                *list_content_indent = Some(content_position);
-                let rest = &line[content_position..];
-                let nested_spaces = rest.bytes().take_while(|byte| *byte == b' ').count();
-                (content_position, nested_spaces, &rest[nested_spaces..])
+            if let Some(content_position) = list_marker_content_position(line, leading) {
+                *list_content_indent = Some(content_position.column);
+                (
+                    content_position.column,
+                    content_position.content_indent,
+                    &line[content_position.position..],
+                )
             } else if let Some(list_indent) = *list_content_indent
-                && leading_spaces >= list_indent
+                && leading.column >= list_indent
             {
                 (
                     list_indent,
-                    leading_spaces - list_indent,
-                    &line[leading_spaces..],
+                    leading.column - list_indent,
+                    &line[leading.position..],
                 )
             } else {
                 *list_content_indent = None;
-                (0, leading_spaces, &line[leading_spaces..])
+                (0, leading.column, &line[leading.position..])
             };
 
         if effective_indent > 3 {
@@ -586,6 +642,22 @@ mod tests {
             Some("- ```md\n  ---\n  > 例\n  ---\n  ```")
         );
         assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn tab_indented_list_fence_content_does_not_split_following_quote() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some(
+                "- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```"
+            )
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
     }
 
     #[test]

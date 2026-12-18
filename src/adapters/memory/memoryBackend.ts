@@ -930,6 +930,7 @@ export class MemoryBackend implements BackendPort {
     const reservedOutsideItem = new Set(
       this.markers.filter((marker) => marker.itemId !== itemId).map((marker) => marker.id),
     );
+    const importOriginalIds = new Set(markers.map((marker) => marker.id));
     const seen = new Set<string>();
     return markers.map((marker) => {
       let id = marker.id;
@@ -938,7 +939,11 @@ export class MemoryBackend implements BackendPort {
       if (!firstInImport || reservedOutsideItem.has(id)) {
         for (let attempt = 1; ; attempt += 1) {
           const candidate = `${marker.id}-rescued-${attempt}`;
-          if (!reservedOutsideItem.has(candidate) && !seen.has(candidate)) {
+          if (
+            !reservedOutsideItem.has(candidate) &&
+            !seen.has(candidate) &&
+            !importOriginalIds.has(candidate)
+          ) {
             seen.add(candidate);
             id = candidate;
             break;

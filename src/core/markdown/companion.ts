@@ -87,9 +87,35 @@ function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: numb
   return true;
 }
 
-function listMarkerContentPosition(line: string, leadingSpaces: number): number | null {
-  let pos = leadingSpaces;
-  let contentPosition: number | null = null;
+interface Indentation {
+  readonly index: number;
+  readonly column: number;
+}
+
+interface ListContentPosition {
+  readonly position: number;
+  readonly column: number;
+  readonly contentIndent: number;
+}
+
+function advanceWhitespaceColumn(column: number, char: string): number {
+  return char === '\t' ? column + (4 - (column % 4)) : column + 1;
+}
+
+function measureLeadingWhitespace(line: string): Indentation {
+  let index = 0;
+  let column = 0;
+  while (line[index] === ' ' || line[index] === '\t') {
+    column = advanceWhitespaceColumn(column, line[index] ?? ' ');
+    index += 1;
+  }
+  return { index, column };
+}
+
+function listMarkerContentPosition(line: string, leading: Indentation): ListContentPosition | null {
+  let pos = leading.index;
+  let column = leading.column;
+  let contentPosition: ListContentPosition | null = null;
   for (;;) {
     let markerLength = 0;
     const marker = line[pos];
@@ -110,12 +136,25 @@ function listMarkerContentPosition(line: string, leadingSpaces: number): number 
     }
     if (markerLength === 0) break;
     pos += markerLength;
-    const paddingStart = pos;
-    while (line[pos] === ' ' || line[pos] === '\t') pos += 1;
-    const padding = pos - paddingStart;
+    column += markerLength;
+    const markerEndColumn = column;
+    const paddingStartColumn = column;
+    while (line[pos] === ' ' || line[pos] === '\t') {
+      column = advanceWhitespaceColumn(column, line[pos] ?? ' ');
+      pos += 1;
+    }
+    const padding = column - paddingStartColumn;
     if (padding === 0) break;
-    if (padding > 4) pos = paddingStart + 1;
-    contentPosition = pos;
+    if (padding > 4) {
+      const contentColumn = markerEndColumn + 1;
+      contentPosition = {
+        position: pos,
+        column: contentColumn,
+        contentIndent: column - contentColumn,
+      };
+      break;
+    }
+    contentPosition = { position: pos, column, contentIndent: 0 };
   }
   return contentPosition;
 }
@@ -135,7 +174,8 @@ function fenceCandidate(
  * Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
  * from becoming quotation boundaries. Backtick fence info strings may not contain backticks,
  * closing fences may only be followed by whitespace, and fences opened in a list measure
- * indentation from that item's content column.
+ * indentation from that item's content column. Indentation is compared in tab-stop-expanded
+ * visual columns while string slices keep their original offsets.
  */
 function updateCodeFenceState(
   line: string,
@@ -145,19 +185,19 @@ function updateCodeFenceState(
   codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null;
   listContentIndent: number | null;
 } {
-  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  const leading = measureLeadingWhitespace(line);
   if (line.trim().length === 0) return { codeFence: state, listContentIndent };
 
   for (;;) {
     if (state) {
-      if (state.containerIndent > 0 && leadingSpaces < state.containerIndent) {
+      if (state.containerIndent > 0 && leading.column < state.containerIndent) {
         state = null;
         listContentIndent = null;
         continue;
       }
-      const effectiveIndent = Math.max(0, leadingSpaces - state.containerIndent);
+      const effectiveIndent = Math.max(0, leading.column - state.containerIndent);
       if (effectiveIndent <= 3) {
-        const candidate = fenceCandidate(line.slice(leadingSpaces));
+        const candidate = fenceCandidate(line.slice(leading.index));
         if (
           candidate &&
           candidate.marker === state.marker &&
@@ -171,19 +211,17 @@ function updateCodeFenceState(
     }
 
     let containerIndent = 0;
-    let effectiveIndent = leadingSpaces;
-    let content = line.slice(leadingSpaces);
-    const listContentPosition = listMarkerContentPosition(line, leadingSpaces);
+    let effectiveIndent = leading.column;
+    let content = line.slice(leading.index);
+    const listContentPosition = listMarkerContentPosition(line, leading);
     if (listContentPosition !== null) {
-      listContentIndent = listContentPosition;
-      containerIndent = listContentPosition;
-      const rest = line.slice(listContentPosition);
-      const nestedSpaces = rest.match(/^ */)?.[0].length ?? 0;
-      effectiveIndent = nestedSpaces;
-      content = rest.slice(nestedSpaces);
-    } else if (listContentIndent !== null && leadingSpaces >= listContentIndent) {
+      listContentIndent = listContentPosition.column;
+      containerIndent = listContentPosition.column;
+      effectiveIndent = listContentPosition.contentIndent;
+      content = line.slice(listContentPosition.position);
+    } else if (listContentIndent !== null && leading.column >= listContentIndent) {
       containerIndent = listContentIndent;
-      effectiveIndent = leadingSpaces - listContentIndent;
+      effectiveIndent = leading.column - listContentIndent;
     } else {
       listContentIndent = null;
     }

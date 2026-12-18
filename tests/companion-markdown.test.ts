@@ -169,6 +169,35 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(parsed[1]?.id).toBe('next');
   });
 
+  it('keeps tab-indented list fence content inside the inline note', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '- ```md',
+      '\ttext',
+      '  ---',
+      '  > sample',
+      '  <!-- wc:id=sample color=blue order=10 -->',
+      '  ```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.id).toBe('first');
+    expect(parsed[0]?.note).toBe(
+      '- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```',
+    );
+    expect(parsed[1]?.id).toBe('next');
+  });
+
   it('does not treat an inline backtick code line as a fence that hides the next quote', () => {
     const markdown = [
       '# Review_quotation',

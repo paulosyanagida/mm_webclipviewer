@@ -109,6 +109,41 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     ).toBe(true);
   });
 
+  it('reserves replaceMarkers IDs that legitimately appear later in the same input', async () => {
+    const backend = emptyBackend();
+    const itemId = (
+      await ingestPatchItem(
+        backend,
+        'Replace Reserve Target',
+        'https://example.test/replace-reserve-target',
+      )
+    ).id;
+    const markerAt = (id: string, order: number, quote: string) => ({
+      id,
+      itemId,
+      order,
+      color: 'blue' as const,
+      quote,
+      anchor: quote,
+      created: '2026-12-15T09:40:00Z',
+      manual: true,
+    });
+
+    const replaced = await backend.replaceMarkers(itemId, [
+      markerAt('x', 10, 'first x quote'),
+      markerAt('x', 20, 'duplicate x quote'),
+      markerAt('x-rescued-1', 30, 'original later quote'),
+    ]);
+
+    expect(replaced.map((marker) => marker.id)).toEqual(['x', 'x-rescued-2', 'x-rescued-1']);
+    expect(replaced.map((marker) => marker.quote)).toEqual([
+      'first x quote',
+      'duplicate x quote',
+      'original later quote',
+    ]);
+    expect(new Set(replaced.map((marker) => marker.id)).size).toBe(3);
+  });
+
   it('reassigns replaceMarkers IDs owned by other items instead of mixing ownership', async () => {
     const backend = emptyBackend();
     const firstId = (
