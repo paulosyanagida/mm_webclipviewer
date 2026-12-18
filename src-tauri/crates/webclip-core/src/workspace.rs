@@ -3846,6 +3846,92 @@ mod tests {
     }
 
     #[test]
+    fn open_completes_journaled_promotion_interrupted_after_catalog_state_projection() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Projected Interrupted Promotion",
+                    "https://example.test/projected-interrupted-promotion",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "投影後中断メモ").expect("seed note");
+        upsert_test_marker(
+            &mut ws,
+            &item_id,
+            "projected-mk",
+            70.0,
+            "投影後中断引用",
+            Some("投影後引用メモ"),
+        );
+
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let journal = ws
+            .begin_link_only_promotion(&created.item, &target_rel, "2026-12-15T10:00:30Z")
+            .expect("begin journaled promotion");
+        let projected = ws
+            .record_link_only_promotion_projected(&journal, "2026-12-15T10:00:31Z")
+            .expect("record projection boundary");
+        assert_eq!(projected.status, "catalog-state-projected");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        let clip_dir = dir.path().join(&target_rel);
+        fs::write(clip_dir.join("article.md"), "投影済み本文").expect("write article");
+        let mut catalog = read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let rec = catalog
+            .iter_mut()
+            .find(|record| record.id == item_id)
+            .expect("catalog record");
+        rec.path = target_rel.clone();
+        rec.link_only = false;
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &catalog)
+            .expect("rewrite catalog as projected");
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen projected interruption");
+        assert!(
+            !journal_path.exists(),
+            "completed projected migration must remove its journal"
+        );
+        assert!(
+            !dir.path()
+                .join(format!("notes/{item_id}/{stem}_note.md"))
+                .exists(),
+            "verified legacy note must be cleaned after projected migration"
+        );
+        assert!(
+            !dir.path()
+                .join(format!("notes/{item_id}/{stem}_quotation.md"))
+                .exists(),
+            "verified legacy quotation must be cleaned after projected migration"
+        );
+        assert_eq!(
+            reopened.get_note(&item_id).expect("note after recovery"),
+            "投影後中断メモ"
+        );
+        let quotation =
+            fs::read_to_string(clip_dir.join(format!("{stem}_quotation.md"))).expect("quotation");
+        assert!(quotation.contains("投影後中断引用"));
+        assert!(read_matching_files(&clip_dir, "conflict-promotion").is_empty());
+        assert_eq!(
+            search_result_ids(&reopened, "投影後引用メモ"),
+            vec![item_id.clone()]
+        );
+    }
+
+    #[test]
     fn rescue_scans_legacy_annotation_stems_instead_of_only_current_file_stem() {
         let dir = tempdir().expect("tempdir");
         let item_id = "wc-legacy-stem";
