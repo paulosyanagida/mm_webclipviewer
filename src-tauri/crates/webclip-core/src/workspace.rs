@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::catalog::{read_catalog_jsonl, write_catalog_jsonl_atomic};
 use crate::companion::{
     format_note_for_disk, serialize_quotation_markdown, strip_note_disk_header, write_bytes_atomic,
@@ -38,6 +40,78 @@ struct PatchBaselineItem {
 struct WorkspacePatchBaseline {
     exported_at: String,
     items: HashMap<String, PatchBaselineItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompanionAnnotationKind {
+    Note,
+    Quotation,
+}
+
+impl CompanionAnnotationKind {
+    fn file_name(self, file_stem: &str) -> String {
+        match self {
+            Self::Note => format!("{file_stem}_note.md"),
+            Self::Quotation => format!("{file_stem}_quotation.md"),
+        }
+    }
+
+    /// Candidate legacy locations for link-only annotations. Quotation files are read from both
+    /// the schema-intended `quotes/<id>/` location and the legacy `notes/<id>/` location so that
+    /// already-written user data is never orphaned during promotion.
+    fn legacy_rel_paths(self, item_id: &str, file_stem: &str) -> Vec<String> {
+        let file_name = self.file_name(file_stem);
+        match self {
+            Self::Note => vec![format!("notes/{item_id}/{file_name}")],
+            Self::Quotation => vec![
+                format!("quotes/{item_id}/{file_name}"),
+                format!("notes/{item_id}/{file_name}"),
+            ],
+        }
+    }
+
+    fn legacy_dirs(self, item_id: &str) -> Vec<String> {
+        match self {
+            Self::Note => vec![format!("notes/{item_id}")],
+            Self::Quotation => vec![format!("quotes/{item_id}"), format!("notes/{item_id}")],
+        }
+    }
+
+    fn file_suffix(self) -> &'static str {
+        match self {
+            Self::Note => "_note.md",
+            Self::Quotation => "_quotation.md",
+        }
+    }
+
+    fn conflict_prefix(self, file_stem: &str) -> String {
+        match self {
+            Self::Note => format!("{file_stem}_note.conflict-promotion-"),
+            Self::Quotation => format!("{file_stem}_quotation.conflict-promotion-"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LegacyAnnotationFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct LinkOnlyPromotionJournal {
+    schema: u32,
+    item_id: String,
+    target_path: String,
+    file_stem: String,
+    note_target: String,
+    quotation_target: String,
+    legacy_note_paths: Vec<String>,
+    legacy_quotation_paths: Vec<String>,
+    status: String,
+    created_at: String,
+    updated_at: String,
 }
 
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
@@ -80,6 +154,7 @@ impl LibraryWorkspace {
             content_item_ids_since_baseline: HashSet::new(),
             structure_changes_since_baseline: 0,
         };
+        workspace.recover_link_only_annotation_migrations()?;
         let has_active_items = workspace.state.get_nav_counts()?.all > 0;
         if has_active_items && workspace.index.document_count()? == 0 {
             workspace.rebuild_index()?;
@@ -534,13 +609,22 @@ impl LibraryWorkspace {
                 let _ = fs::remove_dir_all(&canon_dir);
             }
 
-            if let Ok(notes_dir) = self.safe_join(&format!("notes/{}", item.id))
-                && notes_dir.exists()
-                && let Ok(canon_notes) = fs::canonicalize(&notes_dir)
-                && canon_notes.starts_with(&canon_root)
-                && canon_notes != canon_root
+            for annotation_root in ["notes", "quotes"] {
+                if let Ok(annotation_dir) =
+                    self.safe_join(&format!("{annotation_root}/{}", item.id))
+                    && annotation_dir.exists()
+                    && let Ok(canon_dir) = fs::canonicalize(&annotation_dir)
+                    && canon_dir.starts_with(&canon_root)
+                    && canon_dir != canon_root
+                {
+                    let _ = fs::remove_dir_all(&canon_dir);
+                }
+            }
+
+            if let Ok(journal_path) = self.promotion_journal_path(&item.id)
+                && journal_path.exists()
             {
-                let _ = fs::remove_dir_all(&canon_notes);
+                let _ = fs::remove_file(journal_path);
             }
         }
 
@@ -869,6 +953,521 @@ impl LibraryWorkspace {
         Ok(updated)
     }
 
+    fn annotation_file_stem(item: &ClipItem) -> String {
+        item.file_stem
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&item.id)
+            .to_string()
+    }
+
+    fn join_rel_file(rel_dir: &str, file_name: &str) -> String {
+        format!("{}/{}", rel_dir.trim_end_matches('/'), file_name)
+    }
+
+    /// Returns true when `path` or any parent below the workspace root is a symlink. The root
+    /// itself may legitimately be reached through an OS-level symlink (for example `/tmp`), so the
+    /// check intentionally stops at the configured root.
+    fn path_or_parent_is_symlink(&self, path: &Path) -> bool {
+        let root = self.root.as_path();
+        let mut current = Some(path);
+        while let Some(candidate) = current {
+            if candidate == root || !candidate.starts_with(root) {
+                break;
+            }
+            if fs::symlink_metadata(candidate)
+                .map(|metadata| metadata.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+            current = candidate.parent();
+        }
+        false
+    }
+
+    fn ensure_no_symlinked_workspace_path(&self, path: &Path) -> CoreResult<()> {
+        if self.path_or_parent_is_symlink(path) {
+            return Err(CoreError::PathTraversal {
+                path: path.display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn is_safe_workspace_regular_file(&self, path: &Path) -> bool {
+        !self.path_or_parent_is_symlink(path) && is_regular_file_no_symlink(path)
+    }
+
+    fn write_bytes_verified(&self, path: &Path, bytes: &[u8]) -> CoreResult<()> {
+        self.ensure_no_symlinked_workspace_path(path)?;
+        write_bytes_atomic(path, bytes)?;
+        let written = fs::read(path)?;
+        if written != bytes {
+            return Err(CoreError::InvalidInput(format!(
+                "write verification failed for {}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    fn read_legacy_annotation_files(
+        &self,
+        item: &ClipItem,
+        kind: CompanionAnnotationKind,
+    ) -> CoreResult<Vec<LegacyAnnotationFile>> {
+        let stem = Self::annotation_file_stem(item);
+        let mut files = Vec::new();
+        let mut seen = HashSet::new();
+        for rel_path in kind.legacy_rel_paths(&item.id, &stem) {
+            let abs_path = self.safe_join(&rel_path)?;
+            if self.is_safe_workspace_regular_file(&abs_path) && seen.insert(abs_path.clone()) {
+                files.push(LegacyAnnotationFile {
+                    rel_path,
+                    bytes: fs::read(&abs_path)?,
+                    abs_path,
+                });
+            }
+        }
+
+        // Legacy workspaces may predate the stable `file_stem` projection or may have been written
+        // before a title rename. Rescue every canonical companion suffix in the item's legacy dirs,
+        // not only the filename implied by the current stem; differing stems become conflict copies.
+        for dir_rel in kind.legacy_dirs(&item.id) {
+            let dir = self.safe_join(&dir_rel)?;
+            if self.path_or_parent_is_symlink(&dir) || !dir.is_dir() {
+                continue;
+            }
+            let mut entries = Vec::new();
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.ends_with(kind.file_suffix()) && !name.contains(".conflict") {
+                    entries.push((name, entry.path()));
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (_, abs_path) in entries {
+                if !self.is_safe_workspace_regular_file(&abs_path) || !seen.insert(abs_path.clone())
+                {
+                    continue;
+                }
+                let rel_path = abs_path
+                    .strip_prefix(&self.root)
+                    .unwrap_or(&abs_path)
+                    .to_string_lossy()
+                    .replace(std::path::MAIN_SEPARATOR, "/");
+                files.push(LegacyAnnotationFile {
+                    rel_path,
+                    bytes: fs::read(&abs_path)?,
+                    abs_path,
+                });
+            }
+        }
+        Ok(files)
+    }
+
+    fn annotation_bytes_are_preserved(
+        &self,
+        target_path: &Path,
+        kind: CompanionAnnotationKind,
+        file_stem: &str,
+        bytes: &[u8],
+    ) -> CoreResult<bool> {
+        if self.is_safe_workspace_regular_file(target_path) && fs::read(target_path)? == bytes {
+            return Ok(true);
+        }
+        let Some(dir) = target_path.parent() else {
+            return Ok(false);
+        };
+        if !dir.is_dir() {
+            return Ok(false);
+        }
+        let prefix = kind.conflict_prefix(file_stem);
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(&prefix) && fs::read(entry.path())? == bytes {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Preserves a differing legacy annotation as a conflict copy in the promoted clip directory.
+    /// The active annotation is never overwritten; identical bytes are not duplicated.
+    fn preserve_annotation_conflict(
+        &self,
+        target_path: &Path,
+        kind: CompanionAnnotationKind,
+        file_stem: &str,
+        bytes: &[u8],
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        if self.annotation_bytes_are_preserved(target_path, kind, file_stem, bytes)? {
+            return Ok(());
+        }
+        let Some(dir) = target_path.parent() else {
+            return Err(CoreError::InvalidInput(
+                "promotion conflict target has no parent directory".into(),
+            ));
+        };
+        fs::create_dir_all(dir)?;
+        let stamp = now_iso.replace([':', '.'], "-");
+        let prefix = kind.conflict_prefix(file_stem);
+        for attempt in 0..100usize {
+            let suffix = if attempt == 0 {
+                stamp.clone()
+            } else {
+                format!("{stamp}-{attempt}")
+            };
+            let conflict_path = dir.join(format!("{prefix}{suffix}.md"));
+            if conflict_path.exists() {
+                if self.is_safe_workspace_regular_file(&conflict_path)
+                    && fs::read(&conflict_path)? == bytes
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.write_bytes_verified(&conflict_path, bytes)?;
+            return Ok(());
+        }
+        Err(CoreError::InvalidInput(format!(
+            "could not allocate a promotion conflict filename in {}",
+            dir.display()
+        )))
+    }
+
+    /// Copies link-only annotations into the promoted clip directory without deleting legacy files.
+    /// Every write is read back byte-for-byte; differing pre-existing content is preserved as a
+    /// conflict copy instead of being overwritten (REQ-DATA-03 / REQ-INGEST-02).
+    fn stage_annotation_files_for_promotion(
+        &self,
+        item: &ClipItem,
+        target_rel_dir: &str,
+        kind: CompanionAnnotationKind,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        let stem = Self::annotation_file_stem(item);
+        let target_rel = Self::join_rel_file(target_rel_dir, &kind.file_name(&stem));
+        let target_path = self.safe_join(&target_rel)?;
+        let legacy_files = self.read_legacy_annotation_files(item, kind)?;
+        if legacy_files.is_empty() {
+            return Ok(());
+        }
+        self.ensure_no_symlinked_workspace_path(&target_path)?;
+        if target_path.exists() && !is_regular_file_no_symlink(&target_path) {
+            return Err(CoreError::InvalidInput(format!(
+                "annotation target is not a regular file: {}",
+                target_path.display()
+            )));
+        }
+
+        let mut unique_files: Vec<&LegacyAnnotationFile> = Vec::new();
+        for file in &legacy_files {
+            if !unique_files
+                .iter()
+                .any(|existing| existing.bytes == file.bytes)
+            {
+                unique_files.push(file);
+            }
+        }
+        let primary = unique_files[0];
+        let authoritative = if self.is_safe_workspace_regular_file(&target_path) {
+            fs::read(&target_path)?
+        } else {
+            self.write_bytes_verified(&target_path, &primary.bytes)?;
+            primary.bytes.clone()
+        };
+
+        for file in unique_files {
+            if file.bytes != authoritative {
+                self.preserve_annotation_conflict(&target_path, kind, &stem, &file.bytes, now_iso)?;
+            }
+        }
+
+        for file in self.read_legacy_annotation_files(item, kind)? {
+            if !self.annotation_bytes_are_preserved(&target_path, kind, &stem, &file.bytes)? {
+                return Err(CoreError::InvalidInput(format!(
+                    "legacy annotation bytes were not verified at the promotion destination: {}",
+                    file.rel_path
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes legacy annotation files only after their exact bytes are present in either the active
+    /// promoted companion file or a verified conflict copy. Partial cleanup is safe because rescue
+    /// re-runs this check idempotently.
+    fn cleanup_annotation_legacy_files(
+        &self,
+        item: &ClipItem,
+        target_rel_dir: &str,
+        kind: CompanionAnnotationKind,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        let stem = Self::annotation_file_stem(item);
+        let target_rel = Self::join_rel_file(target_rel_dir, &kind.file_name(&stem));
+        let target_path = self.safe_join(&target_rel)?;
+        for file in self.read_legacy_annotation_files(item, kind)? {
+            if !self.annotation_bytes_are_preserved(&target_path, kind, &stem, &file.bytes)? {
+                self.preserve_annotation_conflict(&target_path, kind, &stem, &file.bytes, now_iso)?;
+            }
+            if !self.annotation_bytes_are_preserved(&target_path, kind, &stem, &file.bytes)? {
+                return Err(CoreError::InvalidInput(format!(
+                    "refusing to delete unpreserved legacy annotation {}",
+                    file.rel_path
+                )));
+            }
+            fs::remove_file(&file.abs_path)?;
+        }
+
+        for rel_path in kind.legacy_rel_paths(&item.id, &stem) {
+            let abs_path = self.safe_join(&rel_path)?;
+            if let Some(parent) = abs_path.parent() {
+                let _ = fs::remove_dir(parent);
+            }
+        }
+        Ok(())
+    }
+
+    fn promotion_journal_file_key(item_id: &str) -> String {
+        let mut out = String::new();
+        for byte in item_id.as_bytes() {
+            let b = *byte;
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    }
+
+    fn promotion_journal_path(&self, item_id: &str) -> CoreResult<PathBuf> {
+        self.safe_join(&format!(
+            ".webclip-migrations/link-only-promotion/{}.json",
+            Self::promotion_journal_file_key(item_id)
+        ))
+    }
+
+    fn write_promotion_journal(&self, journal: &LinkOnlyPromotionJournal) -> CoreResult<()> {
+        let path = self.promotion_journal_path(&journal.item_id)?;
+        let raw = serde_json::to_string_pretty(journal)?;
+        self.write_bytes_verified(&path, raw.as_bytes())
+    }
+
+    /// Starts an idempotent promotion migration before catalog/state references move. The journal is
+    /// intentionally file-based (rather than a schema migration) so interrupted migrations can be
+    /// resumed for the same item ID without changing `state.db` in this hotfix slice.
+    fn begin_link_only_promotion(
+        &self,
+        item: &ClipItem,
+        target_rel_dir: &str,
+        now_iso: &str,
+    ) -> CoreResult<LinkOnlyPromotionJournal> {
+        let stem = Self::annotation_file_stem(item);
+        let note_target = Self::join_rel_file(
+            target_rel_dir,
+            &CompanionAnnotationKind::Note.file_name(&stem),
+        );
+        let quotation_target = Self::join_rel_file(
+            target_rel_dir,
+            &CompanionAnnotationKind::Quotation.file_name(&stem),
+        );
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item.id.clone(),
+            target_path: target_rel_dir.to_string(),
+            file_stem: stem.clone(),
+            note_target,
+            quotation_target,
+            legacy_note_paths: CompanionAnnotationKind::Note.legacy_rel_paths(&item.id, &stem),
+            legacy_quotation_paths: CompanionAnnotationKind::Quotation
+                .legacy_rel_paths(&item.id, &stem),
+            status: "started".into(),
+            created_at: now_iso.into(),
+            updated_at: now_iso.into(),
+        };
+        self.write_promotion_journal(&journal)?;
+
+        for kind in [
+            CompanionAnnotationKind::Note,
+            CompanionAnnotationKind::Quotation,
+        ] {
+            self.stage_annotation_files_for_promotion(item, target_rel_dir, kind, now_iso)?;
+        }
+
+        let mut verified = journal;
+        verified.status = "files-verified".into();
+        verified.updated_at = now_iso.into();
+        self.write_promotion_journal(&verified)?;
+        Ok(verified)
+    }
+
+    /// Records that the catalog write and `state.db` projection for this promotion have both
+    /// succeeded. Cleanup is keyed to this explicit boundary rather than to file copying alone.
+    fn record_link_only_promotion_projected(
+        &self,
+        journal: &LinkOnlyPromotionJournal,
+        now_iso: &str,
+    ) -> CoreResult<LinkOnlyPromotionJournal> {
+        let mut projected = journal.clone();
+        projected.status = "catalog-state-projected".into();
+        projected.updated_at = now_iso.into();
+        self.write_promotion_journal(&projected)?;
+        Ok(projected)
+    }
+
+    /// Completes promotion cleanup only after catalog/state projection has successfully moved the
+    /// item reference to the clip directory. Legacy files remain in place if any earlier step fails.
+    fn finish_link_only_promotion(
+        &mut self,
+        journal: &LinkOnlyPromotionJournal,
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        let item = self
+            .state
+            .get_item_including_trashed(&journal.item_id)?
+            .ok_or_else(|| CoreError::NotFound(journal.item_id.clone()))?;
+        for kind in [
+            CompanionAnnotationKind::Note,
+            CompanionAnnotationKind::Quotation,
+        ] {
+            self.cleanup_annotation_legacy_files(&item, &journal.target_path, kind, now_iso)?;
+        }
+        let mut completed = journal.clone();
+        completed.status = "completed".into();
+        completed.updated_at = now_iso.into();
+        self.write_promotion_journal(&completed)?;
+        let journal_path = self.promotion_journal_path(&journal.item_id)?;
+        if journal_path.exists() {
+            fs::remove_file(journal_path)?;
+        }
+        Ok(())
+    }
+
+    /// Resumes file-journaled interrupted promotions. A journal alone never authorizes deleting
+    /// legacy annotations; deletion still requires byte-for-byte preservation at the active target.
+    fn resume_link_only_promotion_journals(&mut self) -> CoreResult<()> {
+        let journal_dir = self.safe_join(".webclip-migrations/link-only-promotion")?;
+        if self.path_or_parent_is_symlink(&journal_dir) || !journal_dir.is_dir() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&journal_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file()
+                || entry.path().extension().and_then(|ext| ext.to_str()) != Some("json")
+            {
+                continue;
+            }
+            let raw = fs::read_to_string(entry.path())?;
+            let Ok(journal) = serde_json::from_str::<LinkOnlyPromotionJournal>(&raw) else {
+                continue;
+            };
+            if journal.schema != 1 {
+                continue;
+            }
+            let Some(item) = self.state.get_item_including_trashed(&journal.item_id)? else {
+                continue;
+            };
+            let target_rel_dir = if item.path.is_empty() {
+                journal.target_path.clone()
+            } else {
+                item.path.clone()
+            };
+            for kind in [
+                CompanionAnnotationKind::Note,
+                CompanionAnnotationKind::Quotation,
+            ] {
+                self.stage_annotation_files_for_promotion(
+                    &item,
+                    &target_rel_dir,
+                    kind,
+                    &journal.updated_at,
+                )?;
+            }
+            let promoted = !item.path.is_empty() && !item.link_only.unwrap_or(false);
+            if promoted {
+                for kind in [
+                    CompanionAnnotationKind::Note,
+                    CompanionAnnotationKind::Quotation,
+                ] {
+                    self.cleanup_annotation_legacy_files(
+                        &item,
+                        &target_rel_dir,
+                        kind,
+                        &journal.updated_at,
+                    )?;
+                }
+                let note = self.get_note(&item.id)?;
+                self.state
+                    .set_item_has_note(&item.id, !note.trim().is_empty())?;
+                self.sync_item_index(&item.id)?;
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Rescues workspaces already damaged by the pre-hotfix promotion path: annotations that exist
+    /// only under `notes/<id>/` or `quotes/<id>/` are copied into the now-active clip directory.
+    /// Conflicting active content wins the canonical filename, while legacy content is preserved as
+    /// a conflict copy instead of being overwritten or silently discarded.
+    fn rescue_promoted_annotation_files(&mut self) -> CoreResult<()> {
+        let mut ids = HashSet::new();
+        for legacy_root in ["notes", "quotes"] {
+            let root = self.safe_join(legacy_root)?;
+            if self.path_or_parent_is_symlink(&root) || !root.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&root)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                {
+                    ids.insert(name.to_string());
+                }
+            }
+        }
+
+        let now_iso = current_iso_timestamp();
+        for item_id in ids {
+            let Some(item) = self.state.get_item_including_trashed(&item_id)? else {
+                continue;
+            };
+            if item.path.is_empty() || item.link_only.unwrap_or(false) {
+                continue;
+            }
+            for kind in [
+                CompanionAnnotationKind::Note,
+                CompanionAnnotationKind::Quotation,
+            ] {
+                self.stage_annotation_files_for_promotion(&item, &item.path, kind, &now_iso)?;
+                self.cleanup_annotation_legacy_files(&item, &item.path, kind, &now_iso)?;
+            }
+            let note = self.get_note(&item.id)?;
+            self.state
+                .set_item_has_note(&item.id, !note.trim().is_empty())?;
+            self.sync_item_index(&item.id)?;
+        }
+        Ok(())
+    }
+
+    fn recover_link_only_annotation_migrations(&mut self) -> CoreResult<()> {
+        self.resume_link_only_promotion_journals()?;
+        self.rescue_promoted_annotation_files()
+    }
+
     /// Stages raw bytes for the next manual ingest without serializing large binaries as JSON IPC.
     /// The token is single-use; `ingest_clip` consumes and atomically writes the bytes as `original.<ext>`.
     pub fn stage_ingest_asset(&mut self, bytes: Vec<u8>) -> String {
@@ -944,6 +1543,9 @@ impl LibraryWorkspace {
                     let store_payload = !link_only && has_payload;
                     let mut next_path = existing.path.clone();
                     let mut next_link_only = existing.link_only.unwrap_or(false);
+                    let promotes_link_only = store_payload
+                        && (existing.path.is_empty() || existing.link_only.unwrap_or(false));
+                    let mut promotion_journal = None;
 
                     if store_payload {
                         if next_path.is_empty() {
@@ -966,18 +1568,32 @@ impl LibraryWorkspace {
                             };
                             next_path = Self::clip_rel_path(date_part, &existing.id, &stem);
                         }
+                        if promotes_link_only {
+                            promotion_journal = Some(
+                                self.begin_link_only_promotion(&existing, &next_path, now_iso)?,
+                            );
+                        }
                         let item_dir = self.safe_join(&next_path)?;
                         fs::create_dir_all(&item_dir)?;
                         if !body.is_empty() {
-                            write_text_atomic(&item_dir.join("article.md"), body)?;
+                            self.write_bytes_verified(
+                                &item_dir.join("article.md"),
+                                body.as_bytes(),
+                            )?;
                         }
                         if let Some(ref html) = input.original_html
                             && !html.is_empty()
                         {
-                            write_text_atomic(&item_dir.join("original.html"), html)?;
+                            self.write_bytes_verified(
+                                &item_dir.join("original.html"),
+                                html.as_bytes(),
+                            )?;
                         }
                         if let Some(ref bytes) = staged_asset {
-                            write_bytes_atomic(&item_dir.join(original_file_name(input)), bytes)?;
+                            self.write_bytes_verified(
+                                &item_dir.join(original_file_name(input)),
+                                bytes,
+                            )?;
                         }
                         next_link_only = false;
                     }
@@ -1019,6 +1635,14 @@ impl LibraryWorkspace {
                     rec.path = next_path;
                     rec.link_only = next_link_only;
                     self.upsert_catalog_record_and_project(rec)?;
+                    if let Some(ref journal) = promotion_journal {
+                        let projected_journal =
+                            self.record_link_only_promotion_projected(journal, now_iso)?;
+                        self.finish_link_only_promotion(&projected_journal, now_iso)?;
+                        let note = self.get_note(&existing.id)?;
+                        self.state
+                            .set_item_has_note(&existing.id, !note.trim().is_empty())?;
+                    }
 
                     if let Some(ref tags) = input.tags {
                         for tag in tags {
@@ -1083,15 +1707,15 @@ impl LibraryWorkspace {
             let item_dir = self.safe_join(&rel_path)?;
             fs::create_dir_all(&item_dir)?;
             if !body.is_empty() {
-                write_text_atomic(&item_dir.join("article.md"), body)?;
+                self.write_bytes_verified(&item_dir.join("article.md"), body.as_bytes())?;
             }
             if let Some(ref html) = input.original_html
                 && !html.is_empty()
             {
-                write_text_atomic(&item_dir.join("original.html"), html)?;
+                self.write_bytes_verified(&item_dir.join("original.html"), html.as_bytes())?;
             }
             if let Some(ref bytes) = staged_asset {
-                write_bytes_atomic(&item_dir.join(original_file_name(input)), bytes)?;
+                self.write_bytes_verified(&item_dir.join(original_file_name(input)), bytes)?;
             }
         }
 
@@ -1606,6 +2230,12 @@ impl LibraryWorkspace {
     }
 }
 
+fn is_regular_file_no_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .map(|metadata| metadata.file_type().is_file())
+        .unwrap_or(false)
+}
+
 fn current_iso_timestamp() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1856,6 +2486,64 @@ mod tests {
             failure_reason: None,
             duplicate_policy: policy,
         }
+    }
+
+    fn upsert_test_marker(
+        ws: &mut LibraryWorkspace,
+        item_id: &str,
+        marker_id: &str,
+        order: f64,
+        quote: &str,
+        note: Option<&str>,
+    ) {
+        ws.upsert_marker(&Marker {
+            id: marker_id.into(),
+            item_id: item_id.into(),
+            child_id: None,
+            order,
+            color: MarkerColor::Blue,
+            quote: quote.into(),
+            note: note.map(ToOwned::to_owned),
+            anchor: quote.into(),
+            created: "2026-12-15T09:30:00Z".into(),
+            manual: None,
+        })
+        .expect("upsert test marker");
+    }
+
+    fn search_result_ids(ws: &LibraryWorkspace, term: &str) -> Vec<String> {
+        ws.query_items(
+            &ListQuery {
+                nav: "all".into(),
+                search: term.into(),
+                sort: SortOption::SavedDesc,
+                ..Default::default()
+            },
+            "2026-12-15",
+        )
+        .expect("search workspace")
+        .iter()
+        .map(|entry| entry.item.id.clone())
+        .collect()
+    }
+
+    fn read_matching_files(dir: &Path, needle: &str) -> Vec<(String, String)> {
+        let mut files = fs::read_dir(dir)
+            .expect("read clip dir")
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.contains(needle) {
+                    fs::read_to_string(entry.path())
+                        .ok()
+                        .map(|content| (name, content))
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files
     }
 
     #[test]
@@ -2647,6 +3335,633 @@ mod tests {
             .find(|c| c.id == format!("{}-p1", bundle.id))
             .expect("first source child");
         assert_eq!(first_child.url, "https://docs.example.test/first-updated");
+    }
+
+    #[test]
+    fn link_only_promotion_migrates_note_and_quotation_companions_for_all_presence_cases() {
+        for case in ["note_only", "quote_only", "both", "neither"] {
+            let dir = tempdir().expect("tempdir");
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let url = format!("https://example.test/{case}");
+            let created = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        &format!("Link Only {case}"),
+                        &url,
+                        None,
+                        true,
+                        DuplicatePolicy::Detect,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("create link-only");
+            let item_id = created.item.id.clone();
+            let stem = created
+                .item
+                .file_stem
+                .clone()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| item_id.clone());
+            let note_token = format!("NOTE_TOKEN_{case}");
+            let quote_token = format!("QUOTE_TOKEN_{case}");
+            let quote_note_token = format!("QUOTE_NOTE_TOKEN_{case}");
+            let has_note = matches!(case, "note_only" | "both");
+            let has_quote = matches!(case, "quote_only" | "both");
+            if has_note {
+                ws.save_note(&item_id, &format!("保持したいメモ {note_token}"))
+                    .expect("seed note");
+            }
+            if has_quote {
+                upsert_test_marker(
+                    &mut ws,
+                    &item_id,
+                    &format!("{item_id}-mk1"),
+                    20.0,
+                    &format!("引用本文 {quote_token}"),
+                    Some(&format!("引用メモ {quote_note_token}")),
+                );
+                upsert_test_marker(
+                    &mut ws,
+                    &item_id,
+                    &format!("{item_id}-mk0"),
+                    10.0,
+                    &format!("先頭引用 {case}"),
+                    None,
+                );
+            }
+            let legacy_note_bytes = has_note.then(|| {
+                fs::read(dir.path().join(format!("notes/{item_id}/{stem}_note.md")))
+                    .expect("read legacy note bytes")
+            });
+            let legacy_quotation_bytes = has_quote.then(|| {
+                fs::read(
+                    dir.path()
+                        .join(format!("notes/{item_id}/{stem}_quotation.md")),
+                )
+                .expect("read legacy quotation bytes")
+            });
+
+            let mut update_input = ingest_html_input(
+                &format!("Link Only {case}"),
+                &url,
+                Some(&format!("復元本文 {case}")),
+                false,
+                DuplicatePolicy::Update,
+            );
+            update_input.link_only = Some(false);
+            let updated = ws
+                .ingest_clip(&update_input, "2026-12-15T10:01:00Z")
+                .expect("promote link-only item");
+            assert_eq!(updated.status, "updated");
+            assert!(!updated.item.path.is_empty());
+            let clip_dir = dir.path().join(&updated.item.path);
+            let note_path = clip_dir.join(format!("{stem}_note.md"));
+            let quotation_path = clip_dir.join(format!("{stem}_quotation.md"));
+
+            assert_eq!(
+                note_path.exists(),
+                has_note,
+                "note file presence after promotion: {case}"
+            );
+            if has_note {
+                let raw_bytes = fs::read(&note_path).expect("read migrated note bytes");
+                assert_eq!(
+                    Some(&raw_bytes),
+                    legacy_note_bytes.as_ref(),
+                    "note bytes must be copied exactly: {case}"
+                );
+                let raw = String::from_utf8(raw_bytes).expect("note utf8");
+                assert_eq!(
+                    strip_note_disk_header(&raw),
+                    format!("保持したいメモ {note_token}")
+                );
+            }
+            assert_eq!(
+                quotation_path.exists(),
+                has_quote,
+                "quotation file presence after promotion: {case}"
+            );
+            if has_quote {
+                let raw_bytes = fs::read(&quotation_path).expect("read migrated quotation bytes");
+                assert_eq!(
+                    Some(&raw_bytes),
+                    legacy_quotation_bytes.as_ref(),
+                    "quotation bytes must be copied exactly: {case}"
+                );
+                let raw = String::from_utf8(raw_bytes).expect("quotation utf8");
+                assert!(raw.contains(&format!("引用本文 {quote_token}")));
+                assert!(raw.contains(&format!("引用メモ {quote_note_token}")));
+                assert!(raw.contains(&format!("先頭引用 {case}")));
+                let first_order_pos = raw.find("order=10").expect("order 10 in quotation");
+                let second_order_pos = raw.find("order=20").expect("order 20 in quotation");
+                assert!(
+                    first_order_pos < second_order_pos,
+                    "quotation order must survive promotion: {case}"
+                );
+            }
+
+            assert!(
+                !dir.path()
+                    .join(format!("notes/{item_id}/{stem}_note.md"))
+                    .exists(),
+                "verified legacy note must not remain as a duplicate: {case}"
+            );
+            assert!(
+                !dir.path()
+                    .join(format!("notes/{item_id}/{stem}_quotation.md"))
+                    .exists(),
+                "verified legacy quotation must not remain as a duplicate: {case}"
+            );
+            assert!(
+                read_matching_files(&clip_dir, "conflict-promotion").is_empty(),
+                "clean migration must not create conflict duplicates: {case}"
+            );
+
+            drop(ws);
+            let reopened = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+            let detail = reopened
+                .get_item(&item_id)
+                .expect("detail after restart")
+                .expect("item after restart");
+            assert_eq!(detail.body, format!("復元本文 {case}"));
+            if has_note {
+                assert_eq!(
+                    reopened.get_note(&item_id).expect("note after restart"),
+                    format!("保持したいメモ {note_token}")
+                );
+                assert_eq!(
+                    search_result_ids(&reopened, &note_token),
+                    vec![item_id.clone()]
+                );
+            }
+            if has_quote {
+                let markers = reopened
+                    .get_markers(&item_id)
+                    .expect("markers after restart");
+                assert_eq!(markers.len(), 2);
+                assert_eq!(markers[0].order, 10.0);
+                assert_eq!(markers[1].order, 20.0);
+                assert_eq!(
+                    search_result_ids(&reopened, &quote_token),
+                    vec![item_id.clone()]
+                );
+                assert_eq!(
+                    search_result_ids(&reopened, &quote_note_token),
+                    vec![item_id.clone()]
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rescue_does_not_follow_symlinked_legacy_annotation_dirs() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Symlink Rescue Guard",
+                    "https://example.test/symlink-rescue-guard",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+
+        let outside_notes = outside.path().join("notes").join(&item_id);
+        fs::create_dir_all(&outside_notes).expect("mkdir outside notes");
+        let outside_note = outside_notes.join(format!("{stem}_note.md"));
+        fs::write(
+            &outside_note,
+            "# Symlink Rescue Guard_note\n\n外部ファイル\n",
+        )
+        .expect("write outside note");
+        let inside_notes = dir.path().join("notes");
+        if inside_notes.exists() {
+            fs::remove_dir_all(&inside_notes).expect("remove test-created inside notes");
+        }
+        std::os::unix::fs::symlink(outside.path().join("notes"), &inside_notes)
+            .expect("symlink notes outside workspace");
+
+        let clip_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let clip_dir = dir.path().join(&clip_rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir promoted clip dir");
+        fs::write(clip_dir.join("article.md"), "昇格済み本文").expect("write article");
+        let mut catalog = read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let rec = catalog
+            .iter_mut()
+            .find(|record| record.id == item_id)
+            .expect("catalog record");
+        rec.path = clip_rel.clone();
+        rec.link_only = false;
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &catalog)
+            .expect("rewrite catalog as already promoted");
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen symlink-guard workspace");
+        assert_eq!(
+            fs::read_to_string(&outside_note).expect("outside note must remain"),
+            "# Symlink Rescue Guard_note\n\n外部ファイル\n"
+        );
+        assert!(
+            !clip_dir.join(format!("{stem}_note.md")).exists(),
+            "symlinked legacy data must not be copied into the workspace"
+        );
+        assert_eq!(
+            reopened.get_note(&item_id).expect("empty note"),
+            "",
+            "symlinked legacy data must not become the active note"
+        );
+    }
+
+    #[test]
+    fn open_rescues_already_promoted_item_when_annotations_only_exist_in_legacy_dirs() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Already Promoted",
+                    "https://example.test/already-promoted",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "旧フォルダーだけにある重要メモ")
+            .expect("seed note");
+        upsert_test_marker(
+            &mut ws,
+            &item_id,
+            "legacy-mk",
+            30.0,
+            "旧フォルダーだけにある引用",
+            Some("旧引用メモ"),
+        );
+
+        let old_quote_in_notes = dir
+            .path()
+            .join(format!("notes/{item_id}/{stem}_quotation.md"));
+        assert!(old_quote_in_notes.exists());
+        let quotes_dir = dir.path().join(format!("quotes/{item_id}"));
+        fs::create_dir_all(&quotes_dir).expect("mkdir quotes legacy dir");
+        fs::rename(
+            &old_quote_in_notes,
+            quotes_dir.join(format!("{stem}_quotation.md")),
+        )
+        .expect("move quotation to canonical legacy dir");
+
+        let clip_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let clip_dir = dir.path().join(&clip_rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir promoted clip dir");
+        fs::write(clip_dir.join("article.md"), "昇格済み本文").expect("write article");
+        let mut catalog = read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let rec = catalog
+            .iter_mut()
+            .find(|record| record.id == item_id)
+            .expect("catalog record");
+        rec.path = clip_rel.clone();
+        rec.link_only = false;
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &catalog)
+            .expect("rewrite catalog as already promoted");
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen rescued workspace");
+        assert_eq!(
+            reopened.get_note(&item_id).expect("rescued note"),
+            "旧フォルダーだけにある重要メモ"
+        );
+        let migrated_quote = fs::read_to_string(clip_dir.join(format!("{stem}_quotation.md")))
+            .expect("rescued quotation file");
+        assert!(migrated_quote.contains("旧フォルダーだけにある引用"));
+        assert_eq!(
+            search_result_ids(&reopened, "旧フォルダーだけにある重要メモ"),
+            vec![item_id.clone()]
+        );
+        assert_eq!(
+            search_result_ids(&reopened, "旧フォルダーだけにある引用"),
+            vec![item_id.clone()]
+        );
+    }
+
+    #[test]
+    fn rescue_preserves_conflicting_new_and_legacy_annotations_without_overwrite() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Conflicted Promotion",
+                    "https://example.test/conflicted-promotion",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "旧い重要メモ")
+            .expect("seed legacy note");
+        upsert_test_marker(
+            &mut ws,
+            &item_id,
+            "conflict-mk",
+            40.0,
+            "旧い重要引用",
+            Some("旧い引用メモ"),
+        );
+
+        let clip_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let clip_dir = dir.path().join(&clip_rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir promoted clip dir");
+        fs::write(clip_dir.join("article.md"), "昇格済み本文").expect("write article");
+        fs::write(
+            clip_dir.join(format!("{stem}_note.md")),
+            "# Conflicted Promotion_note\n\n新しい側のメモ\n",
+        )
+        .expect("write newer note");
+        fs::write(
+            clip_dir.join(format!("{stem}_quotation.md")),
+            "# Conflicted Promotion_quotation\n\n> 新しい側の引用\n<!-- wc:id=new-mk color=yellow order=10 -->\n",
+        )
+        .expect("write newer quotation");
+        let mut catalog = read_catalog_jsonl(&dir.path().join("catalog.jsonl")).expect("catalog");
+        let rec = catalog
+            .iter_mut()
+            .find(|record| record.id == item_id)
+            .expect("catalog record");
+        rec.path = clip_rel.clone();
+        rec.link_only = false;
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &catalog)
+            .expect("rewrite catalog as already promoted");
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen conflicted workspace");
+        assert_eq!(
+            reopened
+                .get_note(&item_id)
+                .expect("active note remains newer"),
+            "新しい側のメモ"
+        );
+        let note_conflicts = read_matching_files(&clip_dir, "_note.conflict-promotion-");
+        assert_eq!(
+            note_conflicts.len(),
+            1,
+            "legacy note should be preserved once"
+        );
+        assert!(note_conflicts[0].1.contains("旧い重要メモ"));
+        let quotation_conflicts = read_matching_files(&clip_dir, "_quotation.conflict-promotion-");
+        assert_eq!(
+            quotation_conflicts.len(),
+            1,
+            "legacy quotation should be preserved once"
+        );
+        assert!(quotation_conflicts[0].1.contains("旧い重要引用"));
+        let active_quotation = fs::read_to_string(clip_dir.join(format!("{stem}_quotation.md")))
+            .expect("active quotation remains newer");
+        assert!(active_quotation.contains("新しい側の引用"));
+    }
+
+    #[test]
+    fn journaled_interrupted_promotion_resumes_on_retry_without_duplicate_conflicts() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Journaled Promotion",
+                    "https://example.test/journaled-promotion",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "ジャーナル再開メモ")
+            .expect("seed note");
+        upsert_test_marker(
+            &mut ws,
+            &item_id,
+            "journal-mk",
+            60.0,
+            "ジャーナル再開引用",
+            Some("ジャーナル引用メモ"),
+        );
+        let before = ws
+            .state()
+            .get_item_including_trashed(&item_id)
+            .expect("read item")
+            .expect("item exists");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let journal = ws
+            .begin_link_only_promotion(&before, &target_rel, "2026-12-15T10:00:30Z")
+            .expect("begin journaled promotion");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        assert_eq!(journal.status, "files-verified");
+        assert!(journal_path.exists());
+        assert!(
+            dir.path()
+                .join(format!("notes/{item_id}/{stem}_note.md"))
+                .exists()
+        );
+        assert!(
+            dir.path()
+                .join(format!("notes/{item_id}/{stem}_quotation.md"))
+                .exists()
+        );
+
+        drop(ws);
+        let mut reopened =
+            LibraryWorkspace::open(dir.path()).expect("reopen interrupted workspace");
+        assert!(
+            journal_path.exists(),
+            "unpromoted item must keep its recovery journal"
+        );
+        assert!(
+            dir.path()
+                .join(format!("notes/{item_id}/{stem}_note.md"))
+                .exists(),
+            "legacy note must not be deleted before catalog/state promotion"
+        );
+
+        let mut update_input = ingest_html_input(
+            "Journaled Promotion",
+            "https://example.test/journaled-promotion",
+            Some("ジャーナル中断後に再開した本文"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update_input.link_only = Some(false);
+        let updated = reopened
+            .ingest_clip(&update_input, "2026-12-15T10:01:00Z")
+            .expect("retry journaled promotion");
+        assert_eq!(updated.status, "updated");
+        assert!(!journal_path.exists());
+        let clip_dir = dir.path().join(&updated.item.path);
+        assert_eq!(
+            strip_note_disk_header(
+                &fs::read_to_string(clip_dir.join(format!("{stem}_note.md"))).expect("note")
+            ),
+            "ジャーナル再開メモ"
+        );
+        let quotation =
+            fs::read_to_string(clip_dir.join(format!("{stem}_quotation.md"))).expect("quotation");
+        assert!(quotation.contains("ジャーナル再開引用"));
+        assert!(read_matching_files(&clip_dir, "conflict-promotion").is_empty());
+    }
+
+    #[test]
+    fn rescue_scans_legacy_annotation_stems_instead_of_only_current_file_stem() {
+        let dir = tempdir().expect("tempdir");
+        let item_id = "wc-legacy-stem";
+        let current_stem = "current-stem";
+        let old_stem = "old-title-slug";
+        let clip_rel = format!("clips/2026/12/15/{item_id}-{current_stem}/");
+        let clip_dir = dir.path().join(&clip_rel);
+        fs::create_dir_all(&clip_dir).expect("mkdir clip");
+        fs::write(clip_dir.join("article.md"), "旧 slug 救済本文").expect("write article");
+        let notes_dir = dir.path().join(format!("notes/{item_id}"));
+        fs::create_dir_all(&notes_dir).expect("mkdir legacy notes");
+        fs::write(
+            notes_dir.join(format!("{old_stem}_note.md")),
+            "# Old Title_note\n\n旧 slug にだけあるメモ\n",
+        )
+        .expect("write old-stem note");
+        fs::write(
+            notes_dir.join(format!("{old_stem}_quotation.md")),
+            "# Old Title_quotation\n\n> 旧 slug にだけある引用\n<!-- wc:id=old-stem-mk color=blue order=10 -->\n",
+        )
+        .expect("write old-stem quotation");
+        let rec = make_catalog_record(
+            item_id,
+            "Renamed Legacy Item",
+            "https://example.test/legacy-stem",
+            ClipFormat::Html,
+            &clip_rel,
+            current_stem,
+            false,
+        );
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &[rec])
+            .expect("write catalog");
+
+        let reopened = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        assert_eq!(
+            reopened.get_note(item_id).expect("rescued old-stem note"),
+            "旧 slug にだけあるメモ"
+        );
+        let migrated_quote =
+            fs::read_to_string(clip_dir.join(format!("{current_stem}_quotation.md")))
+                .expect("rescued old-stem quotation");
+        assert!(migrated_quote.contains("旧 slug にだけある引用"));
+    }
+
+    #[test]
+    fn retried_promotion_after_partially_prepared_target_is_idempotent() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Interrupted Promotion",
+                    "https://example.test/interrupted-promotion",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "中断前のメモ").expect("seed note");
+        upsert_test_marker(
+            &mut ws,
+            &item_id,
+            "retry-mk",
+            50.0,
+            "中断前の引用",
+            Some("中断前の引用メモ"),
+        );
+
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        let target_dir = dir.path().join(&target_rel);
+        fs::create_dir_all(&target_dir).expect("mkdir partial target");
+        fs::copy(
+            dir.path().join(format!("notes/{item_id}/{stem}_note.md")),
+            target_dir.join(format!("{stem}_note.md")),
+        )
+        .expect("simulate partially copied note");
+
+        let mut update_input = ingest_html_input(
+            "Interrupted Promotion",
+            "https://example.test/interrupted-promotion",
+            Some("中断後に再開した本文"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update_input.link_only = Some(false);
+        let updated = ws
+            .ingest_clip(&update_input, "2026-12-15T10:01:00Z")
+            .expect("retry promotion");
+        assert_eq!(updated.status, "updated");
+        assert_eq!(updated.item.path, target_rel);
+        assert_eq!(
+            strip_note_disk_header(
+                &fs::read_to_string(target_dir.join(format!("{stem}_note.md"))).expect("read note")
+            ),
+            "中断前のメモ"
+        );
+        let quotation = fs::read_to_string(target_dir.join(format!("{stem}_quotation.md")))
+            .expect("quotation migrated on retry");
+        assert!(quotation.contains("中断前の引用"));
+        assert!(read_matching_files(&target_dir, "conflict-promotion").is_empty());
+
+        drop(ws);
+        let reopened = LibraryWorkspace::open(dir.path()).expect("reopen retried workspace");
+        assert_eq!(
+            search_result_ids(&reopened, "中断前の引用メモ"),
+            vec![item_id.clone()]
+        );
     }
 
     #[test]
