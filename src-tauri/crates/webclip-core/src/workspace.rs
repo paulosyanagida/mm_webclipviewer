@@ -667,12 +667,12 @@ impl LibraryWorkspace {
     fn remove_workspace_dir_all_no_follow(&self, dir: &Path) -> CoreResult<()> {
         let normalized_dir = Self::normalize_path_components(dir);
         let dir = normalized_dir.as_path();
-        let Ok(metadata) = fs::symlink_metadata(dir) else {
-            return Ok(());
-        };
         if self.parent_chain_is_symlinked(dir) {
             return Ok(());
         }
+        let Ok(metadata) = fs::symlink_metadata(dir) else {
+            return Ok(());
+        };
         if metadata.file_type().is_symlink() {
             fs::remove_file(dir)?;
             return Ok(());
@@ -814,11 +814,14 @@ impl LibraryWorkspace {
                     && self.journal_target_is_valid_for_item(&journal, &item)
                     && let Ok(target_dir) = self.safe_join(&journal.target_path)
                 {
-                    let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
-                    target_cleanup_complete = matches!(
-                        fs::symlink_metadata(&target_dir),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                    );
+                    let target_dir = Self::normalize_path_components(&target_dir);
+                    if !self.parent_chain_is_symlinked(&target_dir) {
+                        let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
+                        target_cleanup_complete = matches!(
+                            fs::symlink_metadata(&target_dir),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                        );
+                    }
                 }
                 // Keep the journal as recovery evidence if the interrupted target could not be
                 // removed completely. Deleting it is safe only once there is no leftover target.
@@ -2078,6 +2081,8 @@ impl LibraryWorkspace {
 
     /// Completes promotion cleanup only after catalog/state projection has successfully moved the
     /// item reference to the clip directory. Legacy files remain in place if any earlier step fails.
+    /// The completed journal remains until the caller's final index projection succeeds, so a
+    /// restart can reconcile tags and annotations applied after the journaled synchronization.
     fn finish_link_only_promotion(
         &mut self,
         journal: &LinkOnlyPromotionJournal,
@@ -2097,7 +2102,13 @@ impl LibraryWorkspace {
         let mut completed = journal.clone();
         completed.status = "completed".into();
         completed.updated_at = now_iso.into();
-        self.write_promotion_journal(&completed)?;
+        self.write_promotion_journal(&completed)
+    }
+
+    fn retire_link_only_promotion_journal(
+        &self,
+        journal: &LinkOnlyPromotionJournal,
+    ) -> CoreResult<()> {
         let journal_path = self.promotion_journal_path(&journal.item_id)?;
         if journal_path.exists() {
             fs::remove_file(journal_path)?;
@@ -2448,6 +2459,9 @@ impl LibraryWorkspace {
                         }
                     }
                     self.sync_item_index(&existing.id)?;
+                    if let Some(ref journal) = promotion_journal {
+                        self.retire_link_only_promotion_journal(journal)?;
+                    }
                     let refreshed = self
                         .get_item(&existing.id)?
                         .ok_or_else(|| CoreError::NotFound(existing.id.clone()))?;
@@ -7230,6 +7244,238 @@ mod tests {
         assert!(!LibraryWorkspace::is_generated_clip_item_id(
             "wc-20261031-0142-A9K2"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_keeps_journal_while_interrupted_target_parent_is_dangling_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside clips");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Dangling Purge Journal",
+                    "https://example.test/dangling-purge-journal",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        let target_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let outside_target = outside.path().join(target_rel.trim_end_matches('/'));
+        fs::create_dir_all(&outside_target).expect("mkdir outside target");
+        fs::write(outside_target.join("article.md"), "leftover").expect("write leftover");
+        std::os::unix::fs::symlink(outside.path().join("clips"), dir.path().join("clips"))
+            .expect("symlink clips outside workspace");
+        fs::rename(
+            outside.path().join("clips"),
+            outside.path().join("clips-offline"),
+        )
+        .expect("make the clips symlink dangle before purge");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.clone(),
+            target_path: target_rel.clone(),
+            file_stem: stem.clone(),
+            note_target: format!("{target_rel}{stem}_note.md"),
+            quotation_target: format!("{target_rel}{stem}_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal).expect("write journal");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+
+        ws.purge_items(std::slice::from_ref(&item_id))
+            .expect("purge item while target parent is dangling");
+        assert!(
+            journal_path.exists(),
+            "a dangling parent symlink is not proof that the interrupted target is gone"
+        );
+    }
+
+    #[test]
+    fn final_index_sync_failure_retains_promotion_journal_for_tag_repair() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Tagged Promotion",
+                    "https://example.test/tagged-promotion",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        ws.save_note(&item_id, "promotion note")
+            .expect("seed note for promotion");
+        ws.state_mut()
+            .set_item_has_note(&item_id, false)
+            .expect("reset note projection marker for deterministic finish observation");
+        ws.index()
+            .connection()
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .expect("shorten workspace index busy timeout");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        let index_lock = rusqlite::Connection::open(dir.path().join("index.db"))
+            .expect("open index lock connection");
+        index_lock
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .expect("set index lock timeout");
+        index_lock
+            .execute_batch("BEGIN IMMEDIATE")
+            .expect("hold initial index write lock");
+        let state_lock = rusqlite::Connection::open(dir.path().join("state.db"))
+            .expect("open state lock connection");
+        state_lock
+            .busy_timeout(std::time::Duration::from_secs(2))
+            .expect("set state lock timeout");
+        let mut update = ingest_html_input(
+            "Tagged Promotion",
+            "https://example.test/tagged-promotion",
+            Some("promoted body"),
+            false,
+            DuplicatePolicy::Update,
+        );
+        update.tags = Some(vec!["promotiontag".into()]);
+
+        let ingest_result = std::thread::scope(|scope| {
+            let handle = scope.spawn(|| ws.ingest_clip(&update, "2026-12-15T10:02:00Z"));
+
+            let wait_started = std::time::Instant::now();
+            loop {
+                if journal_path.exists()
+                    && fs::read_to_string(&journal_path)
+                        .unwrap_or_default()
+                        .contains("catalog-state-projected")
+                {
+                    break;
+                }
+                assert!(
+                    wait_started.elapsed() < std::time::Duration::from_secs(2),
+                    "promotion did not reach the projected journal boundary"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let wait_started = std::time::Instant::now();
+            loop {
+                let has_note: i64 = state_lock
+                    .query_row(
+                        "SELECT has_note FROM items WHERE id = ?1",
+                        [item_id.as_str()],
+                        |row| row.get(0),
+                    )
+                    .expect("read note projection marker");
+                if has_note == 1 {
+                    break;
+                }
+                assert!(
+                    wait_started.elapsed() < std::time::Duration::from_secs(2),
+                    "promotion did not pass the pre-index state projection boundary"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            state_lock
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("hold state write lock before tag application");
+            index_lock
+                .execute_batch("ROLLBACK")
+                .expect("release initial index write lock");
+
+            let wait_started = std::time::Instant::now();
+            loop {
+                let completed = journal_path.exists()
+                    && fs::read_to_string(&journal_path)
+                        .unwrap_or_default()
+                        .contains("\"status\": \"completed\"");
+                if completed || !journal_path.exists() {
+                    break;
+                }
+                assert!(
+                    wait_started.elapsed() < std::time::Duration::from_secs(2),
+                    "promotion cleanup did not reach the completed journal boundary"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            index_lock
+                .execute_batch("BEGIN IMMEDIATE")
+                .expect("reacquire index write lock before final sync");
+            state_lock
+                .execute_batch("ROLLBACK")
+                .expect("release state write lock for tag application");
+            handle.join().expect("join promotion ingest")
+        });
+        let _ = index_lock.execute_batch("ROLLBACK");
+
+        let error = ingest_result.expect_err(
+            "the forced final index write failure must surface instead of being hidden by this test",
+        );
+        assert!(
+            error.to_string().contains("locked") || error.to_string().contains("transaction"),
+            "unexpected forced sync error: {error}"
+        );
+        assert!(
+            journal_path.exists(),
+            "the promotion journal must remain as recovery evidence while the final index sync is incomplete"
+        );
+        let item = ws
+            .get_item(&item_id)
+            .expect("load promoted item")
+            .expect("promoted item exists");
+        assert!(
+            item.tags.iter().any(|tag| tag == "promotiontag"),
+            "tag rows should have been applied before the forced failure: {:?}",
+            item.tags
+        );
+        let indexed_tags_before_repair: String = ws
+            .index()
+            .connection()
+            .query_row(
+                "SELECT tags FROM doc_meta WHERE item_id = ?1",
+                [item_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("load indexed tags before repair");
+        assert!(
+            !indexed_tags_before_repair.contains("promotiontag"),
+            "test setup must reproduce the stale pre-tag index projection; got {indexed_tags_before_repair:?}"
+        );
+
+        ws.resume_link_only_promotion_journals()
+            .expect("resume retained promotion journal");
+        assert!(
+            !journal_path.exists(),
+            "successful journal recovery should retire the completed journal"
+        );
+        let indexed_tags: String = ws
+            .index()
+            .connection()
+            .query_row(
+                "SELECT tags FROM doc_meta WHERE item_id = ?1",
+                [item_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("load indexed tags after repair");
+        assert!(
+            indexed_tags.contains("promotiontag"),
+            "journal recovery must reconcile the final projection with promotion tags; got {indexed_tags:?}"
+        );
     }
 
     #[test]
