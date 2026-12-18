@@ -2593,7 +2593,7 @@ dialog.vw-alert-dialog::backdrop {
   flex: 1;
   min-width: 0;
   block-size: 28px;
-  padding: 2px 8px;
+  padding: 0;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
   background: var(--surface-field);
@@ -2609,7 +2609,7 @@ dialog.vw-alert-dialog::backdrop {
   height: auto;
   min-width: 0;
   appearance: none;
-  padding: 0;
+  padding: 4px 8px;
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -2982,9 +2982,13 @@ dialog.vw-alert-dialog::backdrop {
   flex-wrap: wrap;
 }
 
-.vw-settings-inline .vw-inline-input {
+.vw-settings-inline > .vw-inline-input {
   flex: 1;
   min-width: 160px;
+}
+
+.vw-settings-inline > .vw-text-input-frame {
+  min-width: min(160px, 100%);
 }
 
 .vw-seg-group {
@@ -3155,6 +3159,19 @@ dialog.vw-alert-dialog::backdrop {
 }
 
 @media (pointer: coarse) {
+  .vw-text-input-frame {
+    block-size: 46px;
+  }
+
+  .vw-text-input-frame .vw-inline-input {
+    padding-block: 13px;
+  }
+
+  .vw-settings-inline:has(.vw-text-input-frame) > .vw-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+
   .vw-search-field {
     block-size: 46px;
     padding-block: 0;

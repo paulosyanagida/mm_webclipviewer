@@ -63,10 +63,14 @@ const thresholdFor = (caseName: string, browserName: string) => {
   return Number.POSITIVE_INFINITY;
 };
 
-async function openTarget(page: Page, url: string) {
-  await page.setViewportSize({ width: 1440, height: 900 });
+async function openTarget(page: Page, url: string, viewport = { width: 1440, height: 900 }) {
+  await page.setViewportSize(viewport);
   await page.goto(url, { waitUntil: 'domcontentloaded' });
-  await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+  if (viewport.width < 900) {
+    await expect(page.getByRole('option').first()).toContainText('SQLite FTS5 trigram');
+  } else {
+    await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+  }
   await page.evaluate(() => document.fonts.ready);
 }
 
@@ -172,7 +176,8 @@ for (const target of TARGETS) {
         viewport: { width: 390, height: 844 },
       });
       const coarsePage = await coarseContext.newPage();
-      await openTarget(coarsePage, coarseUrl);
+      await openTarget(coarsePage, coarseUrl, { width: 390, height: 844 });
+      expect(await coarsePage.evaluate(() => window.innerWidth)).toBe(390);
       expect(await coarsePage.evaluate(() => matchMedia('(pointer: coarse)').matches)).toBe(true);
       const coarseSearch = coarsePage.getByRole('searchbox', { name: '検索' });
       await coarseSearch.fill('HTML');
@@ -243,6 +248,50 @@ for (const target of TARGETS) {
       expect(consoleErrors).toEqual([]);
       expect(failedRequests).toEqual([]);
       if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
+    });
+
+    test.describe('REQ-MGMT-03/REQ-SHELL-05b: editor field', () => {
+      test.use({ hasTouch: true });
+      test('contains text, accepts edge taps and stays clear of Save', async ({ page }) => {
+        await openTarget(page, target.url, { width: 390, height: 844 });
+        await page.getByRole('button', { name: '設定', exact: true }).click();
+        const input = page.locator('#vw-set-editor-cmd');
+        const frame = page.locator('.vw-text-input-frame').filter({ has: input });
+        const save = page
+          .locator('.vw-settings-inline')
+          .filter({ has: input })
+          .getByRole('button', {
+            name: '保存',
+            exact: true,
+          });
+        for (const width of [390, 414]) {
+          await page.setViewportSize({ width, height: 844 });
+          expect(await page.evaluate(() => window.innerWidth)).toBe(width);
+          await input.fill('very-long-editor-command --open --wait');
+          await input.press('End');
+          const [f, i, s] = await Promise.all([
+            frame.boundingBox(),
+            input.boundingBox(),
+            save.boundingBox(),
+          ]);
+          if (!f || !i || !s) throw new Error('missing editor controls');
+          expect.soft(i.x).toBeGreaterThanOrEqual(f.x);
+          expect.soft(i.x + i.width).toBeLessThanOrEqual(f.x + f.width);
+          expect.soft(i.x + i.width <= s.x || i.y + i.height <= s.y).toBe(true);
+          expect.soft(f.width).toBeGreaterThanOrEqual(44);
+          expect.soft(f.height).toBeGreaterThanOrEqual(44);
+          expect.soft(i.width).toBeGreaterThanOrEqual(44);
+          expect.soft(i.height).toBeGreaterThanOrEqual(44);
+          expect.soft(s.width).toBeGreaterThanOrEqual(44);
+          expect.soft(s.height).toBeGreaterThanOrEqual(44);
+          await save.focus();
+          await frame.tap({ position: { x: 4, y: f.height / 2 } });
+          expect.soft(await input.evaluate((el) => document.activeElement === el)).toBe(true);
+          await save.focus();
+          await page.mouse.click(f.x + 4, f.y + f.height / 2);
+          expect.soft(await input.evaluate((el) => document.activeElement === el)).toBe(true);
+        }
+      });
     });
 
     test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13: one-line UI ink remains centered and unclipped', async ({
