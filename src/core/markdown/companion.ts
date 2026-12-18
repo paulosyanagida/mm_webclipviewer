@@ -92,10 +92,16 @@ interface Indentation {
   readonly column: number;
 }
 
+interface ListContentLevel {
+  readonly markerColumn: number;
+  readonly contentColumn: number;
+}
+
 interface ListContentPosition {
   readonly position: number;
   readonly column: number;
   readonly contentIndent: number;
+  readonly levels: readonly ListContentLevel[];
 }
 
 function advanceWhitespaceColumn(column: number, char: string): number {
@@ -115,6 +121,7 @@ function measureLeadingWhitespace(line: string): Indentation {
 function listMarkerContentPosition(line: string, leading: Indentation): ListContentPosition | null {
   let pos = leading.index;
   let column = leading.column;
+  const levels: ListContentLevel[] = [];
   let contentPosition: ListContentPosition | null = null;
   for (;;) {
     let markerLength = 0;
@@ -135,6 +142,7 @@ function listMarkerContentPosition(line: string, leading: Indentation): ListCont
       }
     }
     if (markerLength === 0) break;
+    const markerColumn = column;
     pos += markerLength;
     column += markerLength;
     const markerEndColumn = column;
@@ -147,14 +155,17 @@ function listMarkerContentPosition(line: string, leading: Indentation): ListCont
     if (padding === 0) break;
     if (padding > 4) {
       const contentColumn = markerEndColumn + 1;
+      levels.push({ markerColumn, contentColumn });
       contentPosition = {
         position: pos,
         column: contentColumn,
         contentIndent: column - contentColumn,
+        levels,
       };
       break;
     }
-    contentPosition = { position: pos, column, contentIndent: 0 };
+    levels.push({ markerColumn, contentColumn: column });
+    contentPosition = { position: pos, column, contentIndent: 0, levels };
   }
   return contentPosition;
 }
@@ -174,25 +185,26 @@ function fenceCandidate(
  * Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
  * from becoming quotation boundaries. Backtick fence info strings may not contain backticks,
  * closing fences may only be followed by whitespace, and fences opened in a list measure
- * indentation from that item's content column. Indentation is compared in tab-stop-expanded
- * visual columns while string slices keep their original offsets.
+ * indentation from that item's content column. Nested list content columns are kept as a stack
+ * so returning to a parent item restores the parent's column. Indentation is compared in
+ * tab-stop-expanded visual columns while string slices keep their original offsets.
  */
 function updateCodeFenceState(
   line: string,
   state: { marker: '`' | '~'; length: number; containerIndent: number } | null,
-  listContentIndent: number | null,
+  listContentColumns: number[],
 ): {
   codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null;
-  listContentIndent: number | null;
+  listContentColumns: number[];
 } {
   const leading = measureLeadingWhitespace(line);
-  if (line.trim().length === 0) return { codeFence: state, listContentIndent };
+  if (line.trim().length === 0) return { codeFence: state, listContentColumns };
 
+  const topListColumn = () => listContentColumns[listContentColumns.length - 1];
   for (;;) {
     if (state) {
       if (state.containerIndent > 0 && leading.column < state.containerIndent) {
         state = null;
-        listContentIndent = null;
         continue;
       }
       const effectiveIndent = Math.max(0, leading.column - state.containerIndent);
@@ -207,23 +219,32 @@ function updateCodeFenceState(
           state = null;
         }
       }
-      return { codeFence: state, listContentIndent };
+      return { codeFence: state, listContentColumns };
     }
 
+    while ((topListColumn() ?? -1) > leading.column) listContentColumns.pop();
+    const parentColumn = topListColumn();
     let containerIndent = 0;
     let effectiveIndent = leading.column;
     let content = line.slice(leading.index);
     const listContentPosition = listMarkerContentPosition(line, leading);
-    if (listContentPosition !== null) {
-      listContentIndent = listContentPosition.column;
+    const firstLevel = listContentPosition?.levels[0];
+    const canStartListItem =
+      firstLevel !== undefined &&
+      (parentColumn === undefined
+        ? firstLevel.markerColumn <= 3
+        : firstLevel.markerColumn - parentColumn <= 3);
+    if (listContentPosition !== null && canStartListItem) {
+      for (const level of listContentPosition.levels) {
+        while ((topListColumn() ?? -1) > level.markerColumn) listContentColumns.pop();
+        listContentColumns.push(level.contentColumn);
+      }
       containerIndent = listContentPosition.column;
       effectiveIndent = listContentPosition.contentIndent;
       content = line.slice(listContentPosition.position);
-    } else if (listContentIndent !== null && leading.column >= listContentIndent) {
-      containerIndent = listContentIndent;
-      effectiveIndent = leading.column - listContentIndent;
-    } else {
-      listContentIndent = null;
+    } else if (parentColumn !== undefined) {
+      containerIndent = parentColumn;
+      effectiveIndent = leading.column - parentColumn;
     }
 
     if (effectiveIndent <= 3) {
@@ -232,7 +253,7 @@ function updateCodeFenceState(
         state = { marker: candidate.marker, length: candidate.length, containerIndent };
       }
     }
-    return { codeFence: state, listContentIndent };
+    return { codeFence: state, listContentColumns };
   }
 }
 
@@ -241,12 +262,12 @@ function splitQuotationBlocks(body: string): string[] {
   const blocks: string[] = [];
   let current: string[] = [];
   let codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null = null;
-  let listContentIndent: number | null = null;
+  let listContentColumns: number[] = [];
   for (let index = 0; index < lines.length; index++) {
     const line = lines[index] ?? '';
-    const updated = updateCodeFenceState(line, codeFence, listContentIndent);
+    const updated = updateCodeFenceState(line, codeFence, listContentColumns);
     codeFence = updated.codeFence;
-    listContentIndent = updated.listContentIndent;
+    listContentColumns = updated.listContentColumns;
     if (!codeFence && isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
       blocks.push(current.join('\n'));
       current = [];

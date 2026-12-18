@@ -220,10 +220,16 @@ struct Indentation {
 }
 
 #[derive(Clone, Copy)]
+struct ListContentLevel {
+    marker_column: usize,
+    content_column: usize,
+}
+
 struct ListContentPosition {
     position: usize,
     column: usize,
     content_indent: usize,
+    levels: Vec<ListContentLevel>,
 }
 
 fn advance_whitespace_column(column: usize, byte: u8) -> usize {
@@ -251,6 +257,7 @@ fn list_marker_content_position(line: &str, leading: Indentation) -> Option<List
     let bytes = line.as_bytes();
     let mut pos = leading.position;
     let mut column = leading.column;
+    let mut levels = Vec::new();
     let mut content_position = None;
     loop {
         let marker_len = if matches!(bytes.get(pos), Some(b'-' | b'+' | b'*'))
@@ -275,6 +282,7 @@ fn list_marker_content_position(line: &str, leading: Indentation) -> Option<List
         if marker_len == 0 {
             break;
         }
+        let marker_column = column;
         pos += marker_len;
         column += marker_len;
         let marker_end_column = column;
@@ -292,20 +300,25 @@ fn list_marker_content_position(line: &str, leading: Indentation) -> Option<List
         }
         if padding > 4 {
             let content_column = marker_end_column + 1;
-            content_position = Some(ListContentPosition {
-                position: pos,
-                column: content_column,
-                content_indent: column - content_column,
+            levels.push(ListContentLevel {
+                marker_column,
+                content_column,
             });
+            content_position = Some((pos, content_column, column - content_column));
             break;
         }
-        content_position = Some(ListContentPosition {
-            position: pos,
-            column,
-            content_indent: 0,
+        levels.push(ListContentLevel {
+            marker_column,
+            content_column: column,
         });
+        content_position = Some((pos, column, 0));
     }
-    content_position
+    content_position.map(|(position, column, content_indent)| ListContentPosition {
+        position,
+        column,
+        content_indent,
+        levels,
+    })
 }
 
 fn fence_candidate(content: &str) -> Option<(u8, usize, &str)> {
@@ -325,12 +338,13 @@ fn fence_candidate(content: &str) -> Option<(u8, usize, &str)> {
 /// from becoming quotation boundaries. Opening backtick fences reject info strings containing
 /// backticks (so inline code is not mistaken for a fence), closing fences may only be followed
 /// by whitespace, and fences opened in a list measure indentation from that item's content column.
-/// Indentation is compared in tab-stop-expanded visual columns while string slices keep their
-/// original byte offsets.
+/// Nested list content columns are kept as a stack so returning to a parent item restores the
+/// parent's column. Indentation is compared in tab-stop-expanded visual columns while string
+/// slices keep their original byte offsets.
 fn update_code_fence_state(
     line: &str,
     state: &mut Option<(u8, usize, usize)>,
-    list_content_indent: &mut Option<usize>,
+    list_content_columns: &mut Vec<usize>,
 ) {
     let leading = measure_leading_whitespace(line);
     if line.trim().is_empty() {
@@ -343,7 +357,6 @@ fn update_code_fence_state(
                 // An outdented line has left the list item that owned this fence. Do not carry
                 // the fence state into the following top-level quotation structure.
                 *state = None;
-                *list_content_indent = None;
                 continue;
             }
             let effective_indent = leading.column.saturating_sub(container_indent);
@@ -360,26 +373,45 @@ fn update_code_fence_state(
             return;
         }
 
-        let (container_indent, effective_indent, content) =
-            if let Some(content_position) = list_marker_content_position(line, leading) {
-                *list_content_indent = Some(content_position.column);
-                (
-                    content_position.column,
-                    content_position.content_indent,
-                    &line[content_position.position..],
-                )
-            } else if let Some(list_indent) = *list_content_indent
-                && leading.column >= list_indent
-            {
-                (
-                    list_indent,
-                    leading.column - list_indent,
-                    &line[leading.position..],
-                )
-            } else {
-                *list_content_indent = None;
-                (0, leading.column, &line[leading.position..])
-            };
+        while list_content_columns
+            .last()
+            .is_some_and(|column| *column > leading.column)
+        {
+            list_content_columns.pop();
+        }
+        let parent_column = list_content_columns.last().copied();
+        let list_content_position = list_marker_content_position(line, leading);
+        let can_start_list_item = list_content_position
+            .as_ref()
+            .and_then(|content_position| content_position.levels.first())
+            .is_some_and(|first_level| match parent_column {
+                None => first_level.marker_column <= 3,
+                Some(parent) => first_level.marker_column - parent <= 3,
+            });
+
+        let (container_indent, effective_indent, content) = if let Some(content_position) =
+            list_content_position
+            && can_start_list_item
+        {
+            for level in &content_position.levels {
+                while list_content_columns
+                    .last()
+                    .is_some_and(|column| *column > level.marker_column)
+                {
+                    list_content_columns.pop();
+                }
+                list_content_columns.push(level.content_column);
+            }
+            (
+                content_position.column,
+                content_position.content_indent,
+                &line[content_position.position..],
+            )
+        } else if let Some(parent) = parent_column {
+            (parent, leading.column - parent, &line[leading.position..])
+        } else {
+            (0, leading.column, &line[leading.position..])
+        };
 
         if effective_indent > 3 {
             return;
@@ -399,9 +431,9 @@ fn split_quotation_blocks(body: &str) -> Vec<String> {
     let mut blocks = Vec::new();
     let mut current = Vec::new();
     let mut code_fence = None;
-    let mut list_content_indent = None;
+    let mut list_content_columns = Vec::new();
     for (index, line) in lines.iter().enumerate() {
-        update_code_fence_state(line, &mut code_fence, &mut list_content_indent);
+        update_code_fence_state(line, &mut code_fence, &mut list_content_columns);
         if code_fence.is_none()
             && is_thematic_break(line)
             && thematic_break_introduces_quote(&lines, index)
@@ -655,6 +687,20 @@ mod tests {
             Some(
                 "- ```md\n\ttext\n  ---\n  > sample\n  <!-- wc:id=sample color=blue order=10 -->\n  ```"
             )
+        );
+        assert_eq!(parsed[1].id, "next");
+        assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn returning_from_nested_list_restores_parent_fence_indentation() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- outer\n  \t- inner\n  ```md\n  example\n  \t```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("- outer\n  \t- inner\n  ```md\n  example\n  \t```")
         );
         assert_eq!(parsed[1].id, "next");
         assert_eq!(parsed[1].quote, "本物の次の引用");
