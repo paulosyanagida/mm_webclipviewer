@@ -664,7 +664,7 @@ impl LibraryWorkspace {
             if let Ok(journal_path) = self.promotion_journal_path(&item.id)
                 && journal_path.exists()
             {
-                let mut target_cleanup_complete = true;
+                let mut target_cleanup_complete = false;
                 if let Ok(raw) = fs::read_to_string(&journal_path)
                     && let Ok(journal) = serde_json::from_str::<LinkOnlyPromotionJournal>(&raw)
                     && journal.schema == 1
@@ -673,15 +673,13 @@ impl LibraryWorkspace {
                         &journal.target_path,
                         &item.id,
                     )
+                    && let Ok(target_dir) = self.safe_join(&journal.target_path)
                 {
-                    target_cleanup_complete = false;
-                    if let Ok(target_dir) = self.safe_join(&journal.target_path) {
-                        let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
-                        target_cleanup_complete = matches!(
-                            fs::symlink_metadata(&target_dir),
-                            Err(error) if error.kind() == std::io::ErrorKind::NotFound
-                        );
-                    }
+                    let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
+                    target_cleanup_complete = matches!(
+                        fs::symlink_metadata(&target_dir),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    );
                 }
                 // Keep the journal as recovery evidence if the interrupted target could not be
                 // removed completely. Deleting it is safe only once there is no leftover target.
@@ -4786,6 +4784,35 @@ mod tests {
             "a note deleted while the item was still link-only must not be resurrected"
         );
         assert_eq!(ws.get_note(&item_id).expect("active note"), "");
+    }
+
+    #[test]
+    fn purge_keeps_malformed_promotion_journal_as_recovery_evidence() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Malformed Journal Purge",
+                    "https://example.test/malformed-journal-purge",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        fs::create_dir_all(journal_path.parent().expect("journal parent"))
+            .expect("mkdir journal parent");
+        fs::write(&journal_path, "not a promotion journal").expect("write malformed journal");
+
+        ws.purge_items(&[item_id]).expect("purge item");
+        assert!(
+            journal_path.exists(),
+            "an unreadable or unvalidated journal must remain as the only recovery pointer"
+        );
     }
 
     #[cfg(unix)]
