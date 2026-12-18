@@ -224,6 +224,62 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(parsed[1]?.id).toBe('next');
   });
 
+  it('does not track a thematic break as a nested list before a fenced example', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '* * *',
+      '',
+      '  ```md',
+      '  example',
+      '```',
+      '',
+      '---',
+      '',
+      '> 本物の次の引用',
+      '<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[0]?.id).toBe('first');
+    expect(parsed[0]?.note).toBe('* * *\n\n  ```md\n  example\n```');
+    expect(parsed[1]?.id).toBe('next');
+  });
+
+  it('clears list state at an indented quotation boundary', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 最初の引用',
+      '<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '- outer',
+      '  - inner',
+      '  ---',
+      '  > 二件目の引用',
+      '  <!-- wc:id=second color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+      '',
+      '  ```md',
+      '  example',
+      '```',
+      '',
+      '---',
+      '',
+      '> 三件目の引用',
+      '<!-- wc:id=third color=blue order=30 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(3);
+    expect(parsed.map((marker) => marker.id)).toEqual(['first', 'second', 'third']);
+    expect(parsed[0]?.note).toBe('- outer\n  - inner');
+    expect(parsed[1]?.note).toBe('```md\n  example\n```');
+  });
+
   it('does not treat an inline backtick code line as a fence that hides the next quote', () => {
     const markdown = [
       '# Review_quotation',

@@ -118,12 +118,26 @@ function measureLeadingWhitespace(line: string): Indentation {
   return { index, column };
 }
 
+function isMarkdownThematicBreak(content: string): boolean {
+  let marker: '-' | '_' | '*' | null = null;
+  let count = 0;
+  for (const char of content) {
+    if (char === ' ' || char === '\t') continue;
+    if (char !== '-' && char !== '_' && char !== '*') return false;
+    if (marker === null) marker = char;
+    if (char !== marker) return false;
+    count += 1;
+  }
+  return count >= 3;
+}
+
 function listMarkerContentPosition(line: string, leading: Indentation): ListContentPosition | null {
   let pos = leading.index;
   let column = leading.column;
   const levels: ListContentLevel[] = [];
   let contentPosition: ListContentPosition | null = null;
   for (;;) {
+    if (isMarkdownThematicBreak(line.slice(pos))) break;
     let markerLength = 0;
     const marker = line[pos];
     if ((marker === '-' || marker === '+' || marker === '*') && /[ \t]/.test(line[pos + 1] ?? '')) {
@@ -271,6 +285,7 @@ function splitQuotationBlocks(body: string): string[] {
     if (!codeFence && isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
       blocks.push(current.join('\n'));
       current = [];
+      listContentColumns = [];
     } else {
       current.push(line);
     }

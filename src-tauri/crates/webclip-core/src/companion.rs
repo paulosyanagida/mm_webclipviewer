@@ -253,6 +253,28 @@ fn measure_leading_whitespace(line: &str) -> Indentation {
     Indentation { position, column }
 }
 
+fn is_markdown_thematic_break(content: &str) -> bool {
+    let mut marker = None;
+    let mut count = 0usize;
+    for byte in content.bytes() {
+        if byte == b' ' || byte == b'\t' {
+            continue;
+        }
+        if byte != b'-' && byte != b'_' && byte != b'*' {
+            return false;
+        }
+        if let Some(active) = marker {
+            if byte != active {
+                return false;
+            }
+        } else {
+            marker = Some(byte);
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
 fn list_marker_content_position(line: &str, leading: Indentation) -> Option<ListContentPosition> {
     let bytes = line.as_bytes();
     let mut pos = leading.position;
@@ -260,6 +282,9 @@ fn list_marker_content_position(line: &str, leading: Indentation) -> Option<List
     let mut levels = Vec::new();
     let mut content_position = None;
     loop {
+        if is_markdown_thematic_break(&line[pos..]) {
+            break;
+        }
         let marker_len = if matches!(bytes.get(pos), Some(b'-' | b'+' | b'*'))
             && matches!(bytes.get(pos + 1), Some(b' ' | b'\t'))
         {
@@ -440,6 +465,7 @@ fn split_quotation_blocks(body: &str) -> Vec<String> {
         {
             blocks.push(current.join("\n"));
             current.clear();
+            list_content_columns.clear();
         } else {
             current.push(*line);
         }
@@ -704,6 +730,31 @@ mod tests {
         );
         assert_eq!(parsed[1].id, "next");
         assert_eq!(parsed[1].quote, "本物の次の引用");
+    }
+
+    #[test]
+    fn thematic_break_is_not_tracked_as_nested_list_before_fence() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n* * *\n\n  ```md\n  example\n```\n\n---\n\n> 本物の次の引用\n<!-- wc:id=next color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("* * *\n\n  ```md\n  example\n```")
+        );
+        assert_eq!(parsed[1].id, "next");
+    }
+
+    #[test]
+    fn quotation_boundary_clears_prior_list_state() {
+        let markdown = "# Review_quotation\n\n> 最初の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15 manual=1 -->\n\n- outer\n  - inner\n  ---\n  > 二件目の引用\n  <!-- wc:id=second color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n\n  ```md\n  example\n```\n\n---\n\n> 三件目の引用\n<!-- wc:id=third color=blue order=30 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].id, "first");
+        assert_eq!(parsed[0].note.as_deref(), Some("- outer\n  - inner"));
+        assert_eq!(parsed[1].id, "second");
+        assert_eq!(parsed[1].note.as_deref(), Some("```md\n  example\n```"));
+        assert_eq!(parsed[2].id, "third");
     }
 
     #[test]
