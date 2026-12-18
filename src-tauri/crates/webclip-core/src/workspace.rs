@@ -597,6 +597,11 @@ impl LibraryWorkspace {
     /// Removes a workspace tree without following a symlink at the tree root or in its parents.
     /// A symlinked item directory itself is unlinked, but never resolved and recursively deleted.
     fn remove_workspace_dir_all_no_follow(&self, dir: &Path) -> CoreResult<()> {
+        let normalized_dir = dir.components().fold(PathBuf::new(), |mut acc, component| {
+            acc.push(component.as_os_str());
+            acc
+        });
+        let dir = normalized_dir.as_path();
         let Ok(metadata) = fs::symlink_metadata(dir) else {
             return Ok(());
         };
@@ -5407,6 +5412,54 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&victim_file).expect("victim file must remain"),
             "victim quotation"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_does_not_delete_target_of_symlinked_clip_dir_with_trailing_separator() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Symlinked Clip Purge",
+                    "https://example.test/symlinked-clip-purge",
+                    Some("first clip body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create first full clip");
+        let victim = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Victim Clip Keeper",
+                    "https://example.test/victim-clip-keeper",
+                    Some("victim clip body"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:01:00Z",
+            )
+            .expect("create victim full clip");
+        assert!(
+            first.item.path.ends_with('/'),
+            "catalog clip paths intentionally keep a trailing separator"
+        );
+        let first_dir = dir.path().join(first.item.path.trim_end_matches('/'));
+        let victim_dir = dir.path().join(victim.item.path.trim_end_matches('/'));
+        let victim_file = victim_dir.join("article.md");
+        assert!(victim_file.exists());
+        fs::remove_dir_all(&first_dir).expect("remove real first clip dir");
+        std::os::unix::fs::symlink(&victim_dir, &first_dir).expect("symlink clip dir to victim");
+
+        ws.purge_items(std::slice::from_ref(&first.item.id))
+            .expect("purge first item");
+        assert_eq!(
+            fs::read_to_string(&victim_file).expect("victim article must remain"),
+            "victim clip body"
         );
     }
 
