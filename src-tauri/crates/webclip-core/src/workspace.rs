@@ -2039,6 +2039,39 @@ impl LibraryWorkspace {
         Ok(())
     }
 
+    /// Best-effort cleanup for a valid promotion journal whose item has already been permanently
+    /// purged. The journal is the only remaining pointer to an interrupted preparation directory,
+    /// so validate both its filename and item-owned target before retrying removal; never let this
+    /// cleanup block workspace open or follow a symlink outside the workspace.
+    fn cleanup_orphaned_promotion_journal(
+        &self,
+        journal: &LinkOnlyPromotionJournal,
+        journal_path: &Path,
+    ) {
+        let expected_file_stem = Self::promotion_journal_file_key(&journal.item_id);
+        if journal.item_id.is_empty()
+            || journal_path.file_stem().and_then(|stem| stem.to_str())
+                != Some(expected_file_stem.as_str())
+            || !Self::promotion_journal_target_belongs_to_item(
+                &journal.target_path,
+                &journal.item_id,
+            )
+        {
+            return;
+        }
+        let Ok(target_dir) = self.safe_join(&journal.target_path) else {
+            return;
+        };
+        let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
+        let target_missing = matches!(
+            fs::symlink_metadata(&target_dir),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound
+        );
+        if target_missing {
+            let _ = fs::remove_file(journal_path);
+        }
+    }
+
     /// Resumes file-journaled interrupted promotions. A journal alone never authorizes deleting
     /// legacy annotations; deletion still requires byte-for-byte preservation at the active target.
     fn resume_link_only_promotion_journals(&mut self) -> CoreResult<()> {
@@ -2063,6 +2096,7 @@ impl LibraryWorkspace {
                 continue;
             }
             let Some(item) = self.state.get_item_including_trashed(&journal.item_id)? else {
+                self.cleanup_orphaned_promotion_journal(&journal, &entry.path());
                 continue;
             };
             let target_rel_dir = if item.path.is_empty() {
@@ -6580,6 +6614,75 @@ mod tests {
             "journal must remain as recovery evidence when the target was not removed"
         );
         assert!(outside_target.join("article.md").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_retries_retained_purge_journal_target_after_item_row_is_gone() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside clips");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Retained Purge Journal",
+                    "https://example.test/retained-purge-journal",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        let target_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let outside_target = outside.path().join(target_rel.trim_end_matches('/'));
+        fs::create_dir_all(&outside_target).expect("mkdir outside target");
+        fs::write(outside_target.join("article.md"), "leftover").expect("write leftover");
+        std::os::unix::fs::symlink(outside.path().join("clips"), dir.path().join("clips"))
+            .expect("symlink clips outside workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.clone(),
+            target_path: target_rel.clone(),
+            file_stem: stem,
+            note_target: format!("{target_rel}note.md"),
+            quotation_target: format!("{target_rel}quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal).expect("write journal");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        ws.purge_items(std::slice::from_ref(&item_id))
+            .expect("purge item while target is unreachable");
+        assert!(journal_path.exists());
+        assert!(outside_target.join("article.md").exists());
+        drop(ws);
+
+        fs::remove_file(dir.path().join("clips")).expect("remove clips symlink");
+        fs::rename(outside.path().join("clips"), dir.path().join("clips"))
+            .expect("move interrupted target back into the workspace");
+        let workspace_target = dir.path().join(target_rel.trim_end_matches('/'));
+        assert!(workspace_target.join("article.md").exists());
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            !workspace_target.exists(),
+            "a valid retained purge journal must retry target cleanup after the item row is gone"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the journal can be discarded once its validated leftover target is gone"
+        );
     }
 
     #[test]
