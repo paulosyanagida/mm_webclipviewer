@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
+use std::fs;
+use std::io::Write;
 use std::path::Path;
 
 use crate::CoreResult;
@@ -7,24 +7,13 @@ use crate::model::{Marker, MarkerColor};
 
 /// Atomically writes bytes via sibling temporary file + `sync_all` + `rename` (REQ-DATA-03).
 pub fn write_bytes_atomic(path: &Path, content: &[u8]) -> CoreResult<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_name = format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("webclip")
-    );
-    let tmp_path = path.with_file_name(tmp_name);
-    {
-        let file = File::create(&tmp_path)?;
-        let mut writer = BufWriter::new(&file);
-        writer.write_all(content)?;
-        writer.flush()?;
-        file.sync_all()?;
-    }
-    fs::rename(&tmp_path, path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut temp_file = tempfile::NamedTempFile::new_in(parent)?;
+    temp_file.write_all(content)?;
+    temp_file.flush()?;
+    temp_file.as_file().sync_all()?;
+    temp_file.persist(path).map_err(std::io::Error::from)?;
     Ok(())
 }
 
@@ -316,6 +305,35 @@ mod tests {
         assert_eq!(parsed_legacy.len(), 1);
         assert_eq!(parsed_legacy[0].color, MarkerColor::Purple);
         assert_eq!(parsed_legacy[0].note.as_deref(), Some("注釈あり"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_does_not_follow_preplaced_temp_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let victim = outside.path().join("victim.txt");
+        fs::write(&victim, "outside original").expect("write victim");
+        let target = dir.path().join("sample_note.md");
+        std::os::unix::fs::symlink(&victim, dir.path().join(".sample_note.md.tmp"))
+            .expect("preplace temp symlink");
+
+        write_text_atomic(&target, "new workspace content").expect("atomic write");
+        assert_eq!(
+            fs::read_to_string(&victim).expect("victim must remain unchanged"),
+            "outside original"
+        );
+        assert_eq!(
+            fs::read_to_string(&target).expect("target content"),
+            "new workspace content"
+        );
+        assert!(
+            !fs::symlink_metadata(&target)
+                .expect("target metadata")
+                .file_type()
+                .is_symlink(),
+            "atomic write must not leave the preplaced symlink as the target"
+        );
     }
 
     #[test]
