@@ -304,7 +304,7 @@ export function ImportDialog({
                 setErrorMsg(null);
               }}
             >
-              URL を追加
+              <span className="vw-control-label">URL を追加</span>
             </button>
             <button
               type="button"
@@ -317,7 +317,7 @@ export function ImportDialog({
                 setErrorMsg(null);
               }}
             >
-              ローカルファイル
+              <span className="vw-control-label">ローカルファイル</span>
             </button>
           </div>
 
@@ -492,7 +492,7 @@ export function ImportDialog({
                     onOpenExistingItem(targetId);
                   }}
                 >
-                  既存を開く
+                  <span className="vw-control-label">既存を開く</span>
                 </button>
                 <button
                   type="button"
@@ -500,7 +500,7 @@ export function ImportDialog({
                   disabled={busy}
                   onClick={() => void submitIngest('update')}
                 >
-                  本文を再取得・更新（引用・メモ保持）
+                  <span className="vw-control-label">本文を再取得・更新（引用・メモ保持）</span>
                 </button>
                 <button
                   type="button"
@@ -508,7 +508,7 @@ export function ImportDialog({
                   disabled={busy}
                   onClick={() => void submitIngest('create_new')}
                 >
-                  別アイテムとして新規保存
+                  <span className="vw-control-label">別アイテムとして新規保存</span>
                 </button>
               </div>
             </div>
@@ -516,7 +516,7 @@ export function ImportDialog({
 
           <div className="vw-alert-actions">
             <button type="button" className="vw-btn" onClick={onClose}>
-              キャンセル
+              <span className="vw-control-label">キャンセル</span>
             </button>
             <button
               type="button"
@@ -524,7 +524,7 @@ export function ImportDialog({
               disabled={busy}
               onClick={() => void submitIngest('detect')}
             >
-              取り込む
+              <span className="vw-control-label">取り込む</span>
             </button>
           </div>
         </div>

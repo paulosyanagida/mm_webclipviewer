@@ -215,7 +215,7 @@ export function SettingsDialog({
                 className="vw-settings-tab"
                 onClick={() => setCategory(cat.id)}
               >
-                {cat.label}
+                <span className="vw-control-label">{cat.label}</span>
               </button>
             ))}
           </div>
@@ -244,21 +244,23 @@ export function SettingsDialog({
                     <code>_quotation.md</code> を開きます。
                   </p>
                   <div className="vw-settings-inline">
-                    <input
-                      id="vw-set-editor-cmd"
-                      type="text"
-                      className="vw-inline-input"
-                      placeholder="OS 既定アプリ（例: mm_editor）"
-                      value={editorCmd}
-                      onChange={(e) => setEditorCmd(e.target.value)}
-                      onBlur={() => void handleSaveEditorCmd()}
-                    />
+                    <div className="vw-text-input-frame">
+                      <input
+                        id="vw-set-editor-cmd"
+                        type="text"
+                        className="vw-inline-input"
+                        placeholder="OS 既定アプリ（例: mm_editor）"
+                        value={editorCmd}
+                        onChange={(e) => setEditorCmd(e.target.value)}
+                        onBlur={() => void handleSaveEditorCmd()}
+                      />
+                    </div>
                     <button
                       type="button"
                       className="vw-btn"
                       onClick={() => void handleSaveEditorCmd()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -287,7 +289,7 @@ export function SettingsDialog({
                       className="vw-btn"
                       onClick={() => void handleSaveMaxSize()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -303,7 +305,7 @@ export function SettingsDialog({
                         onOpenImportDialog();
                       }}
                     >
-                      URL・ファイルを取り込む…
+                      <span className="vw-control-label">URL・ファイルを取り込む…</span>
                     </button>
                   </div>
                 </div>
@@ -356,7 +358,7 @@ export function SettingsDialog({
                       className="vw-btn"
                       onClick={() => void handleSaveDebounce()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -385,7 +387,9 @@ export function SettingsDialog({
                         aria-pressed={settings.theme === mode}
                         onClick={() => void onUpdateSettings({ theme: mode })}
                       >
-                        {mode === 'Dark' ? 'Dark' : 'Light'}
+                        <span className="vw-control-label">
+                          {mode === 'Dark' ? 'Dark' : 'Light'}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -402,7 +406,7 @@ export function SettingsDialog({
                         aria-pressed={settings.readingFontSize === size}
                         onClick={() => void onUpdateSettings({ readingFontSize: size })}
                       >
-                        {size}px
+                        <span className="vw-control-label">{size}px</span>
                       </button>
                     ))}
                   </div>
@@ -424,7 +428,7 @@ export function SettingsDialog({
                         aria-pressed={settings.readingFontFamily === family}
                         onClick={() => void onUpdateSettings({ readingFontFamily: family })}
                       >
-                        {label}
+                        <span className="vw-control-label">{label}</span>
                       </button>
                     ))}
                   </div>
@@ -446,7 +450,7 @@ export function SettingsDialog({
                       disabled={busyAction !== null}
                       onClick={() => void handleClearCache()}
                     >
-                      キャッシュを削除
+                      <span className="vw-control-label">キャッシュを削除</span>
                     </button>
                   </div>
                 </div>
@@ -468,7 +472,7 @@ export function SettingsDialog({
                       onClick={() => void handleBackup()}
                     >
                       <DownloadIcon size={12} />
-                      <span>バックアップを書き出す</span>
+                      <span className="vw-control-label">バックアップを書き出す</span>
                     </button>
                   </div>
                   {lastBackup && (

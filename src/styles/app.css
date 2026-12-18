@@ -2,6 +2,7 @@
    Zero literal hex colors: every color resolves through semantic tokens in tokens.css or OKLCH. */
 
 :root {
+  --font-ui: "Noto Sans JP", "Noto Sans", system-ui, sans-serif;
   --row-nav: var(--size-row-nav, 28px);
   --title-h: 36px;
   --nav-w: 224px;
@@ -59,13 +60,25 @@ body,
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
 
 button {
   cursor: pointer;
+}
+
+.vw-control-label {
+  min-width: 0;
+}
+
+@supports (text-box-trim: trim-both) and (text-box-edge: cap alphabetic) {
+  .vw-control-label {
+    text-box-trim: trim-both;
+    text-box-edge: cap alphabetic;
+  }
 }
 
 :focus-visible {
@@ -354,6 +367,7 @@ button {
 
 .vw-nav-label {
   flex: 1;
+  padding-block: var(--spacing-4);
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -453,7 +467,7 @@ button {
   display: flex;
   align-items: center;
   gap: 6px;
-  min-block-size: 28px;
+  block-size: 28px;
   padding: 2px 8px;
   border-radius: var(--radius);
   background: var(--surface-field);
@@ -468,11 +482,18 @@ button {
 .vw-search-input {
   flex: 1;
   min-width: 0;
+  appearance: none;
+  padding: 0;
+  line-height: 1.5;
   border: 0;
   background: transparent;
   outline: 0;
   color: var(--text-primary);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-search-input::-webkit-search-cancel-button {
+  display: none;
 }
 
 .vw-search-clear,
@@ -486,8 +507,10 @@ button {
 }
 
 .vw-search-clear {
-  min-inline-size: 20px;
-  min-block-size: 20px;
+  inline-size: 24px;
+  block-size: 24px;
+  min-inline-size: 24px;
+  min-block-size: 24px;
 }
 
 .vw-chip-x {
@@ -508,6 +531,7 @@ button {
 }
 
 .vw-chip {
+  min-block-size: 17px;
   display: inline-flex;
   align-items: center;
   gap: 3px;
@@ -798,13 +822,24 @@ button {
 }
 
 .vw-fmt-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 16px;
   padding: 0 5px;
   border-radius: var(--radius-small, 2px);
   background: var(--chip-adaptive);
   color: var(--text-secondary);
+  font-family: var(--font-mono);
   font-size: var(--typescale-ui-badge-size, 10px);
-  font-weight: 700;
+  font-weight: 400;
+  line-height: 1;
   flex: none;
+}
+
+.vw-row.is-selected .vw-fmt-badge {
+  background: var(--chip-adaptive-strong);
+  color: var(--text-primary);
 }
 
 .vw-row-flags {
@@ -875,6 +910,9 @@ button {
 }
 
 .vw-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   min-block-size: 28px;
   padding: 4px 12px;
   border: 0;
@@ -1154,6 +1192,9 @@ button {
 .vw-mode-btn,
 .vw-zoom-val {
   height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0 7px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius);
@@ -1738,6 +1779,9 @@ button {
 
 .vw-qcard-mini-btn {
   height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   padding: 0 5px;
   border: 0;
   border-radius: var(--radius);
@@ -2542,6 +2586,36 @@ dialog.vw-alert-dialog::backdrop {
   font-size: var(--typescale-ui-body-dense-size, 12px);
 }
 
+.vw-text-input-frame {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  block-size: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius);
+  background: var(--surface-field);
+}
+
+.vw-text-input-frame:focus-within {
+  border-color: var(--border-focus);
+}
+
+.vw-text-input-frame .vw-inline-input {
+  flex: 1;
+  width: auto;
+  height: auto;
+  min-width: 0;
+  appearance: none;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  outline: 0;
+  line-height: 1.5;
+}
+
 .vw-input-num {
   width: 110px;
   font-family: var(--font-mono);
@@ -2835,6 +2909,8 @@ dialog.vw-alert-dialog::backdrop {
 
 .vw-settings-tab {
   height: 30px;
+  display: flex;
+  align-items: center;
   padding: 0 10px;
   border: 0;
   border-radius: var(--radius);
@@ -2922,6 +2998,9 @@ dialog.vw-alert-dialog::backdrop {
 }
 
 .vw-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   height: 26px;
   padding: 0 12px;
   border: 0;
@@ -3075,6 +3154,18 @@ dialog.vw-alert-dialog::backdrop {
 }
 
 @media (pointer: coarse) {
+  .vw-search-field {
+    block-size: 46px;
+    padding-block: 0;
+  }
+
+  .vw-search-clear {
+    inline-size: 44px;
+    block-size: 44px;
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
   .vw-ib {
     min-inline-size: 44px;
     min-block-size: 44px;

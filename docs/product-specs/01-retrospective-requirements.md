@@ -2,7 +2,7 @@
 
 - **ステータス**：`Approved (v1.0)`（承認者：Product Owner / 承認日：2026-12-15 / 根拠：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **正本参照元**：`paulosyanagida/mm_2.0_ui` v3.14.0（`docs/viewer-ux.md`, `scripts/viewer.{js,css}`, `scripts/a11y-helpers.js`, `src/screens/viewer/*`, `tests/viewer.test.ts`, `docs/design-principles.md`）
-- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）。
+- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）、`ADR-11`（UI 正本照合）、`ADR-13`（フォント非同梱と UI 書体 fallback）。
 
 ---
 
@@ -101,11 +101,11 @@
 
 - **`REQ-MGMT-01` `[Source]` `[P1]`（同期センター）**：最上段「要確認（競合比較＋リモート削除候補）」、中段 2 列「Raindrop → ローカル」「ローカル → Raindrop」、下段 2 列「索引（FTS5 状態＋再構築）」「履歴」。
 - **`REQ-MGMT-02` `[Source]` + `[New Decision: ADR-03]` `[P0]`（ゴミ箱＆完全削除確認）**：ソフト削除時は引用・メモ・リンク・物理ファイルを保持。完全削除は原生 `<dialog role="alertdialog" closedby="closerequest">` で対象一覧・総容量・**Raindrop 連携済み項目は Raindrop 側からも完全削除される旨**を明示し、初期フォーカスを安全側「キャンセル」に置く。
-- **`REQ-MGMT-03` `[Source]` `[P0]`（設定モーダル）**：5 カテゴリー（コンテンツ・Raindrop・自動更新・表示［テーマ／読書サイズ `16/17/18px`／書体ゴシック・明朝］・データ［キャッシュ削除／`state.db` バックアップ書き出し］）。独立ショートカットタブは置かない。
+- **`REQ-MGMT-03` `[Source]` + `[New Decision: ADR-13]` `[P0]`（設定モーダル）**：5 カテゴリー（コンテンツ・Raindrop・自動更新・表示［テーマ／読書サイズ `16/17/18px`／書体ゴシック・明朝］・データ［キャッシュ削除／`state.db` バックアップ書き出し］）。独立ショートカットタブは置かない。
 - **`REQ-MGMT-04` `[Source]` `[P0]`（コマンドパレット）**：`⌘K` / `?` で移動・操作・表示・アイテム検索＋全ショートカット発見を提供。
 - **`REQ-KBD-01` `[Source]` `[P0]`（キーボードショートカット）**：`⌘K`/`?`、`⌘,`、`Esc`、`Z`、`g a/u/n/s/t`、`/`、`j`/`k`/`Alt+←/→`、`ArrowRight/Left`（バンドル）、`Enter`/`o`、`1`/`2`/`3`、`f`、`e`、`t`、`m`、`#`。入力中・IME 変換中は単キー無効。
 - **`REQ-KBD-02` `[Source]` + `[New Decision]` `[P0]`（Undo `Z` 適用マトリクス — 最大 20 段）**：
   - **Undo 対象**：お気に入り切替、既読／未読切替、タグ追加／削除（単体・一括）、コレクション移動（単体・一括）、ゴミ箱移動（単体・一括）、ゴミ箱からの復元、バンドル作成・バンドル子行 D&D 並び替え、マーカー作成／12 色変更／引用内メモ編集／単一・全削除、独立メモ編集／削除、リンク追加／解除、URL 編集、同期競合・削除候補の解決。
   - **Undo 対象外（スタッククリアまたは非対象）**：ゴミ箱からの**完全削除**（実行時に Undo スタックを消去）、ファイル監視による外部変更、Raindrop 同期 Pull 反映、キャッシュ削除。
 - **`REQ-KBD-03` `[Source]` + `[Derived]` `[P0]`（WAI-ARIA ＆ Reduced Motion）**：`tablist`/`toolbar`/`tree` の Roving Tabindex、モーダル／ドロワー／Full BottomSheet／ActionSheet のフォーカストラップとトリガー復元、350ms 遅延アクセシブルツールチップ、`aria-live="polite"` 通知、および **`@media (prefers-reduced-motion: reduce)`** でスワイプ・シート・ホバー遷移アニメーションを即時／フェードのみへ抑制（`[Derived]`）。
-- **`REQ-DS-01` `[Source]` + `[New Decision: ADR-01]` `[P0]`（Neutral Workspace DS v3.14.0＋12 色拡張）**：純無彩色 `C=0` 面階層、生 HEX 禁止、`Active/Selected > Hover > Default`、インライン `×` 透明ホバー、DS-6〜12 規約、密度軸なし、および OKLCH 調律済み 12 色マーカー／ハイライトトークン（`data/marker-*`・`highlight/*`）。
+- **`REQ-DS-01` `[Source]` + `[New Decision: ADR-01/ADR-11/ADR-13]` `[P0]`（Neutral Workspace DS v3.14.0＋12 色拡張）**：純無彩色 `C=0` 面階層、生 HEX 禁止、`Active/Selected > Hover > Default`、インライン `×` 透明ホバー、DS-6〜12 規約、密度軸なし、および OKLCH 調律済み 12 色マーカー／ハイライトトークン（`data/marker-*`・`highlight/*`）。

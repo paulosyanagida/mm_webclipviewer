@@ -611,7 +611,7 @@ export function DocViewerPane({
                 rel="noopener noreferrer"
               >
                 <ExternalLinkIcon size={13} />
-                <span>元の動画を開く</span>
+                <span className="vw-control-label">元の動画を開く</span>
               </a>
             )}
           </div>
@@ -659,7 +659,7 @@ export function DocViewerPane({
             onClick={onBackToList}
           >
             <ArrowLeftIcon size={13} />
-            <span>一覧</span>
+            <span className="vw-control-label">一覧</span>
           </button>
         )}
 
@@ -674,7 +674,7 @@ export function DocViewerPane({
               title={docViewMode === 'html' ? 'Markdown 表示へ切替' : '元 HTML 表示へ切替'}
               onClick={() => onSetDocViewMode(docViewMode === 'html' ? 'md' : 'html')}
             >
-              {docViewMode === 'html' ? 'MD' : 'HTML'}
+              <span className="vw-control-label">{docViewMode === 'html' ? 'MD' : 'HTML'}</span>
             </button>
             <button
               type="button"
@@ -706,7 +706,7 @@ export function DocViewerPane({
               aria-label="ズームを100%に戻す"
               onClick={onResetImageZoom}
             >
-              {imageZoom}%
+              <span className="vw-control-label">{imageZoom}%</span>
             </button>
             <button
               type="button"
@@ -839,7 +839,7 @@ export function DocViewerPane({
                       setMoreOpen(false);
                     }}
                   >
-                    <span>URL をコピー</span>
+                    <span className="vw-control-label">URL をコピー</span>
                   </button>
                   {capabilities?.canRevealInFileManager && item.path && onRevealInFinder && (
                     <button
@@ -851,7 +851,7 @@ export function DocViewerPane({
                         setMoreOpen(false);
                       }}
                     >
-                      <span>Finder で表示</span>
+                      <span className="vw-control-label">Finder で表示</span>
                     </button>
                   )}
                   <hr className="vw-menu-sep" />
@@ -867,7 +867,7 @@ export function DocViewerPane({
                         }}
                       >
                         <RestoreIcon size={12} />
-                        <span>ゴミ箱から復元</span>
+                        <span className="vw-control-label">ゴミ箱から復元</span>
                       </button>
                       <button
                         type="button"
@@ -879,7 +879,7 @@ export function DocViewerPane({
                         }}
                       >
                         <TrashIcon size={12} />
-                        <span>完全削除</span>
+                        <span className="vw-control-label">完全削除</span>
                       </button>
                     </>
                   ) : (
@@ -893,7 +893,7 @@ export function DocViewerPane({
                       }}
                     >
                       <TrashIcon size={12} />
-                      <span>削除（ゴミ箱へ移動）</span>
+                      <span className="vw-control-label">削除（ゴミ箱へ移動）</span>
                     </button>
                   )}
                 </div>
@@ -923,14 +923,14 @@ export function DocViewerPane({
           </span>
           <div className="vw-trash-banner-actions">
             <button type="button" className="vw-btn" onClick={() => onRestoreItem(item.id)}>
-              復元
+              <span className="vw-control-label">復元</span>
             </button>
             <button
               type="button"
               className="vw-btn is-danger"
               onClick={() => onRequestPurgeItem(item.id)}
             >
-              完全削除
+              <span className="vw-control-label">完全削除</span>
             </button>
           </div>
         </div>

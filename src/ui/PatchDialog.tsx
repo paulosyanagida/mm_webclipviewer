@@ -159,7 +159,7 @@ export function PatchDialog({
                 onClick={handleDownload}
               >
                 <DownloadIcon size={12} />
-                <span>ダウンロード (.webclip-patch.json)</span>
+                <span className="vw-control-label">ダウンロード (.webclip-patch.json)</span>
               </button>
               <button
                 type="button"
@@ -167,7 +167,7 @@ export function PatchDialog({
                 disabled={!exportedJson}
                 onClick={() => onCopyText(exportedJson, '差分パッチ JSON')}
               >
-                JSON をコピー
+                <span className="vw-control-label">JSON をコピー</span>
               </button>
             </div>
           </section>
@@ -209,7 +209,7 @@ export function PatchDialog({
                 disabled={busy}
                 onClick={() => void handleApply()}
               >
-                非破壊マージで取り込む
+                <span className="vw-control-label">非破壊マージで取り込む</span>
               </button>
             </div>
 
