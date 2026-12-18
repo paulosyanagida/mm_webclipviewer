@@ -654,13 +654,18 @@ impl LibraryWorkspace {
             .is_some_and(|parent| self.path_or_parent_is_symlink(parent))
     }
 
+    fn normalize_path_components(path: &Path) -> PathBuf {
+        path.components()
+            .fold(PathBuf::new(), |mut acc, component| {
+                acc.push(component.as_os_str());
+                acc
+            })
+    }
+
     /// Removes a workspace tree without following a symlink at the tree root or in its parents.
     /// A symlinked item directory itself is unlinked, but never resolved and recursively deleted.
     fn remove_workspace_dir_all_no_follow(&self, dir: &Path) -> CoreResult<()> {
-        let normalized_dir = dir.components().fold(PathBuf::new(), |mut acc, component| {
-            acc.push(component.as_os_str());
-            acc
-        });
+        let normalized_dir = Self::normalize_path_components(dir);
         let dir = normalized_dir.as_path();
         let Ok(metadata) = fs::symlink_metadata(dir) else {
             return Ok(());
@@ -683,23 +688,66 @@ impl LibraryWorkspace {
         Ok(())
     }
 
-    fn promotion_journal_target_belongs_to_item(target_rel: &str, item_id: &str) -> bool {
+    fn is_generated_clip_item_id(item_id: &str) -> bool {
+        let bytes = item_id.as_bytes();
+        bytes.len() == 21
+            && bytes.starts_with(b"wc-")
+            && bytes[3..11].iter().all(u8::is_ascii_digit)
+            && bytes[11] == b'-'
+            && bytes[12..16].iter().all(u8::is_ascii_digit)
+            && bytes[16] == b'-'
+            && bytes[17..21]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    }
+
+    /// Validates the stronger ownership invariant required when the item row is already gone:
+    /// an attacker-controlled prefix must not be able to claim a longer clip ID's directory.
+    /// Orphan cleanup is therefore limited to the complete generated clip ID embedded in the
+    /// workspace path, with the path date matching that ID. Legacy/nonstandard IDs are retained
+    /// as recovery evidence instead of being recursively deleted from a journal alone.
+    fn orphaned_promotion_journal_target_is_valid(target_rel: &str, item_id: &str) -> bool {
+        if !Self::is_generated_clip_item_id(item_id) {
+            return false;
+        }
         let normalized = target_rel.trim_end_matches('/');
-        let rel_path = Path::new(normalized);
-        if rel_path.is_absolute()
-            || rel_path
-                .components()
-                .any(|component| matches!(component, std::path::Component::ParentDir))
-        {
+        let parts: Vec<&str> = Path::new(normalized)
+            .components()
+            .filter_map(|component| component.as_os_str().to_str())
+            .collect();
+        if parts.len() != 5 || parts[0] != "clips" {
             return false;
         }
-        if !normalized.starts_with("clips/") {
+        if parts[1] != &item_id[3..7] || parts[2] != &item_id[7..9] || parts[3] != &item_id[9..11] {
             return false;
         }
-        let Some(leaf) = normalized.rsplit('/').next() else {
+        parts[4]
+            .strip_prefix(item_id)
+            .is_some_and(|suffix| suffix.len() > 1 && suffix.starts_with('-'))
+    }
+
+    /// Validates a journal target during purge, while the item row handed to this operation is
+    /// still trusted evidence. Once a clip path exists, only that exact path may be cleaned from
+    /// the journal. For an interrupted pre-projection link-only item there is no trusted path yet,
+    /// so apply the stricter complete-generated-ID validation and fail closed when any persisted
+    /// item ID is hyphen-adjacent and could make the leaf owner ambiguous.
+    fn journal_target_is_valid_for_item(
+        &self,
+        journal: &LinkOnlyPromotionJournal,
+        item: &ClipItem,
+    ) -> bool {
+        if journal.item_id != item.id {
             return false;
-        };
-        leaf == item_id || leaf.starts_with(&format!("{item_id}-"))
+        }
+        let target = journal.target_path.trim_end_matches('/');
+        if !item.path.is_empty() {
+            return target == item.path.trim_end_matches('/');
+        }
+        Self::orphaned_promotion_journal_target_is_valid(&journal.target_path, &journal.item_id)
+            && !self
+                .state
+                .has_item_id_prefix_conflict(&journal.item_id)
+                .unwrap_or(true)
     }
 
     /// Permanent purge: deletes SQLite row (CASCADE), `index.db` doc, physical clip dir, and `catalog.jsonl` entry.
@@ -742,10 +790,7 @@ impl LibraryWorkspace {
                     && let Ok(journal) = serde_json::from_str::<LinkOnlyPromotionJournal>(&raw)
                     && journal.schema == 1
                     && journal.item_id == item.id
-                    && Self::promotion_journal_target_belongs_to_item(
-                        &journal.target_path,
-                        &item.id,
-                    )
+                    && self.journal_target_is_valid_for_item(&journal, &item)
                     && let Ok(target_dir) = self.safe_join(&journal.target_path)
                 {
                     let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
@@ -2052,16 +2097,24 @@ impl LibraryWorkspace {
         if journal.item_id.is_empty()
             || journal_path.file_stem().and_then(|stem| stem.to_str())
                 != Some(expected_file_stem.as_str())
-            || !Self::promotion_journal_target_belongs_to_item(
+            || !Self::orphaned_promotion_journal_target_is_valid(
                 &journal.target_path,
                 &journal.item_id,
             )
+            || self
+                .state
+                .has_item_id_prefix_conflict(&journal.item_id)
+                .unwrap_or(true)
         {
             return;
         }
         let Ok(target_dir) = self.safe_join(&journal.target_path) else {
             return;
         };
+        let target_dir = Self::normalize_path_components(&target_dir);
+        if self.parent_chain_is_symlinked(&target_dir) {
+            return;
+        }
         let _ = self.remove_workspace_dir_all_no_follow(&target_dir);
         let target_missing = matches!(
             fs::symlink_metadata(&target_dir),
@@ -2100,10 +2153,7 @@ impl LibraryWorkspace {
                 continue;
             };
             let target_rel_dir = if item.path.is_empty() {
-                if !Self::promotion_journal_target_belongs_to_item(
-                    &journal.target_path,
-                    &journal.item_id,
-                ) {
+                if !self.journal_target_is_valid_for_item(&journal, &item) {
                     continue;
                 }
                 journal.target_path.clone()
@@ -6682,6 +6732,407 @@ mod tests {
         assert!(
             !journal_path.exists(),
             "the journal can be discarded once its validated leftover target is gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_retains_orphan_purge_journal_while_target_parent_is_broken_symlink() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside clips");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Broken Symlink Journal",
+                    "https://example.test/broken-symlink-journal",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        let target_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let outside_target = outside.path().join(target_rel.trim_end_matches('/'));
+        fs::create_dir_all(&outside_target).expect("mkdir outside target");
+        fs::write(outside_target.join("article.md"), "leftover").expect("write leftover");
+        std::os::unix::fs::symlink(outside.path().join("clips"), dir.path().join("clips"))
+            .expect("symlink clips outside workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.clone(),
+            target_path: target_rel.clone(),
+            file_stem: stem.clone(),
+            note_target: format!("{target_rel}{stem}_note.md"),
+            quotation_target: format!("{target_rel}{stem}_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal).expect("write journal");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+        ws.purge_items(std::slice::from_ref(&item_id))
+            .expect("purge item while target is unreachable");
+        assert!(journal_path.exists());
+        drop(ws);
+
+        fs::rename(
+            outside.path().join("clips"),
+            outside.path().join("clips-offline"),
+        )
+        .expect("make the clips symlink dangle without deleting recoverable content");
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen with dangling clips symlink");
+        assert!(
+            journal_path.exists(),
+            "a dangling target parent must retain the journal instead of treating the target as proven absent"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_purge_journal_unlinks_symlinked_target_without_touching_target_contents() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside victim");
+        fs::write(outside.path().join("victim.txt"), "victim").expect("write victim");
+        let item_id = "wc-20261215-1000-abcd";
+        let target_rel = format!("clips/2026/12/15/{item_id}-orphaned/");
+        let target_dir = dir.path().join(target_rel.trim_end_matches('/'));
+        fs::create_dir_all(target_dir.parent().expect("target parent")).expect("mkdir parent");
+        std::os::unix::fs::symlink(outside.path(), &target_dir).expect("symlink target");
+        let ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.into(),
+            target_path: target_rel.clone(),
+            file_stem: "orphaned".into(),
+            note_target: format!("{target_rel}orphaned_note.md"),
+            quotation_target: format!("{target_rel}orphaned_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal).expect("write journal");
+        let journal_path = ws.promotion_journal_path(item_id).expect("journal path");
+        drop(ws);
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            matches!(
+                fs::symlink_metadata(&target_dir),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "the workspace symlink itself should be unlinked"
+        );
+        assert!(
+            outside.path().join("victim.txt").exists(),
+            "unlinking the workspace symlink must not delete the symlink target outside the workspace"
+        );
+        assert!(
+            !journal_path.exists(),
+            "the journal can be removed once the symlinked workspace target is gone"
+        );
+    }
+
+    #[test]
+    fn orphan_purge_journal_cannot_target_clip_owned_by_longer_item_id() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let victim = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Victim Clip",
+                    "https://example.test/victim-clip",
+                    Some("victim payload"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create victim clip")
+            .item;
+        assert!(!victim.path.is_empty());
+        let malicious_item_id = victim
+            .id
+            .get(..16)
+            .expect("generated victim ID should have a hyphenated prefix")
+            .to_string();
+        assert_ne!(malicious_item_id, victim.id);
+        assert!(
+            ws.state
+                .get_item_including_trashed(&malicious_item_id)
+                .expect("check malicious prefix")
+                .is_none()
+        );
+        let stem = victim
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| victim.id.clone());
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: malicious_item_id.clone(),
+            target_path: victim.path.clone(),
+            file_stem: stem,
+            note_target: format!("{}victim_note.md", victim.path),
+            quotation_target: format!("{}victim_quotation.md", victim.path),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal)
+            .expect("write attacker-controlled journal");
+        let journal_path = ws
+            .promotion_journal_path(&malicious_item_id)
+            .expect("journal path");
+        let victim_dir = dir.path().join(victim.path.trim_end_matches('/'));
+        assert!(victim_dir.join("article.md").exists());
+        drop(ws);
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            victim_dir.join("article.md").exists(),
+            "an orphan journal whose item ID is only a prefix of another clip leaf must not delete that clip"
+        );
+        assert!(
+            journal_path.exists(),
+            "the unvalidated journal must remain as recovery evidence rather than being consumed"
+        );
+    }
+
+    #[test]
+    fn orphan_purge_journal_cannot_target_legacy_item_whose_id_prefixes_generated_owner() {
+        let dir = tempdir().expect("tempdir");
+        let victim_id = "wc-20261215";
+        let generated_owner_id = "wc-20261215-1000-abcd";
+        let victim_rel = format!("clips/2026/12/15/{generated_owner_id}-legacy-victim/");
+        let victim_dir = dir.path().join(victim_rel.trim_end_matches('/'));
+        fs::create_dir_all(&victim_dir).expect("mkdir victim");
+        fs::write(victim_dir.join("article.md"), "legacy victim").expect("write victim");
+        write_catalog_jsonl_atomic(
+            &dir.path().join("catalog.jsonl"),
+            &[CatalogRecord {
+                schema: 1,
+                id: victim_id.into(),
+                title: "Legacy victim".into(),
+                url: "https://example.test/legacy-victim".into(),
+                host: "example.test".into(),
+                format: ClipFormat::Html,
+                path: victim_rel.clone(),
+                file_stem: "legacy-victim".into(),
+                saved_at: "2026-12-15T10:00:00Z".into(),
+                updated_at: "2026-12-15T10:00:00Z".into(),
+                size_bytes: 13,
+                excerpt: String::new(),
+                cover_url: None,
+                cover_path: None,
+                link_only: false,
+                pages: None,
+                duration_sec: None,
+                dimensions: None,
+                children: Vec::new(),
+            }],
+        )
+        .expect("write victim catalog");
+        let ws = LibraryWorkspace::open(dir.path()).expect("open victim workspace");
+        assert!(
+            ws.state
+                .get_item_including_trashed(victim_id)
+                .expect("load victim")
+                .is_some()
+        );
+        assert!(
+            ws.state
+                .get_item_including_trashed(generated_owner_id)
+                .expect("check generated owner")
+                .is_none()
+        );
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: generated_owner_id.into(),
+            target_path: victim_rel.clone(),
+            file_stem: "legacy-victim".into(),
+            note_target: format!("{victim_rel}legacy-victim_note.md"),
+            quotation_target: format!("{victim_rel}legacy-victim_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal)
+            .expect("write attacker-controlled journal");
+        drop(ws);
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            victim_dir.join("article.md").exists(),
+            "a structurally valid generated-ID journal must not delete a legacy item whose existing ID is a prefix of that generated ID"
+        );
+        let journal_path = _ws
+            .promotion_journal_path(generated_owner_id)
+            .expect("journal path");
+        assert!(
+            journal_path.exists(),
+            "the ambiguous journal must remain as recovery evidence"
+        );
+    }
+
+    #[test]
+    fn purge_journal_cannot_target_clip_owned_by_longer_item_id() {
+        let dir = tempdir().expect("tempdir");
+        let victim_id = "wc-20261215-1000-abcd";
+        let purge_id = "wc-20261215-1000";
+        let victim_rel = format!("clips/2026/12/15/{victim_id}-victim/");
+        let victim_dir = dir.path().join(victim_rel.trim_end_matches('/'));
+        fs::create_dir_all(&victim_dir).expect("mkdir victim");
+        fs::write(victim_dir.join("article.md"), "victim").expect("write victim");
+        let record = |id: &str, path: String, link_only: bool| CatalogRecord {
+            schema: 1,
+            id: id.into(),
+            title: format!("Record {id}"),
+            url: format!("https://example.test/{id}"),
+            host: "example.test".into(),
+            format: ClipFormat::Html,
+            path,
+            file_stem: "victim".into(),
+            saved_at: "2026-12-15T10:00:00Z".into(),
+            updated_at: "2026-12-15T10:00:00Z".into(),
+            size_bytes: 6,
+            excerpt: String::new(),
+            cover_url: None,
+            cover_path: None,
+            link_only,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        };
+        write_catalog_jsonl_atomic(
+            &dir.path().join("catalog.jsonl"),
+            &[
+                record(victim_id, victim_rel.clone(), false),
+                record(purge_id, String::new(), true),
+            ],
+        )
+        .expect("write catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: purge_id.into(),
+            target_path: victim_rel.clone(),
+            file_stem: "victim".into(),
+            note_target: format!("{victim_rel}victim_note.md"),
+            quotation_target: format!("{victim_rel}victim_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal)
+            .expect("write attacker-controlled journal");
+        let journal_path = ws.promotion_journal_path(purge_id).expect("journal path");
+
+        ws.purge_items(&[purge_id.into()])
+            .expect("purge prefix item");
+        assert!(
+            victim_dir.join("article.md").exists(),
+            "purge-time journal cleanup must not use a prefix match to delete a longer item ID's clip"
+        );
+        assert!(
+            journal_path.exists(),
+            "the ambiguous journal must remain as recovery evidence"
+        );
+    }
+
+    #[test]
+    fn resume_journal_cannot_stage_into_clip_owned_by_longer_item_id() {
+        let dir = tempdir().expect("tempdir");
+        let victim_id = "wc-20261215-1000-abcd";
+        let link_only_id = "wc-20261215-1000";
+        let victim_rel = format!("clips/2026/12/15/{victim_id}-victim/");
+        let victim_dir = dir.path().join(victim_rel.trim_end_matches('/'));
+        fs::create_dir_all(&victim_dir).expect("mkdir victim");
+        fs::write(victim_dir.join("article.md"), "victim").expect("write victim");
+        let legacy_note_dir = dir.path().join("notes").join(link_only_id);
+        fs::create_dir_all(&legacy_note_dir).expect("mkdir legacy note");
+        fs::write(legacy_note_dir.join("prefix_note.md"), "prefix note").expect("write note");
+        let record = |id: &str, path: String, stem: &str, link_only: bool| CatalogRecord {
+            schema: 1,
+            id: id.into(),
+            title: format!("Record {id}"),
+            url: format!("https://example.test/{id}"),
+            host: "example.test".into(),
+            format: ClipFormat::Html,
+            path,
+            file_stem: stem.into(),
+            saved_at: "2026-12-15T10:00:00Z".into(),
+            updated_at: "2026-12-15T10:00:00Z".into(),
+            size_bytes: 6,
+            excerpt: String::new(),
+            cover_url: None,
+            cover_path: None,
+            link_only,
+            pages: None,
+            duration_sec: None,
+            dimensions: None,
+            children: Vec::new(),
+        };
+        write_catalog_jsonl_atomic(
+            &dir.path().join("catalog.jsonl"),
+            &[
+                record(victim_id, victim_rel.clone(), "victim", false),
+                record(link_only_id, String::new(), "prefix", true),
+            ],
+        )
+        .expect("write catalog");
+        let ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: link_only_id.into(),
+            target_path: victim_rel.clone(),
+            file_stem: "prefix".into(),
+            note_target: format!("{victim_rel}prefix_note.md"),
+            quotation_target: format!("{victim_rel}prefix_quotation.md"),
+            legacy_note_paths: vec![format!("notes/{link_only_id}/prefix_note.md")],
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+        ws.write_promotion_journal(&journal)
+            .expect("write attacker-controlled journal");
+        let journal_path = ws
+            .promotion_journal_path(link_only_id)
+            .expect("journal path");
+        drop(ws);
+
+        let _ws = LibraryWorkspace::open(dir.path()).expect("reopen workspace");
+        assert!(
+            !victim_dir.join("prefix_note.md").exists(),
+            "resume must not stage annotations into a longer item ID's clip through a prefix-only ownership match"
+        );
+        assert!(
+            victim_dir.join("article.md").exists(),
+            "the victim clip payload must remain intact"
+        );
+        assert!(
+            journal_path.exists(),
+            "the ambiguous journal must remain as recovery evidence"
         );
     }
 

@@ -1175,6 +1175,22 @@ impl StateStore {
         Ok(Some(item))
     }
 
+    /// Returns true when another persisted item ID is hyphen-adjacent to `item_id` in either
+    /// direction. Clip directory leaves encode the owning item ID as a prefix, so such adjacency
+    /// makes journal-only ownership validation ambiguous and must fail closed.
+    pub fn has_item_id_prefix_conflict(&self, item_id: &str) -> CoreResult<bool> {
+        let exists = self.conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM items
+                WHERE substr(?1, 1, length(id) + 1) = (id || '-')
+                   OR substr(id, 1, length(?1) + 1) = (?1 || '-')
+            )",
+            params![item_id],
+            |row| row.get::<_, i64>(0),
+        )?;
+        Ok(exists != 0)
+    }
+
     pub fn get_item_including_trashed(&self, id: &str) -> CoreResult<Option<ClipItem>> {
         let row = self
             .conn
