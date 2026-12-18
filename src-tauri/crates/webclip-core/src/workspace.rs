@@ -1258,6 +1258,42 @@ impl LibraryWorkspace {
         self.preserve_annotation_conflict_copy(target_path, kind, file_stem, bytes, now_iso)
     }
 
+    /// Makes externally authored marker IDs safe for the global `markers.id` primary key without
+    /// dropping quotation content. IDs already used by other items, and duplicates inside the same
+    /// imported file, receive deterministic `-rescued-N` suffixes. IDs belonging to the item being
+    /// replaced do not need to be reserved because `replace_markers` removes that item's old rows
+    /// in the same transaction.
+    fn uniquify_adopted_marker_ids(&self, item_id: &str, markers: &mut [Marker]) -> CoreResult<()> {
+        let grouped = self.state.get_all_markers_grouped()?;
+        let mut reserved = HashSet::new();
+        for (other_item_id, other_markers) in grouped {
+            if other_item_id == item_id {
+                continue;
+            }
+            for marker in other_markers {
+                reserved.insert(marker.id);
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for marker in markers.iter_mut() {
+            let original = marker.id.clone();
+            let first_in_import = seen.insert(original.clone());
+            if first_in_import && !reserved.contains(&original) {
+                continue;
+            }
+            for attempt in 1usize.. {
+                let candidate = format!("{original}-rescued-{attempt}");
+                if !reserved.contains(&candidate) && !seen.contains(&candidate) {
+                    seen.insert(candidate.clone());
+                    marker.id = candidate;
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Adopts the canonical migrated quotation file into `state.db` so a later marker write never
     /// regenerates the file from stale state and drops rescued content. The quotation Markdown is
     /// the annotation SSOT; differing legacy files have already been preserved as conflict copies.
@@ -1277,6 +1313,7 @@ impl LibraryWorkspace {
         };
         let existing = self.state.get_markers(item_id)?;
         let mut parsed = parse_quotation_markdown(item_id, &markdown);
+        self.uniquify_adopted_marker_ids(item_id, &mut parsed)?;
         for marker in &mut parsed {
             if let Some(previous) = existing.iter().find(|candidate| candidate.id == marker.id) {
                 marker.child_id = previous.child_id.clone();
@@ -1786,6 +1823,8 @@ impl LibraryWorkspace {
         }
 
         let now_iso = current_iso_timestamp();
+        let mut ids: Vec<String> = ids.into_iter().collect();
+        ids.sort();
         for item_id in ids {
             let Some(item) = self.state.get_item_including_trashed(&item_id)? else {
                 continue;
@@ -4858,6 +4897,123 @@ mod tests {
             "a note deleted while the item was still link-only must not be resurrected"
         );
         assert_eq!(ws.get_note(&item_id).expect("active note"), "");
+    }
+
+    #[test]
+    fn duplicate_rescued_quotation_ids_do_not_block_workspace_open() {
+        let dir = tempdir().expect("tempdir");
+        let (item_id, stem) = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let created = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Duplicate Quotation IDs",
+                        "https://example.test/duplicate-quotation-ids",
+                        Some("full content"),
+                        false,
+                        DuplicatePolicy::Detect,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("create full clip");
+            let item_id = created.item.id.clone();
+            let stem = created
+                .item
+                .file_stem
+                .clone()
+                .filter(|stem| !stem.is_empty())
+                .unwrap_or_else(|| item_id.clone());
+            (item_id, stem)
+        };
+        let legacy_dir = dir.path().join(format!("quotes/{item_id}"));
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy quotes");
+        fs::write(
+            legacy_dir.join(format!("{stem}_quotation.md")),
+            "# Duplicate Quotation IDs_quotation\n\n> first duplicate quote\n<!-- wc:id=mk-dup color=yellow order=10 -->\n\n---\n\n> second duplicate quote\n<!-- wc:id=mk-dup color=teal order=20 -->\n",
+        )
+        .expect("write duplicate-id quotation");
+
+        let ws = LibraryWorkspace::open(dir.path())
+            .expect("duplicate rescued quotation IDs must not block workspace open");
+        let markers = ws.get_markers(&item_id).expect("adopted markers");
+        assert_eq!(markers.len(), 2, "both quotation blocks are preserved");
+        assert_ne!(
+            markers[0].id, markers[1].id,
+            "duplicate imported IDs are made unique before writing state.db"
+        );
+        assert!(
+            markers
+                .iter()
+                .any(|marker| marker.quote == "first duplicate quote")
+        );
+        assert!(
+            markers
+                .iter()
+                .any(|marker| marker.quote == "second duplicate quote")
+        );
+    }
+
+    #[test]
+    fn generated_rescued_quotation_ids_are_unique_across_items() {
+        let dir = tempdir().expect("tempdir");
+        let mut fixtures = Vec::new();
+        {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            for (title, url, quote) in [
+                (
+                    "Generated ID Rescue A",
+                    "https://example.test/generated-id-rescue-a",
+                    "first generated quote",
+                ),
+                (
+                    "Generated ID Rescue B",
+                    "https://example.test/generated-id-rescue-b",
+                    "second generated quote",
+                ),
+            ] {
+                let created = ws
+                    .ingest_clip(
+                        &ingest_html_input(
+                            title,
+                            url,
+                            Some("full content"),
+                            false,
+                            DuplicatePolicy::Detect,
+                        ),
+                        "2026-12-15T10:00:00Z",
+                    )
+                    .expect("create full clip");
+                let stem = created
+                    .item
+                    .file_stem
+                    .clone()
+                    .filter(|stem| !stem.is_empty())
+                    .unwrap_or_else(|| created.item.id.clone());
+                fixtures.push((created.item.id.clone(), stem, quote));
+            }
+        }
+        for (item_id, stem, quote) in &fixtures {
+            let legacy_dir = dir.path().join(format!("quotes/{item_id}"));
+            fs::create_dir_all(&legacy_dir).expect("mkdir legacy quotes");
+            fs::write(
+                legacy_dir.join(format!("{stem}_quotation.md")),
+                format!("# Generated_quotation\n\n> {quote}\n"),
+            )
+            .expect("write id-less quotation");
+        }
+
+        let ws = LibraryWorkspace::open(dir.path())
+            .expect("generated duplicate IDs must not block workspace open");
+        let mut seen_ids = HashSet::new();
+        for (item_id, _, quote) in &fixtures {
+            let markers = ws.get_markers(item_id).expect("markers");
+            assert_eq!(markers.len(), 1);
+            assert_eq!(markers[0].quote, *quote);
+            assert!(
+                seen_ids.insert(markers[0].id.clone()),
+                "generated marker IDs must be unique across items"
+            );
+        }
     }
 
     #[test]
