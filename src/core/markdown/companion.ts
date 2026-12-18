@@ -50,6 +50,50 @@ function parseMetaComment(line: string): Record<string, string> | null {
   return result;
 }
 
+function isQuoteLine(line: string): boolean {
+  return line === '>' || line.startsWith('> ');
+}
+
+function isThematicBreak(line: string): boolean {
+  return line.replace(/^[ \t]+|[ \t]+$/g, '') === '---';
+}
+
+function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: number): boolean {
+  let cursor = breakIndex + 1;
+  while (cursor < lines.length && (lines[cursor] ?? '').trim().length === 0) cursor++;
+  if (cursor >= lines.length || !isQuoteLine(lines[cursor] ?? '')) return false;
+  while (cursor < lines.length && isQuoteLine(lines[cursor] ?? '')) cursor++;
+  if (cursor < lines.length && parseMetaComment(lines[cursor] ?? '')) return true;
+
+  // Metadata-free legacy quotes are accepted only when the candidate is a pure quote block.
+  // Plain text after the quote makes the block indistinguishable from an inline-note thematic
+  // break, so conservative migration keeps it inside the original note instead of splitting it.
+  while (cursor < lines.length) {
+    const line = lines[cursor] ?? '';
+    if (isThematicBreak(line)) return true;
+    if (line.trim().length > 0) return false;
+    cursor++;
+  }
+  return true;
+}
+
+function splitQuotationBlocks(body: string): string[] {
+  const lines = body.split('\n');
+  const blocks: string[] = [];
+  let current: string[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    if (isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
+      blocks.push(current.join('\n'));
+      current = [];
+    } else {
+      current.push(line);
+    }
+  }
+  blocks.push(current.join('\n'));
+  return blocks;
+}
+
 /**
  * Serializes markers into `<file_stem>_quotation.md` (02-data-schema.md §6).
  * Preserves 12-color names, order, anchor, manual flag, and inline quote notes (ADR-02).
@@ -104,7 +148,7 @@ export function parseQuotationMarkdown(itemId: string, markdown: string): Marker
   normalized = normalized.replace(/^#\s+[^\n]+_quotation\s*(?:\n+|$)/, '').trim();
   if (!normalized) return [];
 
-  const rawBlocks = normalized.split(/\n[ \t]*---[ \t]*\n/);
+  const rawBlocks = splitQuotationBlocks(normalized);
   const markers: Marker[] = [];
 
   for (let idx = 0; idx < rawBlocks.length; idx++) {

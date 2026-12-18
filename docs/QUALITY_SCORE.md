@@ -22,10 +22,10 @@
 
 - 対象版・環境：`c7e72b9`（Phase 3.1 hotfix）＋ Slice 1/1A 変更。macOS 27.2.1 arm64、Node.js v25.9.0、pnpm 12.21.0、Rust 1.96.0。自動検証はすべて一時ディレクトリで実施し、実ユーザーの `~/Webclip` には接続していない
 - `pnpm check:all`：通過（`check:fast`・Vitest・Desktop build・Single-HTML build/purity・Rust core・Playwright を含む）
-- `pnpm check:fast`：通過（Biome 103 files・`tsc --noEmit`・`check-architecture` 34 TS / 14 UI / 22 docs）
-- `pnpm test`：Vitest **81/81** 通過（jsdom の `Not implemented: navigation to another Document` 警告は残るが失敗なし）
+- `pnpm check:fast`：通過（Biome 104 files・`tsc --noEmit`・`check-architecture` 34 TS / 14 UI / 22 docs）
+- `pnpm test`：Vitest **83/83** 通過（jsdom の `Not implemented: navigation to another Document` 警告は残るが失敗なし）
 - `pnpm build` / `pnpm build:singlehtml` / `pnpm check:singlehtml`：通過。Single-HTML **1012.6 KiB・外部アセット 0**
-- `cargo test --manifest-path src-tauri/crates/webclip-core/Cargo.toml`：**51/51** 通過。`cargo clippy --all-targets -- -D warnings`：通過。1A ではメモのみ / 引用のみ / 両方 / なし / 競合 / 旧 slug / 中断再開に加え、ファイルのみの引用採用、中断後の旧メモ編集・削除、準備先 purge、symlink no-follow、索引再構築順序、安全アーカイブ、掃除中の外部保存 conflict 退避、原子書き込み temp symlink 防御、不正ジャーナルの起動耐性・対象検証・回復証跡保持、投影前の旧注記削除再確認と引用 marker 状態クリア、重複/生成引用 ID の一意化、末尾区切り付きクリップパス purge の symlink leaf 防御を確認
+- `cargo test --manifest-path src-tauri/crates/webclip-core/Cargo.toml`：unit **53/53**・統合試験 `phase_1a_review` **6/6** 通過。`cargo clippy --all-targets -- -D warnings`：通過。1A ではメモのみ / 引用のみ / 両方 / なし / 競合 / 旧 slug / 中断再開に加え、ファイルのみの引用採用、中断後の旧メモ編集・削除、準備先 purge、symlink no-follow、索引再構築順序、安全アーカイブ、掃除中の外部保存 conflict 退避、原子書き込み temp symlink 防御、不正ジャーナルの起動耐性・対象検証・回復証跡保持、投影前の旧注記削除再確認と引用 marker 状態クリア、重複/生成引用 ID の一意化、末尾区切り付きクリップパス purge の symlink leaf 防御、引用内メモ水平線の分割防止、ファイルのみ引用救済後の再編集、曖昧な無メタ引用風記述の保全、復元直後・再起動後検索、複数復元、索引更新失敗からの冪等再試行を確認
 - `cargo fmt --manifest-path src-tauri/Cargo.toml --check`、`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`、`cargo test --manifest-path src-tauri/Cargo.toml`：いずれも終了コード 0。Tauri shell の raw binary IPC regression **1/1** 通過
 - `pnpm test:e2e`：**15/15** 通過（Vite + Single-HTML `file://`、外部通信 0、1440/1024/390 overflow 0）
 - macOS 実機 Tauri dev-shell（隔離ワークスペース `/tmp/mm-webclip-acceptance.UnMbdE`）：verify / ui acceptance report がともに `ok:true`。PDF `original.pdf` 247 bytes / SHA-256 `c80ee012877733b42bef61e1757437dfd9483ae8d1c3b18b5f6fc86e7cb922ee`、PNG `original.png` 70 bytes / SHA-256 `6b7fa434f92a8b80aab02d9bf1a12e49ffcae424e4013a1c4f68b67e3d2bbcd0` が fixture と byte-for-byte 一致。再起動後の PDF body / note / quote-note / `type:pdf` / PNG body 検索はすべて期待 ID 1 件のみ。Finder reveal・外部エディター `_note.md` 経路を確認

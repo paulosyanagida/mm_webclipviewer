@@ -158,6 +158,60 @@ fn parse_meta_comment(line: &str) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
+fn is_quote_line(line: &str) -> bool {
+    line == ">" || line.starts_with("> ")
+}
+
+fn is_thematic_break(line: &str) -> bool {
+    line.trim_matches(|c| c == ' ' || c == '\t') == "---"
+}
+
+fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
+    let mut cursor = break_index + 1;
+    while cursor < lines.len() && lines[cursor].trim().is_empty() {
+        cursor += 1;
+    }
+    if cursor >= lines.len() || !is_quote_line(lines[cursor]) {
+        return false;
+    }
+    while cursor < lines.len() && is_quote_line(lines[cursor]) {
+        cursor += 1;
+    }
+    if cursor < lines.len() && parse_meta_comment(lines[cursor]).is_some() {
+        return true;
+    }
+
+    // Metadata-free legacy quotes are accepted only when the candidate is a pure quote block.
+    // Plain text after the quote makes the block indistinguishable from an inline-note thematic
+    // break, so the conservative migration behavior is to keep it inside the original note.
+    while cursor < lines.len() {
+        if is_thematic_break(lines[cursor]) {
+            return true;
+        }
+        if !lines[cursor].trim().is_empty() {
+            return false;
+        }
+        cursor += 1;
+    }
+    true
+}
+
+fn split_quotation_blocks(body: &str) -> Vec<String> {
+    let lines: Vec<&str> = body.split('\n').collect();
+    let mut blocks = Vec::new();
+    let mut current = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if is_thematic_break(line) && thematic_break_introduces_quote(&lines, index) {
+            blocks.push(current.join("\n"));
+            current.clear();
+        } else {
+            current.push(*line);
+        }
+    }
+    blocks.push(current.join("\n"));
+    blocks
+}
+
 /// Parses `<file_stem>_quotation.md` back into structured `Marker` records (12 colors + inline quote notes).
 pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
     let normalized = markdown.replace("\r\n", "\n");
@@ -180,7 +234,7 @@ pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
     }
 
     let mut markers = Vec::new();
-    for (idx, raw_block) in body.split("\n---\n").enumerate() {
+    for (idx, raw_block) in split_quotation_blocks(body).iter().enumerate() {
         let block = raw_block.trim();
         if block.is_empty() {
             continue;
@@ -305,6 +359,53 @@ mod tests {
         assert_eq!(parsed_legacy.len(), 1);
         assert_eq!(parsed_legacy[0].color, MarkerColor::Purple);
         assert_eq!(parsed_legacy[0].note.as_deref(), Some("注釈あり"));
+    }
+
+    #[test]
+    fn thematic_break_inside_inline_note_survives_before_real_next_quote() {
+        let markers = vec![
+            Marker {
+                id: "quote-note-break".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 10.0,
+                color: MarkerColor::Blue,
+                quote: "水平線を含む引用".into(),
+                note: Some("前半\n\n---\n\n後半".into()),
+                anchor: "§1".into(),
+                created: "2026-12-15T10:00:00Z".into(),
+                manual: Some(true),
+            },
+            Marker {
+                id: "real-next-quote".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 20.0,
+                color: MarkerColor::Teal,
+                quote: "本物の次の引用".into(),
+                note: Some("次の引用メモ".into()),
+                anchor: "§2".into(),
+                created: "2026-12-15T10:00:00Z".into(),
+                manual: Some(true),
+            },
+        ];
+
+        let markdown = serialize_quotation_markdown("Review", &markers);
+        let parsed = parse_quotation_markdown("wc-1", &markdown);
+        assert_eq!(parsed, markers);
+        assert_eq!(serialize_quotation_markdown("Review", &parsed), markdown);
+    }
+
+    #[test]
+    fn ambiguous_metadata_free_quote_text_stays_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n前半\n\n---\n\n> メモ内の引用表現\n\n後半\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "quote1");
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("前半\n\n---\n\n> メモ内の引用表現\n\n後半")
+        );
     }
 
     #[cfg(unix)]

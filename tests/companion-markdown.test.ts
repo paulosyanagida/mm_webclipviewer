@@ -41,6 +41,60 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(clip).toContain('引用内メモ (yellow): 30,000 件ベンチで検証する。');
   });
 
+  it('preserves a thematic break inside an inline note while still splitting a real next quote', () => {
+    const markers: Marker[] = [
+      {
+        id: 'quote-note-break',
+        itemId: 'wc-1',
+        order: 10,
+        color: 'blue',
+        quote: '水平線を含む引用',
+        note: '前半\n\n---\n\n後半',
+        anchor: '§1',
+        created: '2026-12-15T10:00:00Z',
+        manual: true,
+      },
+      {
+        id: 'real-next-quote',
+        itemId: 'wc-1',
+        order: 20,
+        color: 'teal',
+        quote: '本物の次の引用',
+        note: '次の引用メモ',
+        anchor: '§2',
+        created: '2026-12-15T10:00:00Z',
+        manual: true,
+      },
+    ];
+
+    const markdown = serializeQuotationMarkdown('Review', markers);
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toEqual(markers);
+    expect(serializeQuotationMarkdown('Review', parsed)).toBe(markdown);
+  });
+
+  it('keeps ambiguous metadata-free quote-looking text inside an inline note', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '前半',
+      '',
+      '---',
+      '',
+      '> メモ内の引用表現',
+      '',
+      '後半',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.id).toBe('quote1');
+    expect(parsed[0]?.note).toBe('前半\n\n---\n\n> メモ内の引用表現\n\n後半');
+  });
+
   it('migrates legacy 4-color names (amber -> yellow, violet -> purple) and tolerates external edits without metadata', () => {
     const legacyMd = [
       '# 記事タイトル_quotation',

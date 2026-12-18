@@ -585,6 +585,7 @@ impl LibraryWorkspace {
     pub fn restore_items(&mut self, ids: &[String]) -> CoreResult<()> {
         for id in ids {
             self.state.restore_item(id)?;
+            self.sync_item_index(id)?;
         }
         Ok(())
     }
@@ -1313,10 +1314,15 @@ impl LibraryWorkspace {
             return Ok(());
         }
         let active_bytes = fs::read(target_path)?;
+        let existing = self.state.get_markers(item_id)?;
+        if let Some(item) = self.state.get_item_including_trashed(item_id)?
+            && serialize_quotation_markdown(&item.title, &existing).as_bytes() == active_bytes
+        {
+            return Ok(());
+        }
         let Ok(markdown) = String::from_utf8(active_bytes) else {
             return Ok(());
         };
-        let existing = self.state.get_markers(item_id)?;
         let mut parsed = parse_quotation_markdown(item_id, &markdown);
         self.uniquify_adopted_marker_ids(item_id, &mut parsed)?;
         for marker in &mut parsed {

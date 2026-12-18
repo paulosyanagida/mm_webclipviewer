@@ -1,6 +1,6 @@
 # 06. 検索仕様（Truth Table ＆ Dual-Engine Conformance 契約）
 
-関連要件：`REQ-LIST-01a`〜`01c`、`REQ-DATA-06`、`REQ-NFR-01`
+関連要件：`REQ-LIST-01a`〜`01c`、`REQ-DATA-04`、`REQ-DATA-06`、`REQ-NFR-01`
 
 Single-HTML（TypeScript 検索）と Desktop（Rust / SQLite FTS5 検索）の双方で**同一クエリに対し同一アイテム集合・同一並び順・同一一致理由を返す**ことを保証する正本仕様。共通テストフィクスチャ [`tests/fixtures/search-conformance.json`](../../tests/fixtures/search-conformance.json) を Vitest と `cargo test` の両方から実行して機械検証する。
 
@@ -59,3 +59,10 @@ Single-HTML（TypeScript 検索）と Desktop（Rust / SQLite FTS5 検索）の�
 
 - 同値キー（例：同日 `saved_at`）のタイブレークは常に **`id DESC`** で決定論的に固定し、TS 実装と SQLite 実装で順序が揺れないようにする。
 - `title-asc` / `title-desc` は日本語ロケール＋自然順（`ja`, `numeric: true`）を基準とする。
+
+---
+
+## 5. 索引ライフサイクル（ゴミ箱復元）
+
+- ゴミ箱内アイテムは通常検索の対象外とし、この仕様を変えない。ゴミ箱内で救済・編集された注記は、復元確定時に対象 ID ごとの `index.db` ドキュメントへ反映する。
+- `restore_items` は `state.db` の復元後に現在の本文・メモ・引用から索引を更新できた場合だけ成功とする。索引更新が失敗した場合はエラーを返し、再試行で同じ ID を冪等に upsert して重複・欠落を防ぐ。全件再構築や検索時の全件走査で回避しない。
