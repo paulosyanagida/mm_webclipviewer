@@ -538,10 +538,15 @@ export class MemoryBackend implements BackendPort {
   }
 
   async upsertMarker(marker: Marker): Promise<Marker> {
-    const normalized: Marker = {
+    const colorNormalized: Marker = {
       ...marker,
       color: normalizeMarkerColor(marker.color),
     };
+    const owner = this.markers.find((m) => m.id === colorNormalized.id);
+    const normalized: Marker =
+      owner && owner.itemId !== colorNormalized.itemId
+        ? { ...colorNormalized, id: this.collisionFreeSingleMarkerId(colorNormalized.id) }
+        : colorNormalized;
     const idx = this.markers.findIndex((m) => m.id === normalized.id);
     if (idx >= 0) this.markers[idx] = normalized;
     else this.markers.push(normalized);
@@ -563,11 +568,7 @@ export class MemoryBackend implements BackendPort {
         this.markers.splice(i, 1);
       }
     }
-    const normalized = markers.map((m) => ({
-      ...m,
-      itemId,
-      color: normalizeMarkerColor(m.color),
-    }));
+    const normalized = this.uniquifyMarkersForItem(itemId, markers);
     this.markers.push(...normalized);
     this.rebuildMarkerBucket(itemId);
     return this.getMarkers(itemId);
@@ -915,6 +916,42 @@ export class MemoryBackend implements BackendPort {
   async revealInFileManager(itemId: string): Promise<string> {
     const item = this.items.find((i) => i.id === itemId);
     return item?.path || '';
+  }
+
+  private collisionFreeSingleMarkerId(baseId: string): string {
+    const reserved = new Set(this.markers.map((marker) => marker.id));
+    for (let attempt = 1; ; attempt += 1) {
+      const candidate = `${baseId}-restored-${attempt}`;
+      if (!reserved.has(candidate)) return candidate;
+    }
+  }
+
+  private uniquifyMarkersForItem(itemId: string, markers: readonly Marker[]): Marker[] {
+    const reservedOutsideItem = new Set(
+      this.markers.filter((marker) => marker.itemId !== itemId).map((marker) => marker.id),
+    );
+    const seen = new Set<string>();
+    return markers.map((marker) => {
+      let id = marker.id;
+      const firstInImport = !seen.has(id);
+      seen.add(id);
+      if (!firstInImport || reservedOutsideItem.has(id)) {
+        for (let attempt = 1; ; attempt += 1) {
+          const candidate = `${marker.id}-rescued-${attempt}`;
+          if (!reservedOutsideItem.has(candidate) && !seen.has(candidate)) {
+            seen.add(candidate);
+            id = candidate;
+            break;
+          }
+        }
+      }
+      return {
+        ...marker,
+        id,
+        itemId,
+        color: normalizeMarkerColor(marker.color),
+      };
+    });
   }
 
   private rebuildMarkerBucket(itemId: string): void {

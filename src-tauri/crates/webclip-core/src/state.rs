@@ -516,7 +516,26 @@ impl StateStore {
         Ok(())
     }
 
+    pub fn get_marker_item_id(&self, marker_id: &str) -> CoreResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT item_id FROM markers WHERE id = ?1",
+                params![marker_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
     pub fn upsert_marker(&mut self, marker: &Marker) -> CoreResult<()> {
+        if let Some(owner_item_id) = self.get_marker_item_id(&marker.id)?
+            && owner_item_id != marker.item_id
+        {
+            return Err(CoreError::InvalidInput(format!(
+                "marker ID {} is already owned by item {owner_item_id}",
+                marker.id
+            )));
+        }
         let tx = self.conn.transaction()?;
         tx.execute(
             "

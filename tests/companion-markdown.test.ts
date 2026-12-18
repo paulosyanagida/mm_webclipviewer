@@ -95,6 +95,46 @@ describe('Phase 0.5 Spike 3: Companion Markdown lossless round-trip (ADR-01 / AD
     expect(parsed[0]?.note).toBe('前半\n\n---\n\n> メモ内の引用表現\n\n後半');
   });
 
+  it('keeps metadata and IDs on external quotes indented by up to three spaces', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 最初の引用',
+      '<!-- wc:id=first color=blue order=10 created=2026-12-15T10:00:00Z manual=1 -->',
+      '',
+      '---',
+      '',
+      '   > 字下げ外部引用',
+      '   > 続き',
+      '<!-- wc:id=indented color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(2);
+    expect(parsed[1]?.id).toBe('indented');
+    expect(parsed[1]?.quote).toBe('字下げ外部引用\n続き');
+    expect(parsed[1]?.color).toBe('teal');
+  });
+
+  it('treats a four-space-indented thematic line as code inside an inline note', () => {
+    const markdown = [
+      '# Review_quotation',
+      '',
+      '> 元の引用',
+      '<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->',
+      '',
+      '設定例:',
+      '',
+      '    ---',
+      '',
+      '> 仕様書からの補足',
+    ].join('\n');
+
+    const parsed = parseQuotationMarkdown('wc-1', markdown);
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]?.note).toBe('設定例:\n\n    ---\n\n> 仕様書からの補足');
+  });
+
   it('migrates legacy 4-color names (amber -> yellow, violet -> purple) and tolerates external edits without metadata', () => {
     const legacyMd = [
       '# 記事タイトル_quotation',

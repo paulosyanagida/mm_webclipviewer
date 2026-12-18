@@ -226,6 +226,23 @@ export function mergeWebclipPatchInMemory(params: {
   const nextNotes = new Map<string, string>(params.notes);
   const conflictFiles = new Map<string, string>();
   const conflicts: PatchConflict[] = [];
+  const markerOwner = new Map<string, string>();
+  const reservedMarkerIds = new Set<string>();
+  for (const [itemId, markers] of params.markersByItem.entries()) {
+    for (const marker of markers) {
+      reservedMarkerIds.add(marker.id);
+      if (!markerOwner.has(marker.id)) markerOwner.set(marker.id, itemId);
+    }
+  }
+  const collisionFreeMarkerId = (baseId: string): string => {
+    for (let attempt = 1; ; attempt += 1) {
+      const candidate = `${baseId}-rescued-${attempt}`;
+      if (!reservedMarkerIds.has(candidate)) {
+        reservedMarkerIds.add(candidate);
+        return candidate;
+      }
+    }
+  };
 
   let appliedItems = 0;
   let skippedItems = 0;
@@ -282,8 +299,13 @@ export function mergeWebclipPatchInMemory(params: {
       const existing = nextMarkers.get(current.id) ?? [];
       const mergedById = new Map<string, Marker>(existing.map((m) => [m.id, m]));
       for (const incoming of change.markers) {
-        mergedById.set(incoming.id, {
+        const owner = markerOwner.get(incoming.id);
+        const id = owner && owner !== current.id ? collisionFreeMarkerId(incoming.id) : incoming.id;
+        if (!markerOwner.has(id)) markerOwner.set(id, current.id);
+        reservedMarkerIds.add(id);
+        mergedById.set(id, {
           ...incoming,
+          id,
           itemId: current.id,
           color: normalizeMarkerColor(incoming.color),
         });

@@ -50,12 +50,22 @@ function parseMetaComment(line: string): Record<string, string> | null {
   return result;
 }
 
+function quoteLineContent(line: string): string | null {
+  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  if (leadingSpaces > 3) return null;
+  const rest = line.slice(leadingSpaces);
+  if (rest === '>') return '';
+  return rest.startsWith('> ') ? rest.slice(2) : null;
+}
+
 function isQuoteLine(line: string): boolean {
-  return line === '>' || line.startsWith('> ');
+  return quoteLineContent(line) !== null;
 }
 
 function isThematicBreak(line: string): boolean {
-  return line.replace(/^[ \t]+|[ \t]+$/g, '') === '---';
+  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  if (leadingSpaces > 3) return false;
+  return line.slice(leadingSpaces).replace(/[ \t]+$/g, '') === '---';
 }
 
 function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: number): boolean {
@@ -160,15 +170,10 @@ export function parseQuotationMarkdown(itemId: string, markdown: string): Marker
     let cursor = 0;
     while (cursor < lines.length) {
       const line = lines[cursor] ?? '';
-      if (line.startsWith('> ')) {
-        quoteLines.push(line.slice(2));
-        cursor++;
-      } else if (line === '>') {
-        quoteLines.push('');
-        cursor++;
-      } else {
-        break;
-      }
+      const quoteContent = quoteLineContent(line);
+      if (quoteContent === null) break;
+      quoteLines.push(quoteContent);
+      cursor++;
     }
 
     let meta: Record<string, string> | null = null;

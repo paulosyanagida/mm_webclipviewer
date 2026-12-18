@@ -258,6 +258,9 @@ fn restore_index_sync_failure_is_returned_and_retry_is_idempotent() {
         error.to_string().contains("transaction") || error.to_string().contains("locked"),
         "unexpected error: {error}"
     );
+    let still_trashed = ws.get_item(&item.id).unwrap().unwrap();
+    assert_eq!(still_trashed.trashed_at.as_deref(), Some(NOW));
+    assert_eq!(still_trashed.trashed_by.as_deref(), Some("viewer"));
     ws.index().connection().execute_batch("ROLLBACK").unwrap();
 
     ws.restore_items(std::slice::from_ref(&item.id)).unwrap();
@@ -275,4 +278,50 @@ fn restore_unknown_or_already_active_item_does_not_create_search_hit() {
         .unwrap();
     assert!(search_ids(&ws, "restoreindextoken").is_empty());
     assert_eq!(search_ids(&ws, "Review"), vec![item.id]);
+}
+
+#[test]
+fn file_only_rescue_preserves_indented_code_line_and_indented_external_quote() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest(&mut ws, false);
+    let stem = item.file_stem.clone().unwrap();
+    drop(ws);
+
+    let markdown = [
+        "# Review_quotation",
+        "",
+        "> 最初の引用",
+        "<!-- wc:id=first color=blue order=10 anchor=§1 created=2026-12-15T10:00:00Z manual=1 -->",
+        "",
+        "設定例:",
+        "",
+        "    ---",
+        "",
+        "> 仕様書からの補足",
+        "",
+        "---",
+        "",
+        "   > 字下げ外部引用",
+        "   > 続き",
+        "<!-- wc:id=indented color=teal order=20 anchor=§2 created=2026-12-15T10:00:00Z manual=1 -->",
+        "",
+    ]
+    .join("\n");
+    let legacy = dir.path().join("notes").join(&item.id);
+    fs::create_dir_all(&legacy).unwrap();
+    fs::write(legacy.join(format!("{stem}_quotation.md")), markdown).unwrap();
+
+    let ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let markers = ws.get_markers(&item.id).unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[0].id, "first");
+    assert_eq!(
+        markers[0].note.as_deref(),
+        Some("設定例:\n\n    ---\n\n> 仕様書からの補足")
+    );
+    assert_eq!(markers[1].id, "indented");
+    assert_eq!(markers[1].quote, "字下げ外部引用\n続き");
+    assert_eq!(markers[1].color, MarkerColor::Teal);
+    assert_eq!(markers[1].order, 20.0);
 }

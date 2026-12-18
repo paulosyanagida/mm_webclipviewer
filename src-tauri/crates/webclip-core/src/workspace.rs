@@ -99,6 +99,16 @@ struct LegacyAnnotationFile {
     bytes: Vec<u8>,
 }
 
+struct LegacyAnnotationRetireRequest<'a> {
+    item_id: &'a str,
+    file: &'a LegacyAnnotationFile,
+    target_path: &'a Path,
+    kind: CompanionAnnotationKind,
+    file_stem: &'a str,
+    now_iso: &'a str,
+    stop_after_rename: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LinkOnlyPromotionJournal {
     schema: u32,
@@ -584,8 +594,22 @@ impl LibraryWorkspace {
 
     pub fn restore_items(&mut self, ids: &[String]) -> CoreResult<()> {
         for id in ids {
+            let before = self.state.get_item_including_trashed(id)?;
             self.state.restore_item(id)?;
-            self.sync_item_index(id)?;
+            if let Err(sync_error) = self.sync_item_index(id) {
+                if let Some(item) = before.filter(|item| item.trashed_at.is_some()) {
+                    let trashed_at = item.trashed_at.clone().unwrap_or_default();
+                    let trashed_by = item.trashed_by.clone().unwrap_or_default();
+                    self.state
+                        .soft_delete_item(id, &trashed_at, &trashed_by)
+                        .map_err(|rollback_error| {
+                            CoreError::InvalidInput(format!(
+                                "restore index synchronization failed for {id}: {sync_error}; trash-state rollback also failed: {rollback_error}"
+                            ))
+                        })?;
+                }
+                return Err(sync_error);
+            }
         }
         Ok(())
     }
@@ -1264,6 +1288,22 @@ impl LibraryWorkspace {
         self.preserve_annotation_conflict_copy(target_path, kind, file_stem, bytes, now_iso)
     }
 
+    fn collision_free_single_marker_id(&self, base_id: &str) -> CoreResult<String> {
+        let grouped = self.state.get_all_markers_grouped()?;
+        let reserved: HashSet<String> = grouped
+            .into_values()
+            .flatten()
+            .map(|marker| marker.id)
+            .collect();
+        for attempt in 1usize.. {
+            let candidate = format!("{base_id}-restored-{attempt}");
+            if !reserved.contains(&candidate) {
+                return Ok(candidate);
+            }
+        }
+        unreachable!("unbounded marker ID search never exhausts usize")
+    }
+
     /// Makes externally authored marker IDs safe for the global `markers.id` primary key without
     /// dropping quotation content. IDs already used by other items, and duplicates inside the same
     /// imported file, receive deterministic `-rescued-N` suffixes. IDs belonging to the item being
@@ -1515,14 +1555,61 @@ impl LibraryWorkspace {
         file_stem: &str,
         now_iso: &str,
     ) -> CoreResult<()> {
+        self.retire_legacy_annotation_file_with_crash_point(LegacyAnnotationRetireRequest {
+            item_id,
+            file,
+            target_path,
+            kind,
+            file_stem,
+            now_iso,
+            stop_after_rename: false,
+        })
+    }
+
+    fn retire_legacy_annotation_file_with_crash_point(
+        &self,
+        request: LegacyAnnotationRetireRequest<'_>,
+    ) -> CoreResult<()> {
+        let LegacyAnnotationRetireRequest {
+            item_id,
+            file,
+            target_path,
+            kind,
+            file_stem,
+            now_iso,
+            stop_after_rename,
+        } = request;
         if !self.is_safe_workspace_regular_file(&file.abs_path) {
             return Ok(());
         }
+
+        // Preserve the current source bytes before moving the path. If the process stops
+        // immediately after the rename, recovery does not depend on scanning the hidden archive.
+        let source_bytes = fs::read(&file.abs_path)?;
+        if !self.annotation_bytes_are_preserved(target_path, kind, file_stem, &source_bytes)? {
+            self.preserve_annotation_conflict(
+                target_path,
+                kind,
+                file_stem,
+                &source_bytes,
+                now_iso,
+            )?;
+        }
+        if !self.annotation_bytes_are_preserved(target_path, kind, file_stem, &source_bytes)? {
+            return Err(CoreError::InvalidInput(format!(
+                "refusing to retire unpreserved legacy annotation {}",
+                file.rel_path
+            )));
+        }
+
         let archive_path = self.annotation_archive_path(item_id, &file.abs_path, now_iso)?;
         match fs::rename(&file.abs_path, &archive_path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
+        }
+        if stop_after_rename {
+            return Ok(());
         }
 
         let archived_metadata = fs::symlink_metadata(&archive_path)?;
@@ -2341,10 +2428,18 @@ impl LibraryWorkspace {
 
     /// Upserts a 12-color marker into `state.db`, atomically writes `<file_stem>_quotation.md`, and refreshes `index.db`.
     pub fn upsert_marker(&mut self, marker: &Marker) -> CoreResult<Marker> {
-        self.state.upsert_marker(marker)?;
-        self.persist_quotation_file(&marker.item_id)?;
-        self.sync_item_index(&marker.item_id)?;
-        Ok(marker.clone())
+        let mut normalized = marker.clone();
+        if self
+            .state
+            .get_marker_item_id(&marker.id)?
+            .is_some_and(|owner_item_id| owner_item_id != marker.item_id)
+        {
+            normalized.id = self.collision_free_single_marker_id(&marker.id)?;
+        }
+        self.state.upsert_marker(&normalized)?;
+        self.persist_quotation_file(&normalized.item_id)?;
+        self.sync_item_index(&normalized.item_id)?;
+        Ok(normalized)
     }
 
     /// Deletes a single marker from `state.db`, atomically rewrites `<file_stem>_quotation.md`, and refreshes `index.db`.
@@ -2361,7 +2456,9 @@ impl LibraryWorkspace {
         item_id: &str,
         markers: &[Marker],
     ) -> CoreResult<Vec<Marker>> {
-        let updated = self.state.replace_markers(item_id, markers)?;
+        let mut normalized = markers.to_vec();
+        self.uniquify_adopted_marker_ids(item_id, &mut normalized)?;
+        let updated = self.state.replace_markers(item_id, &normalized)?;
         self.persist_quotation_file(item_id)?;
         self.sync_item_index(item_id)?;
         Ok(updated)
@@ -4312,6 +4409,65 @@ mod tests {
     }
 
     #[test]
+    fn source_bytes_are_conflict_preserved_before_retire_rename_crash_point() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Archive Crash Point",
+                    "https://example.test/archive-crash-point",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        ws.save_note(&item_id, "移行前のメモ").expect("seed note");
+        let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
+        ws.begin_link_only_promotion(&created.item, &target_rel, "2026-12-15T10:00:30Z")
+            .expect("stage promotion");
+        let legacy_path = dir.path().join(format!("notes/{item_id}/{stem}_note.md"));
+        fs::write(
+            &legacy_path,
+            format_note_for_disk("Archive Crash Point", "クラッシュ直前の外部保存"),
+        )
+        .expect("simulate external save before cleanup");
+        let file = ws
+            .read_legacy_annotation_files(&created.item, CompanionAnnotationKind::Note)
+            .expect("read legacy note")
+            .into_iter()
+            .next()
+            .expect("legacy note file");
+        let target_path = dir.path().join(&target_rel).join(format!("{stem}_note.md"));
+
+        ws.retire_legacy_annotation_file_with_crash_point(LegacyAnnotationRetireRequest {
+            item_id: &item_id,
+            file: &file,
+            target_path: &target_path,
+            kind: CompanionAnnotationKind::Note,
+            file_stem: &stem,
+            now_iso: "2026-12-15T10:01:00Z",
+            stop_after_rename: true,
+        })
+        .expect("stop immediately after archive rename");
+
+        assert!(!legacy_path.exists());
+        let clip_dir = dir.path().join(&target_rel);
+        let conflicts = read_matching_files(&clip_dir, "_note.conflict-promotion-");
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].1.contains("クラッシュ直前の外部保存"));
+    }
+
+    #[test]
     fn retired_legacy_annotations_stay_in_safety_archive_until_purge() {
         let dir = tempdir().expect("tempdir");
         let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
@@ -4908,6 +5064,164 @@ mod tests {
             "a note deleted while the item was still link-only must not be resurrected"
         );
         assert_eq!(ws.get_note(&item_id).expect("active note"), "");
+    }
+
+    #[test]
+    fn upsert_marker_reuses_no_id_owned_by_another_item_when_restoring_undo() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Undo Owner First",
+                    "https://example.test/undo-owner-first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Undo Owner Second",
+                    "https://example.test/undo-owner-second",
+                    Some("second body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest second")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "shared-marker",
+            10.0,
+            "deleted original quote",
+            None,
+        );
+        ws.delete_marker(&first.id, "shared-marker")
+            .expect("delete original marker");
+        upsert_test_marker(
+            &mut ws,
+            &second.id,
+            "shared-marker",
+            10.0,
+            "rescued other-item quote",
+            None,
+        );
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "shared-marker-restored-1",
+            20.0,
+            "existing restored slot",
+            None,
+        );
+
+        let restored = ws
+            .upsert_marker(&Marker {
+                id: "shared-marker".into(),
+                item_id: first.id.clone(),
+                child_id: None,
+                order: 10.0,
+                color: MarkerColor::Blue,
+                quote: "deleted original quote".into(),
+                note: None,
+                anchor: "deleted original quote".into(),
+                created: "2026-12-15T09:30:00Z".into(),
+                manual: None,
+            })
+            .expect("undo restore should not overwrite the other item");
+
+        assert_eq!(restored.id, "shared-marker-restored-2");
+        let second_markers = ws.get_markers(&second.id).expect("second markers");
+        assert_eq!(second_markers.len(), 1);
+        assert_eq!(second_markers[0].id, "shared-marker");
+        assert_eq!(second_markers[0].quote, "rescued other-item quote");
+        let first_markers = ws.get_markers(&first.id).expect("first markers");
+        assert_eq!(first_markers.len(), 2);
+        assert!(
+            first_markers
+                .iter()
+                .any(|marker| marker.id == "shared-marker-restored-1"
+                    && marker.quote == "existing restored slot")
+        );
+        assert!(
+            first_markers
+                .iter()
+                .any(|marker| marker.id == restored.id && marker.quote == "deleted original quote")
+        );
+    }
+
+    #[test]
+    fn replace_markers_reassigns_ids_owned_by_other_items_instead_of_failing() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Replace Owner First",
+                    "https://example.test/replace-owner-first",
+                    Some("first body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Replace Owner Second",
+                    "https://example.test/replace-owner-second",
+                    Some("second body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest second")
+            .item;
+        upsert_test_marker(
+            &mut ws,
+            &first.id,
+            "patch-shared-marker",
+            10.0,
+            "first owner quote",
+            None,
+        );
+
+        let replaced = ws
+            .replace_markers(
+                &second.id,
+                &[Marker {
+                    id: "patch-shared-marker".into(),
+                    item_id: second.id.clone(),
+                    child_id: None,
+                    order: 20.0,
+                    color: MarkerColor::Teal,
+                    quote: "incoming patch quote".into(),
+                    note: None,
+                    anchor: "incoming patch quote".into(),
+                    created: "2026-12-15T09:40:00Z".into(),
+                    manual: Some(true),
+                }],
+            )
+            .expect("replace should preserve incoming content without hijacking the ID");
+
+        assert_eq!(replaced.len(), 1);
+        assert_ne!(replaced[0].id, "patch-shared-marker");
+        assert_eq!(replaced[0].quote, "incoming patch quote");
+        let first_markers = ws.get_markers(&first.id).expect("first markers");
+        assert_eq!(first_markers.len(), 1);
+        assert_eq!(first_markers[0].id, "patch-shared-marker");
+        assert_eq!(first_markers[0].quote, "first owner quote");
     }
 
     #[test]

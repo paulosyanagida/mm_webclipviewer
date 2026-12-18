@@ -158,12 +158,29 @@ fn parse_meta_comment(line: &str) -> Option<Vec<(String, String)>> {
     Some(pairs)
 }
 
+fn quote_line_content(line: &str) -> Option<&str> {
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = &line[leading_spaces..];
+    if rest == ">" {
+        Some("")
+    } else {
+        rest.strip_prefix("> ")
+    }
+}
+
 fn is_quote_line(line: &str) -> bool {
-    line == ">" || line.starts_with("> ")
+    quote_line_content(line).is_some()
 }
 
 fn is_thematic_break(line: &str) -> bool {
-    line.trim_matches(|c| c == ' ' || c == '\t') == "---"
+    let leading_spaces = line.bytes().take_while(|byte| *byte == b' ').count();
+    if leading_spaces > 3 {
+        return false;
+    }
+    line[leading_spaces..].trim_end_matches([' ', '\t']) == "---"
 }
 
 fn thematic_break_introduces_quote(lines: &[&str], break_index: usize) -> bool {
@@ -244,11 +261,8 @@ pub fn parse_quotation_markdown(item_id: &str, markdown: &str) -> Vec<Marker> {
         let mut quote_lines = Vec::new();
         while cursor < lines.len() {
             let line = lines[cursor];
-            if let Some(rest) = line.strip_prefix("> ") {
+            if let Some(rest) = quote_line_content(line) {
                 quote_lines.push(rest);
-                cursor += 1;
-            } else if line == ">" {
-                quote_lines.push("");
                 cursor += 1;
             } else {
                 break;
@@ -405,6 +419,27 @@ mod tests {
         assert_eq!(
             parsed[0].note.as_deref(),
             Some("前半\n\n---\n\n> メモ内の引用表現\n\n後半")
+        );
+    }
+
+    #[test]
+    fn up_to_three_space_indented_external_quote_keeps_metadata_and_id() {
+        let markdown = "# Review_quotation\n\n> 最初の引用\n<!-- wc:id=first color=blue order=10 created=2026-12-15T10:00:00Z manual=1 -->\n\n---\n\n   > 字下げ外部引用\n   > 続き\n<!-- wc:id=indented color=teal order=20 created=2026-12-15T10:00:00Z manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].id, "indented");
+        assert_eq!(parsed[1].quote, "字下げ外部引用\n続き");
+        assert_eq!(parsed[1].color, MarkerColor::Teal);
+    }
+
+    #[test]
+    fn four_space_indented_thematic_line_is_code_inside_inline_note() {
+        let markdown = "# Review_quotation\n\n> 元の引用\n<!-- wc:id=quote1 color=blue order=10 created=2026-12-15 manual=1 -->\n\n設定例:\n\n    ---\n\n> 仕様書からの補足\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(
+            parsed[0].note.as_deref(),
+            Some("設定例:\n\n    ---\n\n> 仕様書からの補足")
         );
     }
 
