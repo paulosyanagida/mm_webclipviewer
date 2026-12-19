@@ -2,7 +2,7 @@
 
 - **ステータス**：`Approved (v1.0)`（承認者：Product Owner / 承認日：2026-12-15 / 根拠：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **正本参照元**：`paulosyanagida/mm_2.0_ui` v3.14.0（`docs/viewer-ux.md`, `scripts/viewer.{js,css}`, `scripts/a11y-helpers.js`, `src/screens/viewer/*`, `tests/viewer.test.ts`, `docs/design-principles.md`）
-- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）、`ADR-11`（UI 正本照合）、`ADR-13`（フォント非同梱と UI 書体 fallback）。
+- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）、`ADR-11`（UI 正本照合）、`ADR-13`（フォント非同梱と UI 書体 fallback）、`ADR-14`（一行 UI 垂直配置の検証基準）。
 
 ---
 
@@ -108,4 +108,4 @@
   - **Undo 対象**：お気に入り切替、既読／未読切替、タグ追加／削除（単体・一括）、コレクション移動（単体・一括）、ゴミ箱移動（単体・一括）、ゴミ箱からの復元、バンドル作成・バンドル子行 D&D 並び替え、マーカー作成／12 色変更／引用内メモ編集／単一・全削除、独立メモ編集／削除、リンク追加／解除、URL 編集、同期競合・削除候補の解決。
   - **Undo 対象外（スタッククリアまたは非対象）**：ゴミ箱からの**完全削除**（実行時に Undo スタックを消去）、ファイル監視による外部変更、Raindrop 同期 Pull 反映、キャッシュ削除。
 - **`REQ-KBD-03` `[Source]` + `[Derived]` `[P0]`（WAI-ARIA ＆ Reduced Motion）**：`tablist`/`toolbar`/`tree` の Roving Tabindex、モーダル／ドロワー／Full BottomSheet／ActionSheet のフォーカストラップとトリガー復元、350ms 遅延アクセシブルツールチップ、`aria-live="polite"` 通知、および **`@media (prefers-reduced-motion: reduce)`** でスワイプ・シート・ホバー遷移アニメーションを即時／フェードのみへ抑制（`[Derived]`）。
-- **`REQ-DS-01` `[Source]` + `[New Decision: ADR-01/ADR-11/ADR-13]` `[P0]`（Neutral Workspace DS v3.14.0＋12 色拡張）**：純無彩色 `C=0` 面階層、生 HEX 禁止、`Active/Selected > Hover > Default`、インライン `×` 透明ホバー、DS-6〜12 規約、密度軸なし、および OKLCH 調律済み 12 色マーカー／ハイライトトークン（`data/marker-*`・`highlight/*`）。
+- **`REQ-DS-01` `[Source]` + `[New Decision: ADR-01/ADR-11/ADR-13/ADR-14]` `[P0]`（Neutral Workspace DS v3.14.0＋12 色拡張）**：純無彩色 `C=0` 面階層、生 HEX 禁止、`Active/Selected > Hover > Default`、インライン `×` 透明ホバー、DS-6〜12 規約、密度軸なし、および OKLCH 調律済み 12 色マーカー／ハイライトトークン（`data/marker-*`・`highlight/*`）。

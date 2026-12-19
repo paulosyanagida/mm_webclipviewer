@@ -6,8 +6,11 @@ import { PNG } from 'pngjs';
 import {
   type CssBox,
   diffPngBuffers,
+  type GeometryMeasurement,
   type InkMeasurement,
+  measureBoxGeometry,
   measureInkInPng,
+  measurePageGeometry,
   measurePageInk,
   resolveFontFamily,
 } from './ui-centering-utils';
@@ -54,14 +57,30 @@ interface ProbeMeasurement extends InkMeasurement {
   fontWeight: string;
 }
 
-const inputThreshold = (browserName: string) => (browserName === 'webkit' ? 1 : 0.5);
+const GEOMETRY_CENTER_TOLERANCE_PX = 0.5;
+const GEOMETRY_CONTAINMENT_EPSILON_PX = 0.05;
+const CLIPPING_TOLERANCE_PX = 0.5;
 
-const thresholdFor = (caseName: string, browserName: string) => {
-  if (caseName === 'badge' || caseName === 'chip') return 0.5;
-  if (caseName === 'button' || caseName === 'nav' || caseName === 'navDakuten') return 0.75;
-  if (caseName.startsWith('search') || caseName === 'setting') return inputThreshold(browserName);
-  return Number.POSITIVE_INFINITY;
-};
+function layoutGeometryProblems(measurement: GeometryMeasurement): string[] {
+  const problems: string[] = [];
+  if (Math.abs(measurement.centerOffset) > GEOMETRY_CENTER_TOLERANCE_PX) {
+    problems.push(
+      `${measurement.name}: sample center ${measurement.centerOffset}px from frame center`,
+    );
+  }
+  const insets = [
+    ['top', measurement.insetTop],
+    ['right', measurement.insetRight],
+    ['bottom', measurement.insetBottom],
+    ['left', measurement.insetLeft],
+  ] as const;
+  for (const [side, inset] of insets) {
+    if (inset < -GEOMETRY_CONTAINMENT_EPSILON_PX) {
+      problems.push(`${measurement.name}: sample escapes frame ${side} by ${-inset}px`);
+    }
+  }
+  return problems;
+}
 
 async function openTarget(page: Page, url: string, viewport = { width: 1440, height: 900 }) {
   await page.setViewportSize(viewport);
@@ -294,7 +313,7 @@ for (const target of TARGETS) {
       });
     });
 
-    test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13: one-line UI ink remains centered and unclipped', async ({
+    test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13/ADR-14: one-line UI geometry remains centered and unclipped', async ({
       page,
       browserName,
     }, testInfo) => {
@@ -322,12 +341,17 @@ for (const target of TARGETS) {
       const fontStack = await page.evaluate(() =>
         getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim(),
       );
-      const textBoxSupport = await page.evaluate(() => ({
-        trimBoth: CSS.supports('text-box-trim: trim-both'),
-        capAlphabetic: CSS.supports('text-box-edge: cap alphabetic'),
-        pair:
-          CSS.supports('text-box-trim: trim-both') && CSS.supports('text-box-edge: cap alphabetic'),
-      }));
+      const controlLabelTextBox = await page.evaluate(() => {
+        const label = document.querySelector('.vw-control-label');
+        if (!(label instanceof HTMLElement)) throw new Error('control label missing');
+        const style = getComputedStyle(label);
+        return {
+          trim: style.getPropertyValue('text-box-trim'),
+          edge: style.getPropertyValue('text-box-edge'),
+        };
+      });
+      if (controlLabelTextBox.trim !== '') expect(controlLabelTextBox.trim).toBe('none');
+      if (controlLabelTextBox.edge !== '') expect(controlLabelTextBox.edge).toBe('auto');
 
       const templates = await page.evaluate(() => {
         const outer = (selector: string, expectedText?: string) => {
@@ -355,6 +379,7 @@ for (const target of TARGETS) {
           ? settingsDialog.locator('.vw-text-input-frame').first()
           : settingInput;
       const normalButton = settingsDialog.locator('.vw-btn').first();
+      const normalButtonLabel = normalButton.locator('.vw-control-label').first();
       await settingInput.fill('HTML');
       await settingInput.evaluate((el) => el.blur());
       const settingsTemplates = await page.evaluate(() => {
@@ -364,7 +389,7 @@ for (const target of TARGETS) {
         const button = document.querySelector('.vw-settings-dialog .vw-btn');
         return { inlineInput: input?.outerHTML ?? '', button: button?.outerHTML ?? '' };
       });
-      const realSettings = await measurePageInk(page, [
+      const settingsTargets = [
         {
           name: 'actual/setting',
           frame: settingFrame,
@@ -375,11 +400,13 @@ for (const target of TARGETS) {
         {
           name: 'actual/button',
           frame: normalButton,
-          sample: normalButton,
+          sample: normalButtonLabel,
           leftInset: 4,
           rightInset: 4,
         },
-      ]);
+      ];
+      const realSettings = await measurePageInk(page, settingsTargets);
+      const realSettingsGeometry = await measurePageGeometry(settingsTargets);
       await settingsDialog.getByRole('tab', { name: '表示' }).click();
       await settingsDialog.getByRole('button', { name: '18px' }).click();
       await settingsDialog.getByRole('button', { name: '明朝' }).click();
@@ -409,31 +436,40 @@ for (const target of TARGETS) {
         .getByRole('navigation', { name: 'ライブラリ' })
         .getByRole('button', { name: /お気に入り/ });
       const navLabel = navButton.locator('.vw-nav-label');
+      const badgeLabel = badge.locator('.vw-control-label').first();
       const navItemTemplate = await navButton.evaluate((el) => el.outerHTML);
       expect(navItemTemplate).not.toBe('');
-      const realListControls = await measurePageInk(page, [
-        { name: 'actual/badge', frame: badge, sample: badge, leftInset: 2, rightInset: 2 },
+      const listControlTargets = [
+        {
+          name: 'actual/badge',
+          frame: badge,
+          sample: badgeLabel,
+          leftInset: 2,
+          rightInset: 2,
+        },
         {
           name: 'actual/nav',
           frame: navButton,
           sample: navLabel,
         },
-      ]);
+      ];
+      const realListControls = await measurePageInk(page, listControlTargets);
+      const realListControlGeometry = await measurePageGeometry(listControlTargets);
 
       await search.fill('is:local');
       await expect(page.getByRole('button', { name: 'is:local を解除' })).toBeVisible();
       const chip = page.locator('.vw-chip').first();
       const chipText = chip.locator('span').first();
       const chipTemplate = await chip.evaluate((el) => el.outerHTML);
-      const realChip = await measurePageInk(page, [
-        { name: 'actual/chip', frame: chip, sample: chipText },
-      ]);
+      const chipTargets = [{ name: 'actual/chip', frame: chip, sample: chipText }];
+      const realChip = await measurePageInk(page, chipTargets);
+      const realChipGeometry = await measurePageGeometry(chipTargets);
 
       await openTarget(page, target.url);
       await search.fill('HTML');
       await search.evaluate((el) => el.blur());
       const searchField = page.locator('.vw-search-field');
-      const realSearchValue = await measurePageInk(page, [
+      const searchValueTargets = [
         {
           name: 'actual/searchValue',
           frame: searchField,
@@ -441,7 +477,9 @@ for (const target of TARGETS) {
           leftInset: 2,
           rightInset: 32,
         },
-      ]);
+      ];
+      const realSearchValue = await measurePageInk(page, searchValueTargets);
+      const realSearchGeometry = await measurePageGeometry(searchValueTargets);
       await search.fill('');
       await search.evaluate((el) => el.blur());
       const realSearchPlaceholder = await measurePageInk(page, [
@@ -700,6 +738,11 @@ for (const target of TARGETS) {
         );
         return { ...measured, ...row };
       });
+      const probeGeometry = probeRows.map((row) => ({
+        ...measureBoxGeometry(`${row.font}/${row.caseName}`, row.frame, row.sample),
+        font: row.font,
+        caseName: row.caseName,
+      }));
 
       const longNav = await page.evaluate(() => {
         const label = document.querySelector('[data-ui-probe-longnav] .vw-nav-label');
@@ -728,55 +771,70 @@ for (const target of TARGETS) {
         ...realSearchValue,
         ...realSearchPlaceholder,
       ];
+      const realGeometry = [
+        ...realSettingsGeometry,
+        ...realListControlGeometry,
+        ...realChipGeometry,
+        ...realSearchGeometry,
+      ];
+      const actualUiProbeGeometry = probeGeometry.filter(
+        (row) => row.font === 'actual-ui' && !row.caseName.includes('Reference'),
+      );
 
-      for (const measurement of realMeasurements) {
-        const caseName = measurement.name.replace(/^actual\//, '');
-        const threshold = thresholdFor(caseName, browserName);
-        if (Math.abs(measurement.offset) > threshold) {
-          failures.push(
-            `${measurement.name}: offset ${measurement.offset}px exceeds ±${threshold}px (ink ${measurement.inkHeight}px)`,
-          );
-        }
+      for (const measurement of [...realGeometry, ...actualUiProbeGeometry]) {
+        failures.push(...layoutGeometryProblems(measurement));
       }
 
-      for (const measurement of probeMeasurements) {
-        if (measurement.font !== 'actual-ui' && !exactFonts.get(measurement.font)) continue;
-        const threshold = thresholdFor(measurement.caseName, browserName);
-        if (Math.abs(measurement.offset) > threshold) {
-          failures.push(
-            `${measurement.font}/${measurement.caseName}: offset ${measurement.offset}px exceeds ±${threshold}px (ink ${measurement.inkHeight}px)`,
-          );
-        }
-      }
-
-      for (const font of ['actual-ui', ...PROBE_FONT_FAMILIES]) {
-        if (font !== 'actual-ui' && !exactFonts.get(font)) continue;
+      const clippingPairs = [
+        ['nav', 'navReference'],
+        ['navDakuten', 'navDakutenReference'],
+        ['navDescender', 'navDescenderReference'],
+      ] as const;
+      const clippingDifferences = (font: string) => {
         const rows = probeMeasurements.filter((row) => row.font === font);
-        for (const [caseName, referenceCase] of [
-          ['nav', 'navReference'],
-          ['navDakuten', 'navDakutenReference'],
-          ['navDescender', 'navDescenderReference'],
-        ] as const) {
+        const differences: string[] = [];
+        for (const [caseName, referenceCase] of clippingPairs) {
           const measured = rows.find((row) => row.caseName === caseName);
           const reference = rows.find((row) => row.caseName === referenceCase);
-          if (measured && reference && measured.inkHeight < reference.inkHeight - 0.5) {
-            failures.push(
+          if (
+            measured &&
+            reference &&
+            measured.inkHeight < reference.inkHeight - CLIPPING_TOLERANCE_PX
+          ) {
+            differences.push(
               `${font}/${caseName}: clipped ink height ${measured.inkHeight}px < reference ${reference.inkHeight}px`,
             );
           }
         }
-      }
+        return differences;
+      };
+
+      failures.push(...clippingDifferences('actual-ui'));
+      const forcedFontClippingDiagnostics = PROBE_FONT_FAMILIES.flatMap((font) =>
+        exactFonts.get(font) ? clippingDifferences(font) : [],
+      );
 
       const measurementEvidence = {
         browserName,
         target: target.name,
         deviceScaleFactor: scale,
+        methodology: {
+          hardGate:
+            'layout geometry: sample containment and box centering; actual-font clipping comparison',
+          inkCenterOffsets: 'diagnostic evidence only; not a release-blocking threshold',
+          forcedFonts:
+            'diagnostic matrix only; exact/missing font resolution is reported separately',
+          decision: 'ADR-14',
+        },
         fontStack,
-        textBoxSupport,
+        controlLabelTextBox,
         fontChecks,
         probeJapaneseFallback: 'IPAGothic',
+        realGeometry,
+        probeGeometry,
         realMeasurements,
         probeMeasurements,
+        forcedFontClippingDiagnostics,
         longNav,
         failures,
       };

@@ -34,6 +34,49 @@ export interface InkMeasurement {
   frameHeight: number;
 }
 
+export interface GeometryMeasurement {
+  name: string;
+  frame: CssBox;
+  sample: CssBox;
+  centerOffset: number;
+  insetTop: number;
+  insetRight: number;
+  insetBottom: number;
+  insetLeft: number;
+}
+
+const round3 = (value: number) => Math.round(value * 1000) / 1000;
+
+export function measureBoxGeometry(
+  name: string,
+  frame: CssBox,
+  sample: CssBox,
+): GeometryMeasurement {
+  return {
+    name,
+    frame,
+    sample,
+    centerOffset: round3(sample.y + sample.height / 2 - (frame.y + frame.height / 2)),
+    insetTop: round3(sample.y - frame.y),
+    insetRight: round3(frame.x + frame.width - (sample.x + sample.width)),
+    insetBottom: round3(frame.y + frame.height - (sample.y + sample.height)),
+    insetLeft: round3(sample.x - frame.x),
+  };
+}
+
+export async function measurePageGeometry(targets: InkTarget[]): Promise<GeometryMeasurement[]> {
+  const measurements: GeometryMeasurement[] = [];
+  for (const target of targets) {
+    const frame = await target.frame.boundingBox();
+    if (!frame) throw new Error(`${target.name}: frame is not visible`);
+    const sampleLocator = target.sample ?? target.frame;
+    const sample = await sampleLocator.boundingBox();
+    if (!sample) throw new Error(`${target.name}: sample is not visible`);
+    measurements.push(measureBoxGeometry(target.name, frame, sample));
+  }
+  return measurements;
+}
+
 const luminance = (r: number, g: number, b: number) => 0.299 * r + 0.587 * g + 0.114 * b;
 
 export function measureInkInPng(png: PNG, region: InkRegion, scale: number): InkMeasurement {

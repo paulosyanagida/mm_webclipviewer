@@ -74,13 +74,6 @@ button {
   min-width: 0;
 }
 
-@supports (text-box-trim: trim-both) and (text-box-edge: cap alphabetic) {
-  .vw-control-label {
-    text-box-trim: trim-both;
-    text-box-edge: cap alphabetic;
-  }
-}
-
 :focus-visible {
   outline: 2px solid var(--border-focus);
   outline-offset: -2px;
