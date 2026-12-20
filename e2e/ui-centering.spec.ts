@@ -1,17 +1,20 @@
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { expect, type Page, type TestInfo, test } from '@playwright/test';
+import { expect, type Locator, type Page, type TestInfo, test } from '@playwright/test';
 import { PNG } from 'pngjs';
 import {
   type CssBox,
+  compareInkRasterForClipping,
   diffPngBuffers,
   type GeometryMeasurement,
+  type InkClippingComparison,
   type InkMeasurement,
+  type InkRasterMeasurement,
   measureBoxGeometry,
-  measureInkInPng,
+  measureInkRasterInPng,
   measurePageGeometry,
-  measurePageInk,
+  measurePageInkRaster,
   resolveFontFamily,
 } from './ui-centering-utils';
 
@@ -55,11 +58,123 @@ interface ProbeMeasurement extends InkMeasurement {
   caseName: string;
   fontFamily: string;
   fontWeight: string;
+  inkPixels: number;
+}
+
+interface ClippingDiagnosticEntry {
+  font: string;
+  caseName: string;
+  referenceCaseName: string;
+  exactFont: boolean | null;
+  image: string;
+  comparison?: InkClippingComparison;
+  error?: string;
 }
 
 const GEOMETRY_CENTER_TOLERANCE_PX = 0.5;
 const GEOMETRY_CONTAINMENT_EPSILON_PX = 0.05;
-const CLIPPING_TOLERANCE_PX = 0.5;
+const INPUT_PADDING_SYMMETRY_TOLERANCE_PX = 0.05;
+const END_SCROLL_TOLERANCE_PX = 1;
+
+interface InputPaddingMeasurement {
+  name: string;
+  paddingTop: number;
+  paddingBottom: number;
+}
+
+interface EditorEndState {
+  width: number;
+  valueLength: number;
+  selectionStart: number;
+  selectionEnd: number;
+  scrollLeft: number;
+  scrollWidth: number;
+  clientWidth: number;
+  maxScrollLeft: number;
+}
+
+function inputPaddingProblems(measurement: InputPaddingMeasurement): string[] {
+  const difference = Math.abs(measurement.paddingTop - measurement.paddingBottom);
+  if (difference <= INPUT_PADDING_SYMMETRY_TOLERANCE_PX) return [];
+  return [
+    `${measurement.name}: asymmetric vertical input padding ${measurement.paddingTop}px/${measurement.paddingBottom}px`,
+  ];
+}
+
+async function measureInputVerticalPadding(
+  input: Locator,
+  name: string,
+): Promise<InputPaddingMeasurement> {
+  return input.evaluate((el, measurementName) => {
+    const style = getComputedStyle(el);
+    return {
+      name: measurementName,
+      paddingTop: Number.parseFloat(style.paddingTop),
+      paddingBottom: Number.parseFloat(style.paddingBottom),
+    };
+  }, name);
+}
+
+function inkMeasurementFromRaster(measured: InkRasterMeasurement): InkMeasurement {
+  return {
+    name: measured.name,
+    offset: measured.offset,
+    inkHeight: measured.inkHeight,
+    firstRow: measured.firstRow,
+    lastRow: measured.lastRow,
+    frameHeight: measured.frameHeight,
+  };
+}
+
+function editorEndProblems(state: EditorEndState): string[] {
+  const problems: string[] = [];
+  if (state.maxScrollLeft <= 0) {
+    problems.push(`width ${state.width}: long editor command did not overflow the input`);
+  }
+  if (state.selectionStart !== state.valueLength || state.selectionEnd !== state.valueLength) {
+    problems.push(
+      `width ${state.width}: selection is ${state.selectionStart}/${state.selectionEnd}, not collapsed at end ${state.valueLength}`,
+    );
+  }
+  if (state.scrollLeft < state.maxScrollLeft - END_SCROLL_TOLERANCE_PX) {
+    problems.push(
+      `width ${state.width}: scrollLeft ${state.scrollLeft}px did not reach max ${state.maxScrollLeft}px`,
+    );
+  }
+  return problems;
+}
+
+async function moveInputCursorToStart(input: Locator) {
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    control.focus();
+    control.setSelectionRange(0, 0);
+    control.scrollLeft = 0;
+  });
+}
+
+async function readEditorEndState(input: Locator, width: number): Promise<EditorEndState> {
+  return input.evaluate((el, measuredWidth) => {
+    const control = el as HTMLInputElement;
+    const maxScrollLeft = control.scrollWidth - control.clientWidth;
+    return {
+      width: measuredWidth,
+      valueLength: control.value.length,
+      selectionStart: control.selectionStart ?? -1,
+      selectionEnd: control.selectionEnd ?? -1,
+      scrollLeft: control.scrollLeft,
+      scrollWidth: control.scrollWidth,
+      clientWidth: control.clientWidth,
+      maxScrollLeft,
+    };
+  }, width);
+}
+
+async function waitForPaint(page: Page) {
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
+}
 
 function layoutGeometryProblems(measurement: GeometryMeasurement): string[] {
   const problems: string[] = [];
@@ -271,7 +386,10 @@ for (const target of TARGETS) {
 
     test.describe('REQ-MGMT-03/REQ-SHELL-05b: editor field', () => {
       test.use({ hasTouch: true });
-      test('contains text, accepts edge taps and stays clear of Save', async ({ page }) => {
+      test('contains text, accepts edge taps, stays clear of Save and verifies end navigation', async ({
+        page,
+        browserName,
+      }, testInfo) => {
         await openTarget(page, target.url, { width: 390, height: 844 });
         await page.getByRole('button', { name: '設定', exact: true }).click();
         const input = page.locator('#vw-set-editor-cmd');
@@ -283,11 +401,27 @@ for (const target of TARGETS) {
             name: '保存',
             exact: true,
           });
+        const longCommand = 'very-long-editor-command --open --wait';
+        const endEvidence: Array<{
+          width: number;
+          endNavigationKey: string;
+          disabledKeys: string[];
+          scrollTolerancePx: number;
+          startState: EditorEndState;
+          literalEndState: EditorEndState;
+          normalState: EditorEndState;
+          normalProblems: string[];
+          disabledState: EditorEndState;
+          disabledProblems: string[];
+          restoredState: EditorEndState;
+          restoredProblems: string[];
+        }> = [];
+        const usesMacWebKitEndFallback = browserName === 'webkit' && process.platform === 'darwin';
+        const endNavigationKey = usesMacWebKitEndFallback ? 'Control+E' : 'End';
         for (const width of [390, 414]) {
           await page.setViewportSize({ width, height: 844 });
           expect(await page.evaluate(() => window.innerWidth)).toBe(width);
-          await input.fill('very-long-editor-command --open --wait');
-          await input.press('End');
+          await input.fill(longCommand);
           const [f, i, s] = await Promise.all([
             frame.boundingBox(),
             input.boundingBox(),
@@ -309,8 +443,226 @@ for (const target of TARGETS) {
           await save.focus();
           await page.mouse.click(f.x + 4, f.y + f.height / 2);
           expect.soft(await input.evaluate((el) => document.activeElement === el)).toBe(true);
+
+          await input.fill(longCommand);
+          const pressEndNavigation = async () => {
+            await input.press('End');
+            await waitForPaint(page);
+            const literalEndState = await readEditorEndState(input, width);
+            if (!usesMacWebKitEndFallback) return { literalEndState, state: literalEndState };
+            await input.press(endNavigationKey);
+            await waitForPaint(page);
+            return { literalEndState, state: await readEditorEndState(input, width) };
+          };
+
+          await moveInputCursorToStart(input);
+          await waitForPaint(page);
+          const startState = await readEditorEndState(input, width);
+          expect(startState.selectionStart).toBe(0);
+          expect(startState.selectionEnd).toBe(0);
+          const normalPress = await pressEndNavigation();
+          const normalState = normalPress.state;
+          const normalProblems = editorEndProblems(normalState);
+          expect(normalProblems).toEqual([]);
+
+          await moveInputCursorToStart(input);
+          await waitForPaint(page);
+          await input.evaluate((el) => {
+            (el as HTMLInputElement).onkeydown = (event) => {
+              const isEnd = event.key === 'End';
+              const isControlE = event.code === 'KeyE' && event.ctrlKey;
+              if (!isEnd && !isControlE) return;
+              event.preventDefault();
+              event.stopPropagation();
+            };
+          });
+          const disabledPress = await pressEndNavigation();
+          const disabledState = disabledPress.state;
+          const disabledProblems = editorEndProblems(disabledState);
+          expect(disabledProblems.length).toBeGreaterThan(0);
+
+          await input.evaluate((el) => {
+            (el as HTMLInputElement).onkeydown = null;
+          });
+          const restoredPress = await pressEndNavigation();
+          const restoredState = restoredPress.state;
+          const restoredProblems = editorEndProblems(restoredState);
+          expect(restoredProblems).toEqual([]);
+          endEvidence.push({
+            width,
+            endNavigationKey,
+            disabledKeys: ['End', 'Control+E'],
+            scrollTolerancePx: END_SCROLL_TOLERANCE_PX,
+            startState,
+            literalEndState: normalPress.literalEndState,
+            normalState,
+            normalProblems,
+            disabledState,
+            disabledProblems,
+            restoredState,
+            restoredProblems,
+          });
         }
+        await attachJson(testInfo, 'editor-end-navigation.json', endEvidence);
+        await writeFile(
+          testInfo.outputPath('editor-end-navigation.json'),
+          JSON.stringify(endEvidence, null, 2),
+        );
       });
+    });
+
+    test('ADR-14 fault injection: clipping and asymmetric input padding are detected', async ({
+      page,
+    }, testInfo) => {
+      await openTarget(page, target.url);
+      await page.getByRole('button', { name: '設定', exact: true }).click();
+      const input = page.locator('#vw-set-editor-cmd');
+      await input.fill('HTML');
+      await input.evaluate((el) => el.blur());
+      const originalInputStyle = await input.evaluate((el) => el.getAttribute('style'));
+      const restoreInputStyle = async () => {
+        await input.evaluate((el, originalStyle) => {
+          if (originalStyle === null) el.removeAttribute('style');
+          else el.setAttribute('style', originalStyle);
+        }, originalInputStyle);
+      };
+
+      const paddingBaseline = await measureInputVerticalPadding(input, 'fault/setting');
+      const paddingBaselineProblems = inputPaddingProblems(paddingBaseline);
+      expect(paddingBaselineProblems).toEqual([]);
+      await input.evaluate((el) => {
+        el.style.paddingBlock = '5px 3px';
+      });
+      const paddingFault = await measureInputVerticalPadding(input, 'fault/setting');
+      const paddingFaultProblems = inputPaddingProblems(paddingFault);
+      expect(paddingFaultProblems.length).toBeGreaterThan(0);
+      await restoreInputStyle();
+      const paddingRestored = await measureInputVerticalPadding(input, 'fault/setting');
+      const paddingRestoredProblems = inputPaddingProblems(paddingRestored);
+      expect(paddingRestoredProblems).toEqual([]);
+
+      const fixture = await page.evaluate(() => {
+        const targetFrame = document.querySelector('.vw-settings-dialog .vw-text-input-frame');
+        if (!(targetFrame instanceof HTMLElement)) throw new Error('setting frame missing');
+        const targetInput = targetFrame.querySelector('input');
+        if (!(targetInput instanceof HTMLInputElement)) throw new Error('setting input missing');
+        targetInput.value = 'HTML';
+        targetInput.blur();
+        const targetFrameRect = targetFrame.getBoundingClientRect();
+        const referenceFrame = targetFrame.cloneNode(true) as HTMLElement;
+        const referenceInput = referenceFrame.querySelector('input');
+        if (!(referenceInput instanceof HTMLInputElement)) {
+          throw new Error('reference input missing');
+        }
+        referenceInput.removeAttribute('id');
+        referenceInput.value = 'HTML';
+        referenceFrame.style.blockSize = '44px';
+        referenceFrame.style.width = `${targetFrameRect.width}px`;
+        referenceInput.style.height = '42px';
+        referenceInput.style.paddingBlock = '0';
+        referenceInput.style.overflow = 'visible';
+        referenceInput.style.clipPath = 'none';
+        const host = document.createElement('div');
+        host.id = 'ui-centering-fault-reference';
+        host.style.cssText = `position:fixed;left:${targetFrameRect.x}px;top:24px;width:${targetFrameRect.width}px;z-index:2147483647;background:black;color:white;font:inherit`;
+        host.append(referenceFrame);
+        document.body.append(host);
+        const rect = (el: Element) => {
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        };
+        return {
+          targetFrame: rect(targetFrame),
+          targetInput: rect(targetInput),
+          referenceFrame: rect(referenceFrame),
+          referenceInput: rect(referenceInput),
+        };
+      });
+      await waitForPaint(page);
+
+      const measureClippingFixture = async (name: string) => {
+        const screenshot = await page.screenshot({ caret: 'hide' });
+        const png = PNG.sync.read(screenshot);
+        const scale = await page.evaluate(() => window.devicePixelRatio);
+        const measured = measureInkRasterInPng(
+          png,
+          {
+            name: `${name}/setting`,
+            frame: fixture.targetFrame,
+            sample: fixture.targetInput,
+            leftInset: 2,
+            rightInset: 4,
+          },
+          scale,
+        );
+        const reference = measureInkRasterInPng(
+          png,
+          {
+            name: `${name}/settingReference`,
+            frame: fixture.referenceFrame,
+            sample: fixture.referenceInput,
+            leftInset: 2,
+            rightInset: 4,
+          },
+          scale,
+        );
+        return {
+          comparison: compareInkRasterForClipping(`${name}/setting`, measured, reference),
+          screenshot,
+        };
+      };
+
+      const clippingBaseline = await measureClippingFixture('fault-baseline');
+      expect(clippingBaseline.comparison.problems).toEqual([]);
+      await input.evaluate((el) => {
+        el.style.clipPath = 'inset(48% 0 0)';
+      });
+      await waitForPaint(page);
+      const clippingFault = await measureClippingFixture('fault-injected');
+      expect(clippingFault.comparison.problems.length).toBeGreaterThan(0);
+
+      const imageClip = {
+        x: Math.max(0, fixture.targetFrame.x - 8),
+        y: 16,
+        width: Math.min(
+          1440 - Math.max(0, fixture.targetFrame.x - 8),
+          fixture.targetFrame.width + 16,
+        ),
+        height: Math.min(900 - 16, fixture.targetFrame.y + fixture.targetFrame.height + 8 - 16),
+      };
+      const clippedCrop = await page.screenshot({ clip: imageClip, caret: 'hide' });
+      await testInfo.attach('fault-injection-setting-clipped.png', {
+        body: clippedCrop,
+        contentType: 'image/png',
+      });
+      await writeFile(testInfo.outputPath('fault-injection-setting-clipped.png'), clippedCrop);
+      await restoreInputStyle();
+      await waitForPaint(page);
+      const clippingRestored = await measureClippingFixture('fault-restored');
+      expect(clippingRestored.comparison.problems).toEqual([]);
+
+      const faultEvidence = {
+        padding: {
+          injection: 'padding-block: 5px 3px',
+          baseline: paddingBaseline,
+          baselineProblems: paddingBaselineProblems,
+          injected: paddingFault,
+          injectedProblems: paddingFaultProblems,
+          restored: paddingRestored,
+          restoredProblems: paddingRestoredProblems,
+        },
+        clipping: {
+          injection: 'clip-path: inset(48% 0 0)',
+          baseline: clippingBaseline.comparison,
+          injected: clippingFault.comparison,
+          restored: clippingRestored.comparison,
+        },
+      };
+      await attachJson(testInfo, 'fault-injection-controls.json', faultEvidence);
+      await writeFile(
+        testInfo.outputPath('fault-injection-controls.json'),
+        JSON.stringify(faultEvidence, null, 2),
+      );
     });
 
     test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13/ADR-14: one-line UI geometry remains centered and unclipped', async ({
@@ -336,7 +688,8 @@ for (const target of TARGETS) {
         if (res.status() >= 400) failedRequests.push(`${res.url()} HTTP ${res.status()}`);
       });
 
-      await openTarget(page, target.url);
+      const probeViewport = { width: 1440, height: 1080 };
+      await openTarget(page, target.url, probeViewport);
 
       const fontStack = await page.evaluate(() =>
         getComputedStyle(document.documentElement).getPropertyValue('--font-ui').trim(),
@@ -380,8 +733,13 @@ for (const target of TARGETS) {
           : settingInput;
       const normalButton = settingsDialog.locator('.vw-btn').first();
       const normalButtonLabel = normalButton.locator('.vw-control-label').first();
+      const actualButtonText = (await normalButtonLabel.textContent())?.trim() ?? '';
+      expect(actualButtonText).not.toBe('');
       await settingInput.fill('HTML');
       await settingInput.evaluate((el) => el.blur());
+      const inputPaddingMeasurements = [
+        await measureInputVerticalPadding(settingInput, 'actual/setting'),
+      ];
       const settingsTemplates = await page.evaluate(() => {
         const input =
           document.querySelector('.vw-settings-dialog .vw-text-input-frame') ??
@@ -405,7 +763,8 @@ for (const target of TARGETS) {
           rightInset: 4,
         },
       ];
-      const realSettings = await measurePageInk(page, settingsTargets);
+      const realSettingsRaster = await measurePageInkRaster(page, settingsTargets);
+      const realSettings = realSettingsRaster.map(inkMeasurementFromRaster);
       const realSettingsGeometry = await measurePageGeometry(settingsTargets);
       await settingsDialog.getByRole('tab', { name: '表示' }).click();
       await settingsDialog.getByRole('button', { name: '18px' }).click();
@@ -453,7 +812,8 @@ for (const target of TARGETS) {
           sample: navLabel,
         },
       ];
-      const realListControls = await measurePageInk(page, listControlTargets);
+      const realListControlsRaster = await measurePageInkRaster(page, listControlTargets);
+      const realListControls = realListControlsRaster.map(inkMeasurementFromRaster);
       const realListControlGeometry = await measurePageGeometry(listControlTargets);
 
       await search.fill('is:local');
@@ -462,10 +822,12 @@ for (const target of TARGETS) {
       const chipText = chip.locator('span').first();
       const chipTemplate = await chip.evaluate((el) => el.outerHTML);
       const chipTargets = [{ name: 'actual/chip', frame: chip, sample: chipText }];
-      const realChip = await measurePageInk(page, chipTargets);
+      const realChipRaster = await measurePageInkRaster(page, chipTargets);
+      const realChip = realChipRaster.map(inkMeasurementFromRaster);
       const realChipGeometry = await measurePageGeometry(chipTargets);
 
-      await openTarget(page, target.url);
+      await openTarget(page, target.url, probeViewport);
+      inputPaddingMeasurements.push(await measureInputVerticalPadding(search, 'actual/search'));
       await search.fill('HTML');
       await search.evaluate((el) => el.blur());
       const searchField = page.locator('.vw-search-field');
@@ -478,11 +840,12 @@ for (const target of TARGETS) {
           rightInset: 32,
         },
       ];
-      const realSearchValue = await measurePageInk(page, searchValueTargets);
+      const realSearchValueRaster = await measurePageInkRaster(page, searchValueTargets);
+      const realSearchValue = realSearchValueRaster.map(inkMeasurementFromRaster);
       const realSearchGeometry = await measurePageGeometry(searchValueTargets);
       await search.fill('');
       await search.evaluate((el) => el.blur());
-      const realSearchPlaceholder = await measurePageInk(page, [
+      const realSearchPlaceholderRaster = await measurePageInkRaster(page, [
         {
           name: 'actual/searchPlaceholder',
           frame: searchField,
@@ -491,6 +854,14 @@ for (const target of TARGETS) {
           rightInset: 32,
         },
       ]);
+      const realSearchPlaceholder = realSearchPlaceholderRaster.map(inkMeasurementFromRaster);
+      const realInkRasters = [
+        ...realSettingsRaster,
+        ...realListControlsRaster,
+        ...realChipRaster,
+        ...realSearchValueRaster,
+        ...realSearchPlaceholderRaster,
+      ];
 
       const completeTemplates: ProbeTemplates = {
         badge: templates.badge,
@@ -509,7 +880,7 @@ for (const target of TARGETS) {
       expect(completeTemplates.inlineInput).not.toBe('');
 
       const probeRows = await page.evaluate(
-        ({ templates: probeTemplates, families }) => {
+        ({ templates: probeTemplates, families, buttonText }) => {
           const clone = (html: string): HTMLElement => {
             const template = document.createElement('template');
             template.innerHTML = html.trim();
@@ -547,6 +918,33 @@ for (const target of TARGETS) {
             row.append(frame);
             section.append(row);
           };
+          const removeClipping = (root: HTMLElement) => {
+            root.style.overflow = 'visible';
+            root.style.clipPath = 'none';
+            root.style.maxHeight = 'none';
+            for (const child of root.querySelectorAll('*')) {
+              if (!(child instanceof HTMLElement)) continue;
+              child.style.overflow = 'visible';
+              child.style.clipPath = 'none';
+              child.style.maxHeight = 'none';
+            }
+          };
+          const prepareUncroppedReference = (root: HTMLElement) => {
+            removeClipping(root);
+            root.style.boxSizing = 'border-box';
+            root.style.height = '44px';
+            root.style.minHeight = '44px';
+          };
+          const prepareInputReference = (frame: HTMLElement) => {
+            const input = frame instanceof HTMLInputElement ? frame : frame.querySelector('input');
+            if (!(input instanceof HTMLInputElement)) throw new Error('input reference missing');
+            frame.style.blockSize = '44px';
+            input.style.height = '42px';
+            input.style.paddingBlock = '0';
+            input.style.overflow = 'visible';
+            input.style.clipPath = 'none';
+            return input;
+          };
 
           const host = document.createElement('div');
           host.id = 'ui-centering-probe-host';
@@ -567,9 +965,48 @@ for (const target of TARGETS) {
             replaceText(badge, 'HTML');
             addRow(section, 'badge', badge, badge.querySelector('.vw-control-label') ?? badge);
 
+            const badgeReference = clone(probeTemplates.badge);
+            replaceText(badgeReference, 'HTML');
+            prepareUncroppedReference(badgeReference);
+            addRow(
+              section,
+              'badgeReference',
+              badgeReference,
+              badgeReference.querySelector('.vw-control-label') ?? badgeReference,
+            );
+
             const button = clone(probeTemplates.button);
-            replaceText(button, '検索テスト Search');
+            replaceText(button, buttonText);
             addRow(section, 'button', button, button.querySelector('.vw-control-label') ?? button);
+
+            const buttonReference = clone(probeTemplates.button);
+            replaceText(buttonReference, buttonText);
+            prepareUncroppedReference(buttonReference);
+            addRow(
+              section,
+              'buttonReference',
+              buttonReference,
+              buttonReference.querySelector('.vw-control-label') ?? buttonReference,
+            );
+
+            const buttonMixed = clone(probeTemplates.button);
+            replaceText(buttonMixed, '検索テスト Search');
+            addRow(
+              section,
+              'buttonMixed',
+              buttonMixed,
+              buttonMixed.querySelector('.vw-control-label') ?? buttonMixed,
+            );
+
+            const buttonMixedReference = clone(probeTemplates.button);
+            replaceText(buttonMixedReference, '検索テスト Search');
+            prepareUncroppedReference(buttonMixedReference);
+            addRow(
+              section,
+              'buttonMixedReference',
+              buttonMixedReference,
+              buttonMixedReference.querySelector('.vw-control-label') ?? buttonMixedReference,
+            );
 
             const nav = clone(probeTemplates.navItem);
             replaceText(nav, 'お気に入り');
@@ -577,6 +1014,7 @@ for (const target of TARGETS) {
 
             const navReference = clone(probeTemplates.navItem);
             replaceText(navReference, 'お気に入り');
+            prepareUncroppedReference(navReference);
             const referenceLabel = navReference.querySelector('.vw-nav-label');
             if (referenceLabel instanceof HTMLElement) {
               referenceLabel.style.overflow = 'visible';
@@ -590,6 +1028,7 @@ for (const target of TARGETS) {
 
             const navDakutenReference = clone(probeTemplates.navItem);
             replaceText(navDakutenReference, 'ぎぐげ');
+            prepareUncroppedReference(navDakutenReference);
             const dakutenReferenceLabel = navDakutenReference.querySelector('.vw-nav-label');
             if (dakutenReferenceLabel instanceof HTMLElement) {
               dakutenReferenceLabel.style.overflow = 'visible';
@@ -608,6 +1047,7 @@ for (const target of TARGETS) {
 
             const navDescenderReference = clone(probeTemplates.navItem);
             replaceText(navDescenderReference, 'gyp');
+            prepareUncroppedReference(navDescenderReference);
             const descenderReferenceLabel = navDescenderReference.querySelector('.vw-nav-label');
             if (descenderReferenceLabel instanceof HTMLElement) {
               descenderReferenceLabel.style.overflow = 'visible';
@@ -632,6 +1072,10 @@ for (const target of TARGETS) {
             const chip = clone(probeTemplates.chip);
             addRow(section, 'chip', chip, chip.querySelector('span'));
 
+            const chipReference = clone(probeTemplates.chip);
+            prepareUncroppedReference(chipReference);
+            addRow(section, 'chipReference', chipReference, chipReference.querySelector('span'));
+
             const searchValue = clone(probeTemplates.searchField);
             searchValue.style.width = '100%';
             const searchValueInput = searchValue.querySelector('input');
@@ -639,6 +1083,17 @@ for (const target of TARGETS) {
               throw new Error('search input missing');
             searchValueInput.value = 'HTML';
             addRow(section, 'searchValue', searchValue, searchValueInput);
+
+            const searchValueReference = clone(probeTemplates.searchField);
+            searchValueReference.style.width = '100%';
+            const searchValueReferenceInput = prepareInputReference(searchValueReference);
+            searchValueReferenceInput.value = 'HTML';
+            addRow(
+              section,
+              'searchValueReference',
+              searchValueReference,
+              searchValueReferenceInput,
+            );
 
             const searchPlaceholder = clone(probeTemplates.searchField);
             searchPlaceholder.style.width = '100%';
@@ -649,6 +1104,17 @@ for (const target of TARGETS) {
             placeholderInput.value = '';
             addRow(section, 'searchPlaceholder', searchPlaceholder, placeholderInput);
 
+            const searchPlaceholderReference = clone(probeTemplates.searchField);
+            searchPlaceholderReference.style.width = '100%';
+            const placeholderReferenceInput = prepareInputReference(searchPlaceholderReference);
+            placeholderReferenceInput.value = '';
+            addRow(
+              section,
+              'searchPlaceholderReference',
+              searchPlaceholderReference,
+              placeholderReferenceInput,
+            );
+
             const setting = clone(probeTemplates.inlineInput);
             const settingControl =
               setting instanceof HTMLInputElement ? setting : setting.querySelector('input');
@@ -656,6 +1122,11 @@ for (const target of TARGETS) {
               throw new Error('setting input missing');
             settingControl.value = 'HTML';
             addRow(section, 'setting', setting, settingControl);
+
+            const settingReference = clone(probeTemplates.inlineInput);
+            const settingReferenceControl = prepareInputReference(settingReference);
+            settingReferenceControl.value = 'HTML';
+            addRow(section, 'settingReference', settingReference, settingReferenceControl);
 
             const descender = clone(probeTemplates.button);
             replaceText(descender, 'ぎぐげgyp');
@@ -696,6 +1167,7 @@ for (const target of TARGETS) {
         },
         {
           templates: completeTemplates,
+          buttonText: actualButtonText,
           families: [
             { key: 'actual-ui', family: null },
             ...PROBE_FONT_FAMILIES.map((family) => ({ key: family, family })),
@@ -718,26 +1190,67 @@ for (const target of TARGETS) {
       const horizontalInsets: Record<string, { left?: number; right?: number }> = {
         badge: { left: 2, right: 2 },
         button: { left: 4, right: 4 },
+        buttonMixed: { left: 4, right: 4 },
         searchValue: { left: 2, right: 30 },
         searchPlaceholder: { left: 2, right: 30 },
         setting: { left: 2, right: 4 },
         descender: { left: 4, right: 4 },
       };
-      const probeMeasurements: ProbeMeasurement[] = probeRows.map((row) => {
-        const insets = horizontalInsets[row.caseName] ?? {};
-        const measured = measureInkInPng(
-          png,
-          {
-            name: `${row.font}/${row.caseName}`,
-            frame: row.frame,
-            sample: row.sample,
-            ...(insets.left !== undefined ? { leftInset: insets.left } : {}),
-            ...(insets.right !== undefined ? { rightInset: insets.right } : {}),
-          },
-          scale,
-        );
-        return { ...measured, ...row };
-      });
+      const probeMeasurements: ProbeMeasurement[] = [];
+      const probeRasters = new Map<string, InkRasterMeasurement>();
+      const probeMeasurementErrors: Array<{
+        font: string;
+        caseName: string;
+        target: string;
+        image: string;
+        error: string;
+      }> = [];
+      for (const row of probeRows) {
+        const insetCaseName = row.caseName.replace(/Reference$/, '');
+        const insets = horizontalInsets[insetCaseName] ?? {};
+        const measurementName = `${row.font}/${row.caseName}`;
+        try {
+          const raster = measureInkRasterInPng(
+            png,
+            {
+              name: measurementName,
+              frame: row.frame,
+              sample: row.sample,
+              ...(insets.left !== undefined ? { leftInset: insets.left } : {}),
+              ...(insets.right !== undefined ? { rightInset: insets.right } : {}),
+            },
+            scale,
+          );
+          probeRasters.set(measurementName, raster);
+          probeMeasurements.push({
+            name: raster.name,
+            offset: raster.offset,
+            inkHeight: raster.inkHeight,
+            firstRow: raster.firstRow,
+            lastRow: raster.lastRow,
+            frameHeight: raster.frameHeight,
+            inkPixels: raster.inkPixels,
+            ...row,
+          });
+          if (raster.inkPixels === 0) {
+            probeMeasurementErrors.push({
+              font: row.font,
+              caseName: row.caseName,
+              target: target.name,
+              image: 'ui-centering-font-matrix.png',
+              error: 'empty glyph region',
+            });
+          }
+        } catch (error) {
+          probeMeasurementErrors.push({
+            font: row.font,
+            caseName: row.caseName,
+            target: target.name,
+            image: 'ui-centering-font-matrix.png',
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
       const probeGeometry = probeRows.map((row) => ({
         ...measureBoxGeometry(`${row.font}/${row.caseName}`, row.frame, row.sample),
         font: row.font,
@@ -785,34 +1298,109 @@ for (const target of TARGETS) {
         failures.push(...layoutGeometryProblems(measurement));
       }
 
+      for (const measurement of inputPaddingMeasurements) {
+        failures.push(...inputPaddingProblems(measurement));
+      }
+      for (const error of probeMeasurementErrors) {
+        if (error.font === 'actual-ui') {
+          failures.push(
+            `${error.font}/${error.caseName}: ${error.error} (${error.target}/${error.image})`,
+          );
+        }
+      }
+
       const clippingPairs = [
+        ['badge', 'badgeReference'],
+        ['button', 'buttonReference'],
+        ['buttonMixed', 'buttonMixedReference'],
+        ['chip', 'chipReference'],
+        ['searchValue', 'searchValueReference'],
+        ['searchPlaceholder', 'searchPlaceholderReference'],
+        ['setting', 'settingReference'],
         ['nav', 'navReference'],
         ['navDakuten', 'navDakutenReference'],
         ['navDescender', 'navDescenderReference'],
       ] as const;
-      const clippingDifferences = (font: string) => {
-        const rows = probeMeasurements.filter((row) => row.font === font);
-        const differences: string[] = [];
-        for (const [caseName, referenceCase] of clippingPairs) {
-          const measured = rows.find((row) => row.caseName === caseName);
-          const reference = rows.find((row) => row.caseName === referenceCase);
-          if (
-            measured &&
-            reference &&
-            measured.inkHeight < reference.inkHeight - CLIPPING_TOLERANCE_PX
-          ) {
-            differences.push(
-              `${font}/${caseName}: clipped ink height ${measured.inkHeight}px < reference ${reference.inkHeight}px`,
-            );
+      const clippingComparisonsFor = (font: string): ClippingDiagnosticEntry[] => {
+        const entries: ClippingDiagnosticEntry[] = [];
+        for (const [caseName, referenceCaseName] of clippingPairs) {
+          const measured = probeRasters.get(`${font}/${caseName}`);
+          const reference = probeRasters.get(`${font}/${referenceCaseName}`);
+          const base = {
+            font,
+            caseName,
+            referenceCaseName,
+            exactFont: font === 'actual-ui' ? null : exactFonts.get(font) === true,
+            image: 'ui-centering-font-matrix.png',
+          };
+          if (!measured || !reference) {
+            entries.push({
+              ...base,
+              error: `missing raster measurement for ${font}/${caseName} or ${font}/${referenceCaseName}`,
+            });
+            continue;
           }
+          entries.push({
+            ...base,
+            comparison: compareInkRasterForClipping(`${font}/${caseName}`, measured, reference),
+          });
         }
-        return differences;
+        return entries;
       };
 
-      failures.push(...clippingDifferences('actual-ui'));
-      const forcedFontClippingDiagnostics = PROBE_FONT_FAMILIES.flatMap((font) =>
-        exactFonts.get(font) ? clippingDifferences(font) : [],
+      const realUiReferenceCases = new Map([
+        ['actual/setting', 'settingReference'],
+        ['actual/button', 'buttonReference'],
+        ['actual/badge', 'badgeReference'],
+        ['actual/nav', 'navReference'],
+        ['actual/chip', 'chipReference'],
+        ['actual/searchValue', 'searchValueReference'],
+        ['actual/searchPlaceholder', 'searchPlaceholderReference'],
+      ]);
+      const realUiClippingComparisons: ClippingDiagnosticEntry[] = realInkRasters.map(
+        (measured) => {
+          const referenceCaseName = realUiReferenceCases.get(measured.name) ?? '';
+          const reference = probeRasters.get(`actual-ui/${referenceCaseName}`);
+          const base = {
+            font: 'actual-ui-real',
+            caseName: measured.name,
+            referenceCaseName,
+            exactFont: null,
+            image: 'real UI screenshot + ui-centering-font-matrix.png',
+          };
+          if (!reference) {
+            return {
+              ...base,
+              error: `missing uncropped reference measurement for ${measured.name}`,
+            };
+          }
+          return {
+            ...base,
+            comparison: compareInkRasterForClipping(
+              `${measured.name} vs ${referenceCaseName}`,
+              measured,
+              reference,
+            ),
+          };
+        },
       );
+
+      const actualUiClippingComparisons = clippingComparisonsFor('actual-ui');
+      for (const entry of [...realUiClippingComparisons, ...actualUiClippingComparisons]) {
+        if (entry.error) {
+          failures.push(entry.error);
+          continue;
+        }
+        failures.push(...(entry.comparison?.problems ?? []));
+      }
+      const forcedFontClippingDiagnostics = PROBE_FONT_FAMILIES.flatMap((font) =>
+        exactFonts.get(font) ? clippingComparisonsFor(font) : [],
+      );
+      const clippingComparisons = [
+        ...realUiClippingComparisons,
+        ...actualUiClippingComparisons,
+        ...forcedFontClippingDiagnostics,
+      ];
 
       const measurementEvidence = {
         browserName,
@@ -820,20 +1408,23 @@ for (const target of TARGETS) {
         deviceScaleFactor: scale,
         methodology: {
           hardGate:
-            'layout geometry: sample containment and box centering; actual-font clipping comparison',
+            'layout geometry: sample containment, box centering, symmetric input padding, and actual-font clipping comparison against uncropped same-font/string references',
           inkCenterOffsets: 'diagnostic evidence only; not a release-blocking threshold',
           forcedFonts:
-            'diagnostic matrix only; exact/missing font resolution is reported separately',
+            'diagnostic matrix only; exact/missing font resolution is reported separately, and per-font measurement errors are recorded without aborting remaining measurements',
           decision: 'ADR-14',
         },
         fontStack,
         controlLabelTextBox,
         fontChecks,
         probeJapaneseFallback: 'IPAGothic',
+        inputPaddingMeasurements,
         realGeometry,
         probeGeometry,
         realMeasurements,
         probeMeasurements,
+        probeMeasurementErrors,
+        clippingComparisons,
         forcedFontClippingDiagnostics,
         longNav,
         failures,
