@@ -47,6 +47,28 @@ jobs:
       - name: Run Playwright E2E (Vite preview + Single-HTML file://)
         run: pnpm test:e2e
 
+      - name: Configure deterministic fonts for UI centering suite
+        run: |
+          font_dir="$HOME/.local/share/fonts/noto-sans-jp"
+          noto_url="https://raw.githubusercontent.com/google/fonts/295d98a7a0c17c68f1341eaeea354e7960ea70d3/ofl/notosansjp/NotoSansJP%5Bwght%5D.ttf"
+          noto_sha256="c2f3b4d463500a2ddcd3849cded1fceeb9fd6d1c32e6cbecd568453ba50fc68f"
+          mkdir -p "$font_dir" "$HOME/.config/fontconfig"
+          curl -fL --retry 3 --output "$font_dir/NotoSansJP[wght].ttf" "$noto_url"
+          echo "$noto_sha256  $font_dir/NotoSansJP[wght].ttf" | sha256sum -c -
+          cat > "$HOME/.config/fontconfig/fonts.conf" <<'EOF'
+          <?xml version="1.0"?>
+          <!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+          <fontconfig>
+            <match target="font">
+              <edit name="rgba" mode="assign"><const>none</const></edit>
+            </match>
+          </fontconfig>
+          EOF
+          fc-cache -f
+          fc-match -f '%{family}' 'Noto Sans JP' | tr ',' '\n' | grep -Fx 'Noto Sans JP'
+          fc-match -f '%{family}|%{file}\n' 'Noto Sans JP'
+          fc-match -v 'Noto Sans JP' | grep -m1 'rgba: 5'
+
       - name: Run UI centering Playwright suite (Vite + Single-HTML, Chromium + WebKit)
         run: pnpm test:e2e:ui
 
