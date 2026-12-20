@@ -2,7 +2,7 @@
 
 - **ステータス**：`Approved (v1.0)`（承認者：Product Owner / 承認日：2026-12-15 / 根拠：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）
 - **正本参照元**：`paulosyanagida/mm_2.0_ui` v3.14.0（`docs/viewer-ux.md`, `scripts/viewer.{js,css}`, `scripts/a11y-helpers.js`, `src/screens/viewer/*`, `tests/viewer.test.ts`, `docs/design-principles.md`）
-- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）、`ADR-11`（UI 正本照合）、`ADR-13`（フォント非同梱と UI 書体 fallback）、`ADR-14`（一行 UI 垂直配置の検証基準）。
+- **意図的変更（ADR 適用）**：`ADR-01`（マーカー 4 色 → Raindrop 互換 12 色拡張）、`ADR-02`（引用内メモ UI の復活およびブックマーク/ハイライト `note` 双方向同期）、`ADR-10`（P0/P1/P2 段階リリース）、`ADR-11`（UI 正本照合）、`ADR-13`（フォント非同梱と UI 書体 fallback）、`ADR-14`（一行 UI 垂直配置の検証基準）、`ADR-15`（一行入力の行末表示契約）。
 
 ---
 
@@ -101,7 +101,7 @@
 
 - **`REQ-MGMT-01` `[Source]` `[P1]`（同期センター）**：最上段「要確認（競合比較＋リモート削除候補）」、中段 2 列「Raindrop → ローカル」「ローカル → Raindrop」、下段 2 列「索引（FTS5 状態＋再構築）」「履歴」。
 - **`REQ-MGMT-02` `[Source]` + `[New Decision: ADR-03]` `[P0]`（ゴミ箱＆完全削除確認）**：ソフト削除時は引用・メモ・リンク・物理ファイルを保持。完全削除は原生 `<dialog role="alertdialog" closedby="closerequest">` で対象一覧・総容量・**Raindrop 連携済み項目は Raindrop 側からも完全削除される旨**を明示し、初期フォーカスを安全側「キャンセル」に置く。
-- **`REQ-MGMT-03` `[Source]` + `[New Decision: ADR-13]` `[P0]`（設定モーダル）**：5 カテゴリー（コンテンツ・Raindrop・自動更新・表示［テーマ／読書サイズ `16/17/18px`／書体ゴシック・明朝］・データ［キャッシュ削除／`state.db` バックアップ書き出し］）。独立ショートカットタブは置かない。
+- **`REQ-MGMT-03` `[Source]` + `[New Decision: ADR-13/ADR-15]` `[P0]`（設定モーダル）**：5 カテゴリー（コンテンツ・Raindrop・自動更新・表示［テーマ／読書サイズ `16/17/18px`／書体ゴシック・明朝］・データ［キャッシュ削除／`state.db` バックアップ書き出し］）。独立ショートカットタブは置かない。外部エディターコマンド欄の行末移動は ADR-15 の実描画契約に従う。
 - **`REQ-MGMT-04` `[Source]` `[P0]`（コマンドパレット）**：`⌘K` / `?` で移動・操作・表示・アイテム検索＋全ショートカット発見を提供。
 - **`REQ-KBD-01` `[Source]` `[P0]`（キーボードショートカット）**：`⌘K`/`?`、`⌘,`、`Esc`、`Z`、`g a/u/n/s/t`、`/`、`j`/`k`/`Alt+←/→`、`ArrowRight/Left`（バンドル）、`Enter`/`o`、`1`/`2`/`3`、`f`、`e`、`t`、`m`、`#`。入力中・IME 変換中は単キー無効。
 - **`REQ-KBD-02` `[Source]` + `[New Decision]` `[P0]`（Undo `Z` 適用マトリクス — 最大 20 段）**：
