@@ -72,11 +72,14 @@ jobs:
       - name: Run UI centering Playwright suite (Vite + Single-HTML, Chromium + WebKit)
         run: pnpm test:e2e:ui
 
-      - name: Upload UI centering evidence
+      - name: Run UI editor end rendering suite (Noto fixed)
+        run: pnpm test:e2e:editor-end
+
+      - name: Upload UI visual evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ui-centering-evidence
+          name: ui-visual-evidence
           path: test-results/
           if-no-files-found: warn
 
@@ -85,6 +88,62 @@ jobs:
         with:
           name: mm-webclipviewer-singlehtml
           path: dist-singlehtml/mm-webclipviewer.html
+
+  ui-editor-end-notoless:
+    name: UI editor end rendering (Notoless fallback)
+    runs-on: ubuntu-latest
+    container:
+      image: node:22.24.0-bookworm
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build Desktop frontend bundle (dist/)
+        run: pnpm build
+
+      - name: Build Standalone Single-HTML (dist-singlehtml/mm-webclipviewer.html)
+        run: pnpm build:singlehtml
+
+      - name: Verify Single-HTML self-containment
+        run: pnpm check:singlehtml
+
+      - name: Install Playwright Chromium and WebKit with system dependencies
+        run: pnpm exec playwright install --with-deps chromium webkit
+
+      - name: Install DejaVu Sans for the fallback environment
+        run: DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends fonts-dejavu-core
+
+      - name: Verify Noto resolves to DejaVu Sans in the clean container
+        run: |
+          fc-cache -f
+          jp_family="$(fc-match -f '%{family}' 'Noto Sans JP' | cut -d, -f1)"
+          latin_family="$(fc-match -f '%{family}' 'Noto Sans' | cut -d, -f1)"
+          jp_file="$(fc-match -f '%{file}' 'Noto Sans JP')"
+          latin_file="$(fc-match -f '%{file}' 'Noto Sans')"
+          echo "Noto Sans JP => $jp_family|$jp_file"
+          echo "Noto Sans => $latin_family|$latin_file"
+          test "$jp_family" = "DejaVu Sans"
+          test "$latin_family" = "DejaVu Sans"
+          case "$jp_file" in */DejaVuSans.ttf) ;; *) echo "unexpected Noto Sans JP file: $jp_file"; exit 1;; esac
+          case "$latin_file" in */DejaVuSans.ttf) ;; *) echo "unexpected Noto Sans file: $latin_file"; exit 1;; esac
+
+      - name: Run UI editor end rendering suite (Notoless)
+        run: pnpm test:e2e:editor-end
+
+      - name: Upload UI editor end Notoless evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-editor-end-notoless-evidence
+          path: test-results/
+          if-no-files-found: warn
 
   rust-core:
     name: Rust Core (fmt, clippy, test)

@@ -74,7 +74,6 @@ interface ClippingDiagnosticEntry {
 const GEOMETRY_CENTER_TOLERANCE_PX = 0.5;
 const GEOMETRY_CONTAINMENT_EPSILON_PX = 0.05;
 const INPUT_PADDING_SYMMETRY_TOLERANCE_PX = 0.05;
-const END_SCROLL_TOLERANCE_PX = 1;
 const FRAME_CLIP_FAULT_CASES = ['setting', 'searchValue', 'searchPlaceholder'] as const;
 const FRAME_CLIP_FAULT_SELECTOR = '.vw-text-input-frame, .vw-search-field';
 const FRAME_CLIP_FAULT_RULE = `${FRAME_CLIP_FAULT_SELECTOR} { clip-path: inset(50% 0 0); }`;
@@ -83,17 +82,6 @@ interface InputPaddingMeasurement {
   name: string;
   paddingTop: number;
   paddingBottom: number;
-}
-
-interface EditorEndState {
-  width: number;
-  valueLength: number;
-  selectionStart: number;
-  selectionEnd: number;
-  scrollLeft: number;
-  scrollWidth: number;
-  clientWidth: number;
-  maxScrollLeft: number;
 }
 
 function inputPaddingProblems(measurement: InputPaddingMeasurement): string[] {
@@ -127,50 +115,6 @@ function inkMeasurementFromRaster(measured: InkRasterMeasurement): InkMeasuremen
     lastRow: measured.lastRow,
     frameHeight: measured.frameHeight,
   };
-}
-
-function editorEndProblems(state: EditorEndState): string[] {
-  const problems: string[] = [];
-  if (state.maxScrollLeft <= 0) {
-    problems.push(`width ${state.width}: long editor command did not overflow the input`);
-  }
-  if (state.selectionStart !== state.valueLength || state.selectionEnd !== state.valueLength) {
-    problems.push(
-      `width ${state.width}: selection is ${state.selectionStart}/${state.selectionEnd}, not collapsed at end ${state.valueLength}`,
-    );
-  }
-  if (state.scrollLeft < state.maxScrollLeft - END_SCROLL_TOLERANCE_PX) {
-    problems.push(
-      `width ${state.width}: scrollLeft ${state.scrollLeft}px did not reach max ${state.maxScrollLeft}px`,
-    );
-  }
-  return problems;
-}
-
-async function moveInputCursorToStart(input: Locator) {
-  await input.evaluate((el) => {
-    const control = el as HTMLInputElement;
-    control.focus();
-    control.setSelectionRange(0, 0);
-    control.scrollLeft = 0;
-  });
-}
-
-async function readEditorEndState(input: Locator, width: number): Promise<EditorEndState> {
-  return input.evaluate((el, measuredWidth) => {
-    const control = el as HTMLInputElement;
-    const maxScrollLeft = control.scrollWidth - control.clientWidth;
-    return {
-      width: measuredWidth,
-      valueLength: control.value.length,
-      selectionStart: control.selectionStart ?? -1,
-      selectionEnd: control.selectionEnd ?? -1,
-      scrollLeft: control.scrollLeft,
-      scrollWidth: control.scrollWidth,
-      clientWidth: control.clientWidth,
-      maxScrollLeft,
-    };
-  }, width);
 }
 
 async function waitForPaint(page: Page) {
@@ -389,10 +333,7 @@ for (const target of TARGETS) {
 
     test.describe('REQ-MGMT-03/REQ-SHELL-05b: editor field', () => {
       test.use({ hasTouch: true });
-      test('contains text, accepts edge taps, stays clear of Save and verifies end navigation', async ({
-        page,
-        browserName,
-      }, testInfo) => {
+      test('contains text, accepts edge taps and stays clear of Save', async ({ page }) => {
         await openTarget(page, target.url, { width: 390, height: 844 });
         await page.getByRole('button', { name: '設定', exact: true }).click();
         const input = page.locator('#vw-set-editor-cmd');
@@ -405,22 +346,6 @@ for (const target of TARGETS) {
             exact: true,
           });
         const longCommand = 'very-long-editor-command --open --wait';
-        const endEvidence: Array<{
-          width: number;
-          endNavigationKey: string;
-          disabledKeys: string[];
-          scrollTolerancePx: number;
-          startState: EditorEndState;
-          literalEndState: EditorEndState;
-          normalState: EditorEndState;
-          normalProblems: string[];
-          disabledState: EditorEndState;
-          disabledProblems: string[];
-          restoredState: EditorEndState;
-          restoredProblems: string[];
-        }> = [];
-        const usesMacWebKitEndFallback = browserName === 'webkit' && process.platform === 'darwin';
-        const endNavigationKey = usesMacWebKitEndFallback ? 'Control+E' : 'End';
         for (const width of [390, 414]) {
           await page.setViewportSize({ width, height: 844 });
           expect(await page.evaluate(() => window.innerWidth)).toBe(width);
@@ -446,71 +371,7 @@ for (const target of TARGETS) {
           await save.focus();
           await page.mouse.click(f.x + 4, f.y + f.height / 2);
           expect.soft(await input.evaluate((el) => document.activeElement === el)).toBe(true);
-
-          await input.fill(longCommand);
-          const pressEndNavigation = async () => {
-            await input.press('End');
-            await waitForPaint(page);
-            const literalEndState = await readEditorEndState(input, width);
-            if (!usesMacWebKitEndFallback) return { literalEndState, state: literalEndState };
-            await input.press(endNavigationKey);
-            await waitForPaint(page);
-            return { literalEndState, state: await readEditorEndState(input, width) };
-          };
-
-          await moveInputCursorToStart(input);
-          await waitForPaint(page);
-          const startState = await readEditorEndState(input, width);
-          expect(startState.selectionStart).toBe(0);
-          expect(startState.selectionEnd).toBe(0);
-          const normalPress = await pressEndNavigation();
-          const normalState = normalPress.state;
-          const normalProblems = editorEndProblems(normalState);
-          expect(normalProblems).toEqual([]);
-
-          await moveInputCursorToStart(input);
-          await waitForPaint(page);
-          await input.evaluate((el) => {
-            (el as HTMLInputElement).onkeydown = (event) => {
-              const isEnd = event.key === 'End';
-              const isControlE = event.code === 'KeyE' && event.ctrlKey;
-              if (!isEnd && !isControlE) return;
-              event.preventDefault();
-              event.stopPropagation();
-            };
-          });
-          const disabledPress = await pressEndNavigation();
-          const disabledState = disabledPress.state;
-          const disabledProblems = editorEndProblems(disabledState);
-          expect(disabledProblems.length).toBeGreaterThan(0);
-
-          await input.evaluate((el) => {
-            (el as HTMLInputElement).onkeydown = null;
-          });
-          const restoredPress = await pressEndNavigation();
-          const restoredState = restoredPress.state;
-          const restoredProblems = editorEndProblems(restoredState);
-          expect(restoredProblems).toEqual([]);
-          endEvidence.push({
-            width,
-            endNavigationKey,
-            disabledKeys: ['End', 'Control+E'],
-            scrollTolerancePx: END_SCROLL_TOLERANCE_PX,
-            startState,
-            literalEndState: normalPress.literalEndState,
-            normalState,
-            normalProblems,
-            disabledState,
-            disabledProblems,
-            restoredState,
-            restoredProblems,
-          });
         }
-        await attachJson(testInfo, 'editor-end-navigation.json', endEvidence);
-        await writeFile(
-          testInfo.outputPath('editor-end-navigation.json'),
-          JSON.stringify(endEvidence, null, 2),
-        );
       });
     });
 

@@ -99,6 +99,13 @@ interface EditorEndVisualEvidence {
   measurementErrors: string[];
   artifactFiles: Record<string, string>;
   reference: ReferenceInstallResult;
+  referenceFullBuffer: Buffer;
+  referenceWithoutLastBuffer: Buffer;
+}
+
+interface RasterAnalysisResult {
+  analysis: EditorEndRasterAnalysis | null;
+  measurementErrors: string[];
 }
 
 test.use({ hasTouch: true });
@@ -397,42 +404,17 @@ async function writePngArtifact(
   await testInfo.attach(name, { body: buffer, contentType: 'image/png' });
 }
 
-async function captureEditorEndVisualEvidence(options: {
-  page: Page;
-  input: Locator;
-  frame: Locator;
-  save: Locator;
-  testInfo: TestInfo;
-  artifactBase: string;
-  state: EditorEndDetailedState;
-}): Promise<EditorEndVisualEvidence> {
-  const { page, input, frame, save, testInfo, artifactBase, state } = options;
-  const artifactFiles: Record<string, string> = {};
-  const actual = await captureActualRasters(page, input, frame, save);
-  await writePngArtifact(
-    testInfo,
-    artifactFiles,
-    `${artifactBase}-postend-input-hidecaret.png`,
-    actual.inputHideCaret,
-  );
-  for (const caretFrame of actual.caretFrames) {
-    await writePngArtifact(
-      testInfo,
-      artifactFiles,
-      `${artifactBase}-postend-input-caret-${caretFrame.label}.png`,
-      caretFrame.buffer,
-    );
-  }
-  await writePngArtifact(
-    testInfo,
-    artifactFiles,
-    `${artifactBase}-postend-context-hidecaret.png`,
-    actual.contextHideCaret,
-  );
-
+async function captureReferenceRasterPair(
+  page: Page,
+  input: Locator,
+): Promise<{
+  reference: ReferenceInstallResult;
+  referenceFullBuffer: Buffer;
+  referenceWithoutLastBuffer: Buffer;
+}> {
   const reference = await installUncroppedReferencePair(input);
-  let referenceFullBuffer: Buffer;
-  let referenceWithoutLastBuffer: Buffer;
+  let referenceFullBuffer: Buffer | null = null;
+  let referenceWithoutLastBuffer: Buffer | null = null;
   try {
     await waitForPaint(page);
     const referenceFull = page.locator('#editor-end-reference-full');
@@ -442,19 +424,49 @@ async function captureEditorEndVisualEvidence(options: {
   } finally {
     await removeUncroppedReferencePair(page);
   }
-  await writePngArtifact(
-    testInfo,
-    artifactFiles,
-    `${artifactBase}-reference-uncropped-full.png`,
-    referenceFullBuffer,
-  );
-  await writePngArtifact(
-    testInfo,
-    artifactFiles,
-    `${artifactBase}-reference-uncropped-without-last.png`,
-    referenceWithoutLastBuffer,
-  );
+  if (!referenceFullBuffer || !referenceWithoutLastBuffer) {
+    throw new Error('uncropped reference screenshots were not captured');
+  }
+  return { reference, referenceFullBuffer, referenceWithoutLastBuffer };
+}
 
+async function writeRasterCaptureArtifacts(
+  testInfo: TestInfo,
+  artifactFiles: Record<string, string>,
+  artifactBase: string,
+  phase: string,
+  actual: RasterCapture,
+) {
+  await writePngArtifact(
+    testInfo,
+    artifactFiles,
+    `${artifactBase}-${phase}-input-hidecaret.png`,
+    actual.inputHideCaret,
+  );
+  for (const caretFrame of actual.caretFrames) {
+    await writePngArtifact(
+      testInfo,
+      artifactFiles,
+      `${artifactBase}-${phase}-input-caret-${caretFrame.label}.png`,
+      caretFrame.buffer,
+    );
+  }
+  await writePngArtifact(
+    testInfo,
+    artifactFiles,
+    `${artifactBase}-${phase}-context-hidecaret.png`,
+    actual.contextHideCaret,
+  );
+}
+
+function analyzeCapturedEndRasters(options: {
+  actual: RasterCapture;
+  state: EditorEndDetailedState;
+  reference: ReferenceInstallResult;
+  referenceFullBuffer: Buffer;
+  referenceWithoutLastBuffer: Buffer;
+}): RasterAnalysisResult {
+  const { actual, state, reference, referenceFullBuffer, referenceWithoutLastBuffer } = options;
   const measurementErrors: string[] = [];
   let analysis: EditorEndRasterAnalysis | null = null;
   if (state.theme !== 'Dark') {
@@ -491,13 +503,359 @@ async function captureEditorEndVisualEvidence(options: {
     }
   }
 
-  return { analysis, measurementErrors, artifactFiles, reference };
+  return { analysis, measurementErrors };
+}
+
+async function captureEditorEndVisualEvidence(options: {
+  page: Page;
+  input: Locator;
+  frame: Locator;
+  save: Locator;
+  testInfo: TestInfo;
+  artifactBase: string;
+  state: EditorEndDetailedState;
+}): Promise<EditorEndVisualEvidence> {
+  const { page, input, frame, save, testInfo, artifactBase, state } = options;
+  const artifactFiles: Record<string, string> = {};
+  const actual = await captureActualRasters(page, input, frame, save);
+  await writeRasterCaptureArtifacts(testInfo, artifactFiles, artifactBase, 'postend', actual);
+
+  const { reference, referenceFullBuffer, referenceWithoutLastBuffer } =
+    await captureReferenceRasterPair(page, input);
+  await writePngArtifact(
+    testInfo,
+    artifactFiles,
+    `${artifactBase}-reference-uncropped-full.png`,
+    referenceFullBuffer,
+  );
+  await writePngArtifact(
+    testInfo,
+    artifactFiles,
+    `${artifactBase}-reference-uncropped-without-last.png`,
+    referenceWithoutLastBuffer,
+  );
+
+  const { analysis, measurementErrors } = analyzeCapturedEndRasters({
+    actual,
+    state,
+    reference,
+    referenceFullBuffer,
+    referenceWithoutLastBuffer,
+  });
+
+  return {
+    analysis,
+    measurementErrors,
+    artifactFiles,
+    reference,
+    referenceFullBuffer,
+    referenceWithoutLastBuffer,
+  };
+}
+
+interface FaultPhaseEvidence extends RasterAnalysisResult {
+  state: EditorEndDetailedState;
+  artifactFiles: Record<string, string>;
+}
+
+async function pressEndNavigationKeys(page: Page, input: Locator, browserName: string) {
+  await input.press('End');
+  await waitForPaint(page);
+  if (browserName === 'webkit' && process.platform === 'darwin') {
+    await input.press('Control+E');
+    await waitForPaint(page);
+  }
+}
+
+async function installEndNavigationBlocker(input: Locator) {
+  await input.evaluate((el) => {
+    (el as HTMLInputElement).onkeydown = (event) => {
+      const isEnd = event.key === 'End';
+      const isControlE = event.code === 'KeyE' && event.ctrlKey;
+      const isMetaArrowRight = event.key === 'ArrowRight' && event.metaKey;
+      if (!isEnd && !isControlE && !isMetaArrowRight) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+  });
+}
+
+async function clearEndNavigationBlocker(input: Locator) {
+  await input.evaluate((el) => {
+    (el as HTMLInputElement).onkeydown = null;
+  });
+}
+
+interface FinalGlyphMutation {
+  originalValue: string;
+  originalScrollLeft: number;
+  originalLength: number;
+  mutatedLength: number;
+  mutatedScrollLeft: number;
+}
+
+async function hideFinalGlyphByMutation(input: Locator): Promise<FinalGlyphMutation> {
+  return input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    const originalValue = control.value;
+    const originalScrollLeft = control.scrollLeft;
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    valueSetter?.call(control, `${originalValue.slice(0, -1)} `);
+    control.setSelectionRange(originalValue.length, originalValue.length);
+    control.scrollLeft = originalScrollLeft;
+    return {
+      originalValue,
+      originalScrollLeft,
+      originalLength: originalValue.length,
+      mutatedLength: control.value.length,
+      mutatedScrollLeft: control.scrollLeft,
+    };
+  });
+}
+
+async function restoreFinalGlyphMutation(input: Locator, mutation: FinalGlyphMutation) {
+  await input.evaluate((el, state) => {
+    const control = el as HTMLInputElement;
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    valueSetter?.call(control, state.originalValue);
+    control.setSelectionRange(state.originalLength, state.originalLength);
+    control.scrollLeft = state.originalScrollLeft;
+  }, mutation);
+}
+
+async function installCaretHider(page: Page) {
+  await page.evaluate(() => {
+    const style = document.createElement('style');
+    style.setAttribute('data-editor-end-fault', 'hide-caret');
+    style.textContent = '#vw-set-editor-cmd { caret-color: transparent !important; }';
+    document.head.appendChild(style);
+  });
+}
+
+async function removeCaretHider(page: Page) {
+  await page.evaluate(() => {
+    document.querySelector('style[data-editor-end-fault="hide-caret"]')?.remove();
+  });
+}
+
+async function captureFaultPhase(options: {
+  page: Page;
+  input: Locator;
+  frame: Locator;
+  save: Locator;
+  testInfo: TestInfo;
+  artifactBase: string;
+  phase: string;
+  width: number;
+  reference: ReferenceInstallResult;
+  referenceFullBuffer: Buffer;
+  referenceWithoutLastBuffer: Buffer;
+}): Promise<FaultPhaseEvidence> {
+  const {
+    page,
+    input,
+    frame,
+    save,
+    testInfo,
+    artifactBase,
+    phase,
+    width,
+    reference,
+    referenceFullBuffer,
+    referenceWithoutLastBuffer,
+  } = options;
+  const state = await readEditorEndState(input, width, phase);
+  const actual = await captureActualRasters(page, input, frame, save);
+  const artifactFiles: Record<string, string> = {};
+  await writeRasterCaptureArtifacts(testInfo, artifactFiles, artifactBase, phase, actual);
+  const raster = analyzeCapturedEndRasters({
+    actual,
+    state,
+    reference,
+    referenceFullBuffer,
+    referenceWithoutLastBuffer,
+  });
+  return { state, ...raster, artifactFiles };
+}
+
+interface EditorEndScrollState {
+  scrollLeft: number;
+  maxScrollLeft: number;
+  selectionStart: number;
+  selectionEnd: number;
+  valueLength: number;
+  active: boolean;
+}
+
+interface EndKeyInit {
+  key: string;
+  code: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  shiftKey?: boolean;
+  altKey?: boolean;
+}
+
+async function readEditorScrollState(input: Locator): Promise<EditorEndScrollState> {
+  return input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    return {
+      scrollLeft: control.scrollLeft,
+      maxScrollLeft: control.scrollWidth - control.clientWidth,
+      selectionStart: control.selectionStart ?? -1,
+      selectionEnd: control.selectionEnd ?? -1,
+      valueLength: control.value.length,
+      active: document.activeElement === control,
+    };
+  });
+}
+
+async function prepareRevealableEndState(
+  page: Page,
+  input: Locator,
+): Promise<EditorEndScrollState> {
+  await input.fill(LONG_COMMAND);
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    control.focus();
+    control.setSelectionRange(control.value.length, control.value.length);
+    control.scrollLeft = 0;
+  });
+  await waitForPaint(page);
+  return readEditorScrollState(input);
+}
+
+async function dispatchEndKey(input: Locator, init: EndKeyInit) {
+  await input.evaluate((el, keyInit) => {
+    const control = el as HTMLInputElement;
+    control.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        bubbles: true,
+        cancelable: true,
+        ...keyInit,
+      }),
+    );
+  }, init);
+}
+
+async function dispatchEndKeyThenMoveFocus(input: Locator) {
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    control.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'End',
+        code: 'End',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const save = control.closest('.vw-settings-inline')?.querySelector('button');
+    if (save instanceof HTMLElement) save.focus();
+    else control.blur();
+  });
+}
+
+async function dispatchCanceledEndKey(input: Locator) {
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    const cancel = (event: KeyboardEvent) => {
+      if (event.key === 'End') event.preventDefault();
+    };
+    control.addEventListener('keydown', cancel);
+    control.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'End',
+        code: 'End',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    control.removeEventListener('keydown', cancel);
+  });
+}
+
+async function dispatchEndKeyThenInput(input: Locator) {
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    control.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'End',
+        code: 'End',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+    const valueSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+    valueSetter?.call(control, `${control.value}x`);
+    control.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+async function dispatchCompositionEndKey(input: Locator) {
+  await input.evaluate((el) => {
+    const control = el as HTMLInputElement;
+    control.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    control.dispatchEvent(
+      new KeyboardEvent('keydown', {
+        key: 'End',
+        code: 'End',
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  });
+}
+
+async function finishComposition(input: Locator) {
+  await input.evaluate((el) => {
+    el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+  });
 }
 
 async function attachJson(testInfo: TestInfo, name: string, value: unknown) {
   const body = JSON.stringify(value, null, 2);
   await writeFile(testInfo.outputPath(name), body);
   await testInfo.attach(name, { body, contentType: 'application/json' });
+}
+
+function editorEndContractProblems(options: {
+  startState: EditorEndDetailedState;
+  postEndState: EditorEndDetailedState;
+  measurementErrors: string[];
+  analysis: EditorEndRasterAnalysis | null;
+}) {
+  const { startState, postEndState, measurementErrors, analysis } = options;
+  const contractProblems: string[] = [];
+  if (startState.selectionStart !== 0 || startState.selectionEnd !== 0) {
+    contractProblems.push(
+      `start selection is ${startState.selectionStart}/${startState.selectionEnd}, not 0/0`,
+    );
+  }
+  if (
+    postEndState.selectionStart !== postEndState.valueLength ||
+    postEndState.selectionEnd !== postEndState.valueLength
+  ) {
+    contractProblems.push(
+      `post-End selection is ${postEndState.selectionStart}/${postEndState.selectionEnd}, not collapsed at end ${postEndState.valueLength}`,
+    );
+  }
+  if (!postEndState.active) contractProblems.push('post-End input is not focused');
+  if (postEndState.maxScrollLeft <= 0) {
+    contractProblems.push('long editor command did not overflow the input');
+  }
+  if (postEndState.scrollLeft <= 0) {
+    contractProblems.push('post-End input did not scroll horizontally');
+  }
+  const inputRect = postEndState.rects.input;
+  const saveRect = postEndState.rects.save;
+  if (!inputRect || !saveRect || !postEndState.rects.frame) {
+    contractProblems.push('editor input/frame/save rectangles are not measurable');
+  } else if (rectanglesIntersect(inputRect, saveRect)) {
+    contractProblems.push('editor input intersects the Save button');
+  }
+  contractProblems.push(...measurementErrors);
+  if (analysis) contractProblems.push(...analysis.problems);
+  return contractProblems;
 }
 
 for (const target of TARGETS) {
@@ -562,36 +920,12 @@ for (const target of TARGETS) {
           state: postEndState,
         });
 
-        const contractProblems: string[] = [];
-        if (startState.selectionStart !== 0 || startState.selectionEnd !== 0) {
-          contractProblems.push(
-            `start selection is ${startState.selectionStart}/${startState.selectionEnd}, not 0/0`,
-          );
-        }
-        if (
-          postEndState.selectionStart !== postEndState.valueLength ||
-          postEndState.selectionEnd !== postEndState.valueLength
-        ) {
-          contractProblems.push(
-            `post-End selection is ${postEndState.selectionStart}/${postEndState.selectionEnd}, not collapsed at end ${postEndState.valueLength}`,
-          );
-        }
-        if (!postEndState.active) contractProblems.push('post-End input is not focused');
-        if (postEndState.maxScrollLeft <= 0) {
-          contractProblems.push('long editor command did not overflow the input');
-        }
-        if (postEndState.scrollLeft <= 0) {
-          contractProblems.push('post-End input did not scroll horizontally');
-        }
-        const inputRect = postEndState.rects.input;
-        const saveRect = postEndState.rects.save;
-        if (!inputRect || !saveRect || !postEndState.rects.frame) {
-          contractProblems.push('editor input/frame/save rectangles are not measurable');
-        } else if (rectanglesIntersect(inputRect, saveRect)) {
-          contractProblems.push('editor input intersects the Save button');
-        }
-        contractProblems.push(...visualEvidence.measurementErrors);
-        if (visualEvidence.analysis) contractProblems.push(...visualEvidence.analysis.problems);
+        const contractProblems = editorEndContractProblems({
+          startState,
+          postEndState,
+          measurementErrors: visualEvidence.measurementErrors,
+          analysis: visualEvidence.analysis,
+        });
 
         const legacyProblems = legacyEditorEndProblems(postEndState);
         const evidence = {
@@ -634,6 +968,344 @@ for (const target of TARGETS) {
         if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
         expect(contractProblems).toEqual([]);
       });
+
+      test(`REQ-MGMT-03/ADR-15: editor End fault injections are detected at ${width}px`, async ({
+        page,
+        browserName,
+      }, testInfo) => {
+        const consoleErrors: string[] = [];
+        const failedRequests: string[] = [];
+        const externalRequests: string[] = [];
+        page.on('console', (message) => {
+          if (message.type() === 'error') consoleErrors.push(message.text());
+        });
+        page.on('pageerror', (error) => consoleErrors.push(String(error)));
+        page.on('request', (request) => {
+          if (target.requireZeroNetwork && /^https?:\/\//i.test(request.url())) {
+            externalRequests.push(request.url());
+          }
+        });
+        page.on('requestfailed', (request) => {
+          failedRequests.push(`${request.url()} ${request.failure()?.errorText ?? ''}`);
+        });
+
+        await openTarget(page, target.url, { width, height: VIEWPORT_HEIGHT });
+        await page.getByRole('button', { name: '設定', exact: true }).click();
+        const input = page.locator('#vw-set-editor-cmd');
+        const frame = page.locator('.vw-text-input-frame').filter({ has: input });
+        const save = page
+          .locator('.vw-settings-inline')
+          .filter({ has: input })
+          .getByRole('button', { name: '保存', exact: true });
+        await expect(input).toBeVisible();
+        await waitForPaint(page);
+
+        await input.fill(LONG_COMMAND);
+        await moveInputCursorToStart(input);
+        await waitForPaint(page);
+        const startState = await readEditorEndState(input, width, 'start');
+        await pressEndNavigationKeys(page, input, browserName);
+        const postEndState = await readEditorEndState(input, width, 'postEnd');
+        const artifactBase = `${browserName}-${target.artifact}-${width}-faults`;
+        const normalEvidence = await captureEditorEndVisualEvidence({
+          page,
+          input,
+          frame,
+          save,
+          testInfo,
+          artifactBase,
+          state: postEndState,
+        });
+        const normalProblems = editorEndContractProblems({
+          startState,
+          postEndState,
+          measurementErrors: normalEvidence.measurementErrors,
+          analysis: normalEvidence.analysis,
+        });
+
+        const capturePhase = (phase: string) =>
+          captureFaultPhase({
+            page,
+            input,
+            frame,
+            save,
+            testInfo,
+            artifactBase,
+            phase,
+            width,
+            reference: normalEvidence.reference,
+            referenceFullBuffer: normalEvidence.referenceFullBuffer,
+            referenceWithoutLastBuffer: normalEvidence.referenceWithoutLastBuffer,
+          });
+        const contractFor = (phase: FaultPhaseEvidence) =>
+          editorEndContractProblems({
+            startState,
+            postEndState: phase.state,
+            measurementErrors: phase.measurementErrors,
+            analysis: phase.analysis,
+          });
+
+        await moveInputCursorToStart(input);
+        await waitForPaint(page);
+        await installEndNavigationBlocker(input);
+        await pressEndNavigationKeys(page, input, browserName);
+        const endDisabled = await capturePhase('enddisabled');
+        const endDisabledProblems = contractFor(endDisabled);
+        const endDisabledDetected =
+          endDisabled.state.selectionStart === 0 &&
+          endDisabled.state.selectionEnd === 0 &&
+          endDisabled.state.scrollLeft === 0 &&
+          endDisabledProblems.some((problem) => problem.includes('not collapsed at end'));
+
+        await clearEndNavigationBlocker(input);
+        await pressEndNavigationKeys(page, input, browserName);
+        const endRestored = await capturePhase('endrestored');
+        const endRestoredProblems = contractFor(endRestored);
+
+        const glyphMutation = await hideFinalGlyphByMutation(input);
+        await waitForPaint(page);
+        const hiddenFinalGlyph = await capturePhase('hiddenfinalglyph');
+        const hiddenFinalGlyphDetected =
+          hiddenFinalGlyph.measurementErrors.length === 0 &&
+          hiddenFinalGlyph.analysis !== null &&
+          !hiddenFinalGlyph.analysis.glyphCoveragePassed &&
+          hiddenFinalGlyph.analysis.caret.visible &&
+          hiddenFinalGlyph.state.selectionStart === hiddenFinalGlyph.state.valueLength &&
+          hiddenFinalGlyph.state.selectionEnd === hiddenFinalGlyph.state.valueLength &&
+          hiddenFinalGlyph.analysis.problems.some((problem) => problem.includes('terminal glyph'));
+
+        await restoreFinalGlyphMutation(input, glyphMutation);
+        await waitForPaint(page);
+        const glyphRestored = await capturePhase('glyphrestored');
+        const glyphRestoredProblems = contractFor(glyphRestored);
+
+        await installCaretHider(page);
+        await waitForPaint(page);
+        const hiddenCaret = await capturePhase('hiddencaret');
+        const hiddenCaretDetected =
+          hiddenCaret.measurementErrors.length === 0 &&
+          hiddenCaret.analysis !== null &&
+          hiddenCaret.analysis.glyphCoveragePassed &&
+          !hiddenCaret.analysis.caret.visible &&
+          hiddenCaret.analysis.problems.some((problem) =>
+            problem.includes('caret was not visible'),
+          );
+
+        await removeCaretHider(page);
+        await waitForPaint(page);
+        const caretRestored = await capturePhase('caretrestored');
+        const caretRestoredProblems = contractFor(caretRestored);
+
+        const legacyProblems = legacyEditorEndProblems(postEndState);
+        const evidence = {
+          requirement: 'REQ-MGMT-03/ADR-15',
+          browserName,
+          target: target.name,
+          width,
+          comparisonReference:
+            'uncropped cloned input with the same string, computed font, DPR, padding, colors, and raster phase; fault injections never hide the reference inputs',
+          normal: {
+            state: postEndState,
+            contractProblems: normalProblems,
+            analysis: normalEvidence.analysis,
+            legacyNumericJudgment: {
+              tolerancePx: END_SCROLL_TOLERANCE_PX,
+              passed: legacyProblems.length === 0,
+              problems: legacyProblems,
+              scrollLeft: postEndState.scrollLeft,
+              maxScrollLeft: postEndState.maxScrollLeft,
+              shortfallPx: postEndState.maxScrollLeft - postEndState.scrollLeft,
+            },
+          },
+          faults: {
+            endDisabled: {
+              state: endDisabled.state,
+              detected: endDisabledDetected,
+              contractProblems: endDisabledProblems,
+              analysis: endDisabled.analysis,
+            },
+            endRestored: {
+              state: endRestored.state,
+              contractProblems: endRestoredProblems,
+              analysis: endRestored.analysis,
+            },
+            hiddenFinalGlyph: {
+              state: hiddenFinalGlyph.state,
+              detected: hiddenFinalGlyphDetected,
+              mutation: {
+                method:
+                  'replace only the final character with a space in the DOM input, without dispatching an input event; preserve end selection and restore the original value',
+                originalLength: glyphMutation.originalLength,
+                mutatedLength: glyphMutation.mutatedLength,
+                originalScrollLeft: glyphMutation.originalScrollLeft,
+                mutatedScrollLeft: glyphMutation.mutatedScrollLeft,
+              },
+              analysis: hiddenFinalGlyph.analysis,
+            },
+            glyphRestored: {
+              state: glyphRestored.state,
+              contractProblems: glyphRestoredProblems,
+              analysis: glyphRestored.analysis,
+            },
+            hiddenCaret: {
+              state: hiddenCaret.state,
+              detected: hiddenCaretDetected,
+              analysis: hiddenCaret.analysis,
+            },
+            caretRestored: {
+              state: caretRestored.state,
+              contractProblems: caretRestoredProblems,
+              analysis: caretRestored.analysis,
+            },
+          },
+          reference: normalEvidence.reference,
+          artifacts: {
+            ...normalEvidence.artifactFiles,
+            ...endDisabled.artifactFiles,
+            ...endRestored.artifactFiles,
+            ...hiddenFinalGlyph.artifactFiles,
+            ...glyphRestored.artifactFiles,
+            ...hiddenCaret.artifactFiles,
+            ...caretRestored.artifactFiles,
+          },
+          consoleErrors,
+          failedRequests,
+          externalRequests,
+        };
+        await attachJson(testInfo, `${artifactBase}-editor-end-faults.json`, evidence);
+
+        expect(consoleErrors).toEqual([]);
+        expect(failedRequests).toEqual([]);
+        if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
+        expect(normalProblems).toEqual([]);
+        expect(endDisabledDetected).toBe(true);
+        expect(endRestoredProblems).toEqual([]);
+        expect(hiddenFinalGlyphDetected).toBe(true);
+        expect(glyphRestoredProblems).toEqual([]);
+        expect(hiddenCaretDetected).toBe(true);
+        expect(caretRestoredProblems).toEqual([]);
+      });
     }
+    test('REQ-MGMT-03/ADR-15: editor End correction interaction guards', async ({
+      page,
+      browserName,
+    }, testInfo) => {
+      const width = 390;
+      const consoleErrors: string[] = [];
+      const failedRequests: string[] = [];
+      const externalRequests: string[] = [];
+      page.on('console', (message) => {
+        if (message.type() === 'error') consoleErrors.push(message.text());
+      });
+      page.on('pageerror', (error) => consoleErrors.push(String(error)));
+      page.on('request', (request) => {
+        if (target.requireZeroNetwork && /^https?:\/\//i.test(request.url())) {
+          externalRequests.push(request.url());
+        }
+      });
+      page.on('requestfailed', (request) => {
+        failedRequests.push(`${request.url()} ${request.failure()?.errorText ?? ''}`);
+      });
+
+      await openTarget(page, target.url, { width, height: VIEWPORT_HEIGHT });
+      await page.getByRole('button', { name: '設定', exact: true }).click();
+      const input = page.locator('#vw-set-editor-cmd');
+      await expect(input).toBeVisible();
+      await waitForPaint(page);
+
+      const scenarios: Record<
+        string,
+        { initial: EditorEndScrollState; after: EditorEndScrollState }
+      > = {};
+      const scenarioAt = (name: string) => {
+        const scenario = scenarios[name];
+        if (!scenario) throw new Error(`editor end interaction scenario ${name} was not recorded`);
+        return scenario;
+      };
+      const runScenario = async (name: string, action: () => Promise<void>) => {
+        const initial = await prepareRevealableEndState(page, input);
+        await action();
+        await waitForPaint(page);
+        scenarios[name] = { initial, after: await readEditorScrollState(input) };
+      };
+
+      await runScenario('end', () => dispatchEndKey(input, { key: 'End', code: 'End' }));
+      await input.evaluate((el) => {
+        (el as HTMLInputElement).scrollLeft = 0;
+      });
+      await waitForPaint(page);
+      scenarios.manualScrollAfterEnd = {
+        initial: scenarioAt('end').after,
+        after: await readEditorScrollState(input),
+      };
+      await runScenario('controlE', () =>
+        dispatchEndKey(input, { key: 'e', code: 'KeyE', ctrlKey: true }),
+      );
+      await runScenario('metaArrowRight', () =>
+        dispatchEndKey(input, { key: 'ArrowRight', code: 'ArrowRight', metaKey: true }),
+      );
+      await runScenario('shiftEnd', () =>
+        dispatchEndKey(input, { key: 'End', code: 'End', shiftKey: true }),
+      );
+      await runScenario('altEnd', () =>
+        dispatchEndKey(input, { key: 'End', code: 'End', altKey: true }),
+      );
+      await runScenario('selectionNotCollapsed', async () => {
+        await input.evaluate((el) => {
+          const control = el as HTMLInputElement;
+          control.setSelectionRange(control.value.length - 1, control.value.length);
+        });
+        await dispatchEndKey(input, { key: 'End', code: 'End' });
+      });
+      await runScenario('imeComposition', () => dispatchCompositionEndKey(input));
+      await finishComposition(input);
+      await runScenario('canceledEnd', () => dispatchCanceledEndKey(input));
+      await runScenario('focusMovedBeforeFrame', () => dispatchEndKeyThenMoveFocus(input));
+      await runScenario('inputBeforeFrame', () => dispatchEndKeyThenInput(input));
+
+      await attachJson(
+        testInfo,
+        `${browserName}-${target.artifact}-390-editor-end-interactions.json`,
+        {
+          requirement: 'REQ-MGMT-03/ADR-15',
+          browserName,
+          target: target.name,
+          width,
+          scenarios,
+          consoleErrors,
+          failedRequests,
+          externalRequests,
+        },
+      );
+
+      const correctedScenarios = ['end', 'controlE', 'metaArrowRight'];
+      const uncorrectedScenarios = [
+        'manualScrollAfterEnd',
+        'shiftEnd',
+        'altEnd',
+        'selectionNotCollapsed',
+        'imeComposition',
+        'canceledEnd',
+        'focusMovedBeforeFrame',
+        'inputBeforeFrame',
+      ];
+      expect(consoleErrors).toEqual([]);
+      expect(failedRequests).toEqual([]);
+      if (target.requireZeroNetwork) expect(externalRequests).toEqual([]);
+      for (const name of correctedScenarios) {
+        expect(scenarioAt(name).initial.scrollLeft, `${name} initial scroll`).toBe(0);
+        expect(scenarioAt(name).initial.maxScrollLeft, `${name} overflow`).toBeGreaterThan(0);
+        expect(scenarioAt(name).after.scrollLeft, `${name} corrected scroll`).toBe(
+          scenarioAt(name).after.maxScrollLeft,
+        );
+      }
+      for (const name of uncorrectedScenarios) {
+        expect(scenarioAt(name).after.scrollLeft, `${name} must not be corrected`).toBe(0);
+      }
+      expect(scenarioAt('selectionNotCollapsed').after.selectionEnd).toBe(
+        scenarioAt('selectionNotCollapsed').after.valueLength,
+      );
+      expect(scenarioAt('focusMovedBeforeFrame').after.active).toBe(false);
+    });
   });
 }
