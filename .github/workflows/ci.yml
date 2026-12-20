@@ -41,11 +41,22 @@ jobs:
       - name: Verify Single-HTML self-containment
         run: pnpm check:singlehtml
 
-      - name: Install Playwright Chromium
-        run: pnpm exec playwright install --with-deps chromium
+      - name: Install Playwright Chromium and WebKit with system dependencies
+        run: pnpm exec playwright install --with-deps chromium webkit
 
       - name: Run Playwright E2E (Vite preview + Single-HTML file://)
         run: pnpm test:e2e
+
+      - name: Run UI centering Playwright suite (Vite + Single-HTML, Chromium + WebKit)
+        run: pnpm test:e2e:ui
+
+      - name: Upload UI centering evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-centering-evidence
+          path: test-results/
+          if-no-files-found: warn
 
       - name: Upload Single-HTML artifact
         uses: actions/upload-artifact@v4
