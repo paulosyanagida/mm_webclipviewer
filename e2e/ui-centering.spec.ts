@@ -75,6 +75,9 @@ const GEOMETRY_CENTER_TOLERANCE_PX = 0.5;
 const GEOMETRY_CONTAINMENT_EPSILON_PX = 0.05;
 const INPUT_PADDING_SYMMETRY_TOLERANCE_PX = 0.05;
 const END_SCROLL_TOLERANCE_PX = 1;
+const FRAME_CLIP_FAULT_CASES = ['setting', 'searchValue', 'searchPlaceholder'] as const;
+const FRAME_CLIP_FAULT_SELECTOR = '.vw-text-input-frame, .vw-search-field';
+const FRAME_CLIP_FAULT_RULE = `${FRAME_CLIP_FAULT_SELECTOR} { clip-path: inset(50% 0 0); }`;
 
 interface InputPaddingMeasurement {
   name: string;
@@ -511,7 +514,7 @@ for (const target of TARGETS) {
       });
     });
 
-    test('ADR-14 fault injection: clipping and asymmetric input padding are detected', async ({
+    test('ADR-14 fault injection: asymmetric input padding is detected', async ({
       page,
     }, testInfo) => {
       await openTarget(page, target.url);
@@ -541,106 +544,6 @@ for (const target of TARGETS) {
       const paddingRestoredProblems = inputPaddingProblems(paddingRestored);
       expect(paddingRestoredProblems).toEqual([]);
 
-      const fixture = await page.evaluate(() => {
-        const targetFrame = document.querySelector('.vw-settings-dialog .vw-text-input-frame');
-        if (!(targetFrame instanceof HTMLElement)) throw new Error('setting frame missing');
-        const targetInput = targetFrame.querySelector('input');
-        if (!(targetInput instanceof HTMLInputElement)) throw new Error('setting input missing');
-        targetInput.value = 'HTML';
-        targetInput.blur();
-        const targetFrameRect = targetFrame.getBoundingClientRect();
-        const referenceFrame = targetFrame.cloneNode(true) as HTMLElement;
-        const referenceInput = referenceFrame.querySelector('input');
-        if (!(referenceInput instanceof HTMLInputElement)) {
-          throw new Error('reference input missing');
-        }
-        referenceInput.removeAttribute('id');
-        referenceInput.value = 'HTML';
-        referenceFrame.style.blockSize = '44px';
-        referenceFrame.style.width = `${targetFrameRect.width}px`;
-        referenceInput.style.height = '42px';
-        referenceInput.style.paddingBlock = '0';
-        referenceInput.style.overflow = 'visible';
-        referenceInput.style.clipPath = 'none';
-        const host = document.createElement('div');
-        host.id = 'ui-centering-fault-reference';
-        host.style.cssText = `position:fixed;left:${targetFrameRect.x}px;top:24px;width:${targetFrameRect.width}px;z-index:2147483647;background:black;color:white;font:inherit`;
-        host.append(referenceFrame);
-        document.body.append(host);
-        const rect = (el: Element) => {
-          const r = el.getBoundingClientRect();
-          return { x: r.x, y: r.y, width: r.width, height: r.height };
-        };
-        return {
-          targetFrame: rect(targetFrame),
-          targetInput: rect(targetInput),
-          referenceFrame: rect(referenceFrame),
-          referenceInput: rect(referenceInput),
-        };
-      });
-      await waitForPaint(page);
-
-      const measureClippingFixture = async (name: string) => {
-        const screenshot = await page.screenshot({ caret: 'hide' });
-        const png = PNG.sync.read(screenshot);
-        const scale = await page.evaluate(() => window.devicePixelRatio);
-        const measured = measureInkRasterInPng(
-          png,
-          {
-            name: `${name}/setting`,
-            frame: fixture.targetFrame,
-            sample: fixture.targetInput,
-            leftInset: 2,
-            rightInset: 4,
-          },
-          scale,
-        );
-        const reference = measureInkRasterInPng(
-          png,
-          {
-            name: `${name}/settingReference`,
-            frame: fixture.referenceFrame,
-            sample: fixture.referenceInput,
-            leftInset: 2,
-            rightInset: 4,
-          },
-          scale,
-        );
-        return {
-          comparison: compareInkRasterForClipping(`${name}/setting`, measured, reference),
-          screenshot,
-        };
-      };
-
-      const clippingBaseline = await measureClippingFixture('fault-baseline');
-      expect(clippingBaseline.comparison.problems).toEqual([]);
-      await input.evaluate((el) => {
-        el.style.clipPath = 'inset(48% 0 0)';
-      });
-      await waitForPaint(page);
-      const clippingFault = await measureClippingFixture('fault-injected');
-      expect(clippingFault.comparison.problems.length).toBeGreaterThan(0);
-
-      const imageClip = {
-        x: Math.max(0, fixture.targetFrame.x - 8),
-        y: 16,
-        width: Math.min(
-          1440 - Math.max(0, fixture.targetFrame.x - 8),
-          fixture.targetFrame.width + 16,
-        ),
-        height: Math.min(900 - 16, fixture.targetFrame.y + fixture.targetFrame.height + 8 - 16),
-      };
-      const clippedCrop = await page.screenshot({ clip: imageClip, caret: 'hide' });
-      await testInfo.attach('fault-injection-setting-clipped.png', {
-        body: clippedCrop,
-        contentType: 'image/png',
-      });
-      await writeFile(testInfo.outputPath('fault-injection-setting-clipped.png'), clippedCrop);
-      await restoreInputStyle();
-      await waitForPaint(page);
-      const clippingRestored = await measureClippingFixture('fault-restored');
-      expect(clippingRestored.comparison.problems).toEqual([]);
-
       const faultEvidence = {
         padding: {
           injection: 'padding-block: 5px 3px',
@@ -651,12 +554,6 @@ for (const target of TARGETS) {
           restored: paddingRestored,
           restoredProblems: paddingRestoredProblems,
         },
-        clipping: {
-          injection: 'clip-path: inset(48% 0 0)',
-          baseline: clippingBaseline.comparison,
-          injected: clippingFault.comparison,
-          restored: clippingRestored.comparison,
-        },
       };
       await attachJson(testInfo, 'fault-injection-controls.json', faultEvidence);
       await writeFile(
@@ -665,7 +562,7 @@ for (const target of TARGETS) {
       );
     });
 
-    test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13/ADR-14: one-line UI geometry remains centered and unclipped', async ({
+    test('REQ-DS-01/REQ-NAV-01/REQ-LIST-03/REQ-MGMT-03/ADR-13/ADR-14: one-line UI geometry remains centered and unclipped; frame clipping faults are detected', async ({
       page,
       browserName,
     }, testInfo) => {
@@ -938,6 +835,7 @@ for (const target of TARGETS) {
           const prepareInputReference = (frame: HTMLElement) => {
             const input = frame instanceof HTMLInputElement ? frame : frame.querySelector('input');
             if (!(input instanceof HTMLInputElement)) throw new Error('input reference missing');
+            removeClipping(frame);
             frame.style.blockSize = '44px';
             input.style.height = '42px';
             input.style.paddingBlock = '0';
@@ -1196,6 +1094,22 @@ for (const target of TARGETS) {
         setting: { left: 2, right: 4 },
         descender: { left: 4, right: 4 },
       };
+      const measureProbeRowRaster = (pngImage: PNG, row: ProbeRow): InkRasterMeasurement => {
+        const insetCaseName = row.caseName.replace(/Reference$/, '');
+        const insets = horizontalInsets[insetCaseName] ?? {};
+        const measurementName = `${row.font}/${row.caseName}`;
+        return measureInkRasterInPng(
+          pngImage,
+          {
+            name: measurementName,
+            frame: row.frame,
+            sample: row.sample,
+            ...(insets.left !== undefined ? { leftInset: insets.left } : {}),
+            ...(insets.right !== undefined ? { rightInset: insets.right } : {}),
+          },
+          scale,
+        );
+      };
       const probeMeasurements: ProbeMeasurement[] = [];
       const probeRasters = new Map<string, InkRasterMeasurement>();
       const probeMeasurementErrors: Array<{
@@ -1206,21 +1120,9 @@ for (const target of TARGETS) {
         error: string;
       }> = [];
       for (const row of probeRows) {
-        const insetCaseName = row.caseName.replace(/Reference$/, '');
-        const insets = horizontalInsets[insetCaseName] ?? {};
         const measurementName = `${row.font}/${row.caseName}`;
         try {
-          const raster = measureInkRasterInPng(
-            png,
-            {
-              name: measurementName,
-              frame: row.frame,
-              sample: row.sample,
-              ...(insets.left !== undefined ? { leftInset: insets.left } : {}),
-              ...(insets.right !== undefined ? { rightInset: insets.right } : {}),
-            },
-            scale,
-          );
+          const raster = measureProbeRowRaster(png, row);
           probeRasters.set(measurementName, raster);
           probeMeasurements.push({
             name: raster.name,
@@ -1251,6 +1153,179 @@ for (const target of TARGETS) {
           });
         }
       }
+
+      type FrameClipFaultCase = (typeof FRAME_CLIP_FAULT_CASES)[number];
+      type FrameClipStageEvidence = {
+        measurementErrors: Array<{
+          stage: string;
+          font: string;
+          caseName: string;
+          target: string;
+          image: string;
+          error: string;
+        }>;
+        inkHeights: Partial<Record<FrameClipFaultCase, { target: number; reference: number }>>;
+        comparisons: Partial<Record<FrameClipFaultCase, InkClippingComparison>>;
+      };
+      const frameClipRows = probeRows.filter(
+        (row) =>
+          row.font === 'actual-ui' &&
+          FRAME_CLIP_FAULT_CASES.some(
+            (caseName) => row.caseName === caseName || row.caseName === `${caseName}Reference`,
+          ),
+      );
+      const measureFrameClipStage = (pngImage: PNG, stage: string): FrameClipStageEvidence => {
+        const rasters = new Map<string, InkRasterMeasurement>();
+        const evidence: FrameClipStageEvidence = {
+          measurementErrors: [],
+          inkHeights: {},
+          comparisons: {},
+        };
+        for (const row of frameClipRows) {
+          try {
+            rasters.set(`${row.font}/${row.caseName}`, measureProbeRowRaster(pngImage, row));
+          } catch (error) {
+            evidence.measurementErrors.push({
+              stage,
+              font: row.font,
+              caseName: row.caseName,
+              target: target.name,
+              image: 'ui-centering-frameclip-fault.png',
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
+        for (const caseName of FRAME_CLIP_FAULT_CASES) {
+          const measured = rasters.get(`actual-ui/${caseName}`);
+          const reference = rasters.get(`actual-ui/${caseName}Reference`);
+          if (!measured || !reference) {
+            evidence.measurementErrors.push({
+              stage,
+              font: 'actual-ui',
+              caseName,
+              target: target.name,
+              image: 'ui-centering-frameclip-fault.png',
+              error: `missing frame clipping raster for ${caseName}`,
+            });
+            continue;
+          }
+          evidence.inkHeights[caseName] = {
+            target: measured.inkHeight,
+            reference: reference.inkHeight,
+          };
+          evidence.comparisons[caseName] = compareInkRasterForClipping(
+            `${stage}/${caseName}`,
+            measured,
+            reference,
+          );
+        }
+        return evidence;
+      };
+      const requireFrameClipEntry = (
+        stageEvidence: FrameClipStageEvidence,
+        caseName: FrameClipFaultCase,
+        stage: string,
+      ) => {
+        const inkHeight = stageEvidence.inkHeights[caseName];
+        const comparison = stageEvidence.comparisons[caseName];
+        if (!inkHeight || !comparison) {
+          throw new Error(`${stage}/${caseName}: frame clipping evidence is incomplete`);
+        }
+        return { inkHeight, comparison };
+      };
+
+      const frameClippingBaseline = measureFrameClipStage(png, 'frameclip-baseline');
+      expect(frameClippingBaseline.measurementErrors).toEqual([]);
+      for (const caseName of FRAME_CLIP_FAULT_CASES) {
+        const baseline = requireFrameClipEntry(frameClippingBaseline, caseName, 'baseline');
+        expect(baseline.inkHeight.reference).toBe(baseline.inkHeight.target);
+        expect(baseline.comparison.problems).toEqual([]);
+      }
+
+      await page.evaluate((rule) => {
+        const style = document.createElement('style');
+        style.id = 'ui-centering-frameclip-fault-rule';
+        style.textContent = rule;
+        document.head.append(style);
+      }, FRAME_CLIP_FAULT_RULE);
+      await waitForPaint(page);
+      const frameClipRuleStates = await page.evaluate(
+        ({ cases, selector }) => {
+          const section = document.querySelector('[data-ui-probe-font="actual-ui"]');
+          if (!(section instanceof HTMLElement)) throw new Error('actual-ui probe section missing');
+          return cases.flatMap((caseName) =>
+            [caseName, `${caseName}Reference`].map((probeCaseName) => {
+              const frame = section.querySelector(`[data-ui-probe-frame="${probeCaseName}"]`);
+              if (!(frame instanceof HTMLElement)) {
+                throw new Error(`${probeCaseName}: probe frame missing`);
+              }
+              const computed = getComputedStyle(frame);
+              return {
+                caseName: probeCaseName,
+                className: frame.className,
+                matchesFaultRule: frame.matches(selector),
+                inlineClipPath: frame.style.clipPath,
+                computedClipPath: computed.clipPath,
+              };
+            }),
+          );
+        },
+        { cases: [...FRAME_CLIP_FAULT_CASES], selector: FRAME_CLIP_FAULT_SELECTOR },
+      );
+      for (const state of frameClipRuleStates) {
+        expect(state.matchesFaultRule).toBe(true);
+        if (state.caseName.endsWith('Reference')) {
+          expect(state.computedClipPath).toBe('none');
+        } else {
+          expect(state.computedClipPath).not.toBe('none');
+        }
+      }
+
+      const frameClipFaultScreenshot = await page.screenshot({ caret: 'hide' });
+      await testInfo.attach('ui-centering-frameclip-fault.png', {
+        body: frameClipFaultScreenshot,
+        contentType: 'image/png',
+      });
+      await writeFile(
+        testInfo.outputPath('ui-centering-frameclip-fault.png'),
+        frameClipFaultScreenshot,
+      );
+      const frameClippingInjected = measureFrameClipStage(
+        PNG.sync.read(frameClipFaultScreenshot),
+        'frameclip-injected',
+      );
+      expect(frameClippingInjected.measurementErrors).toEqual([]);
+      for (const caseName of FRAME_CLIP_FAULT_CASES) {
+        const baseline = requireFrameClipEntry(frameClippingBaseline, caseName, 'baseline');
+        const injected = requireFrameClipEntry(frameClippingInjected, caseName, 'injected');
+        expect(injected.inkHeight.reference).toBe(baseline.inkHeight.reference);
+        expect(injected.comparison.problems.length).toBeGreaterThan(0);
+      }
+
+      await page.evaluate(() => {
+        document.getElementById('ui-centering-frameclip-fault-rule')?.remove();
+      });
+      await waitForPaint(page);
+      const frameClippingRestored = measureFrameClipStage(
+        PNG.sync.read(await page.screenshot({ caret: 'hide' })),
+        'frameclip-restored',
+      );
+      expect(frameClippingRestored.measurementErrors).toEqual([]);
+      for (const caseName of FRAME_CLIP_FAULT_CASES) {
+        const baseline = requireFrameClipEntry(frameClippingBaseline, caseName, 'baseline');
+        const restored = requireFrameClipEntry(frameClippingRestored, caseName, 'restored');
+        expect(restored.inkHeight.reference).toBe(baseline.inkHeight.reference);
+        expect(restored.comparison.problems).toEqual([]);
+      }
+      const frameClippingFault = {
+        injection: FRAME_CLIP_FAULT_RULE,
+        selector: FRAME_CLIP_FAULT_SELECTOR,
+        ruleStates: frameClipRuleStates,
+        baseline: frameClippingBaseline,
+        injected: frameClippingInjected,
+        restored: frameClippingRestored,
+      };
+
       const probeGeometry = probeRows.map((row) => ({
         ...measureBoxGeometry(`${row.font}/${row.caseName}`, row.frame, row.sample),
         font: row.font,
@@ -1412,6 +1487,8 @@ for (const target of TARGETS) {
           inkCenterOffsets: 'diagnostic evidence only; not a release-blocking threshold',
           forcedFonts:
             'diagnostic matrix only; exact/missing font resolution is reported separately, and per-font measurement errors are recorded without aborting remaining measurements',
+          frameClippingFault:
+            'test-only stylesheet rule matches both measured input frames and same-class uncropped references; references opt out through inline clipping removal in prepareInputReference',
           decision: 'ADR-14',
         },
         fontStack,
@@ -1419,6 +1496,7 @@ for (const target of TARGETS) {
         fontChecks,
         probeJapaneseFallback: 'IPAGothic',
         inputPaddingMeasurements,
+        frameClippingFault,
         realGeometry,
         probeGeometry,
         realMeasurements,
