@@ -2,6 +2,7 @@ import { defineConfig } from '@playwright/test';
 
 export default defineConfig({
   testDir: './e2e',
+  outputDir: 'test-results/ui-editor-end',
   testMatch: /ui-editor-end\.spec\.ts/,
   fullyParallel: true,
   forbidOnly: Boolean(process.env.CI),
