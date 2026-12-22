@@ -131,7 +131,7 @@ export function LeftNav({
                   <FolderIcon size={13} />
                 )}
               </span>
-              <span className="vw-nav-label">{col.name}</span>
+              <span className="vw-nav-label vw-control-label">{col.name}</span>
               {count > 0 && <span className="vw-count">{count}</span>}
             </button>
           </div>
@@ -164,7 +164,7 @@ export function LeftNav({
               onClick={() => onSelectNav(id)}
             >
               <span className="vw-nav-ico">{icon}</span>
-              <span className="vw-nav-label">{label}</span>
+              <span className="vw-nav-label vw-control-label">{label}</span>
               {count > 0 && <span className="vw-count">{count}</span>}
             </button>
           ))}
@@ -179,7 +179,7 @@ export function LeftNav({
               onClick={() => setColsOpen((v) => !v)}
             >
               {colsOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
-              <span>コレクション</span>
+              <span className="vw-control-label">コレクション</span>
             </button>
             {onCreateCollection && (
               <button
@@ -233,7 +233,7 @@ export function LeftNav({
             onClick={() => setTagsOpen((v) => !v)}
           >
             {tagsOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
-            <span>タグ</span>
+            <span className="vw-control-label">タグ</span>
           </button>
           {tagsOpen &&
             knownTags.map((tag) => {
@@ -249,7 +249,7 @@ export function LeftNav({
                   <span className="vw-nav-ico">
                     <TagIcon size={12} />
                   </span>
-                  <span className="vw-nav-label">{tag}</span>
+                  <span className="vw-nav-label vw-control-label">{tag}</span>
                   {cnt > 0 && <span className="vw-count">{cnt}</span>}
                 </button>
               );
@@ -264,7 +264,7 @@ export function LeftNav({
             onClick={() => setColorsOpen((v) => !v)}
           >
             {colorsOpen ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
-            <span>色</span>
+            <span className="vw-control-label">色</span>
           </button>
           {colorsOpen && (
             <>
@@ -279,7 +279,7 @@ export function LeftNav({
                     onClick={() => onSelectNav(`color-${color}`)}
                   >
                     <span className={`vw-swatch sw-${color}`} aria-hidden="true" />
-                    <span className="vw-nav-label">{COLOR_LABELS[color]}</span>
+                    <span className="vw-nav-label vw-control-label">{COLOR_LABELS[color]}</span>
                     {cnt > 0 && <span className="vw-count">{cnt}</span>}
                   </button>
                 );
@@ -306,7 +306,7 @@ export function LeftNav({
           <span className="vw-nav-ico">
             <TrashIcon size={13} />
           </span>
-          <span className="vw-nav-label">ゴミ箱</span>
+          <span className="vw-nav-label vw-control-label">ゴミ箱</span>
           {trashCount > 0 && <span className="vw-count">{trashCount}</span>}
         </button>
       </div>

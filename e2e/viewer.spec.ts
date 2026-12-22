@@ -543,6 +543,19 @@ for (const target of TARGETS) {
       await expect(page.getByText('バックリンク 1')).toBeVisible();
 
       // 4. Settings modal via header gear button: 5 categories (no shortcuts tab), 18px Serif, Backup
+      const chromeTypographyBefore = await page.evaluate(() => {
+        const probe = (selector: string) => {
+          const el = document.querySelector(selector);
+          if (!el) throw new Error(`missing typography probe: ${selector}`);
+          const cs = getComputedStyle(el);
+          return { fontFamily: cs.fontFamily, fontSize: cs.fontSize, lineHeight: cs.lineHeight };
+        };
+        return {
+          nav: probe('.vw-nav-label'),
+          formatBadge: probe('.vw-fmt-badge'),
+          search: probe('.vw-search-input'),
+        };
+      });
       await page.getByRole('button', { name: '設定' }).click();
       const settingsDialog = page.getByRole('dialog', { name: '設定' });
       await expect(settingsDialog).toBeVisible();
@@ -557,6 +570,20 @@ for (const target of TARGETS) {
       }));
       expect(rootAttrs.readingSize).toBe('18px');
       expect(rootAttrs.readingFont).toBe('serif');
+      const chromeTypographyAfter = await page.evaluate(() => {
+        const probe = (selector: string) => {
+          const el = document.querySelector(selector);
+          if (!el) throw new Error(`missing typography probe: ${selector}`);
+          const cs = getComputedStyle(el);
+          return { fontFamily: cs.fontFamily, fontSize: cs.fontSize, lineHeight: cs.lineHeight };
+        };
+        return {
+          nav: probe('.vw-nav-label'),
+          formatBadge: probe('.vw-fmt-badge'),
+          search: probe('.vw-search-input'),
+        };
+      });
+      expect(chromeTypographyAfter).toEqual(chromeTypographyBefore);
 
       await settingsDialog.getByRole('tab', { name: 'データ' }).click();
       await settingsDialog.getByRole('button', { name: 'バックアップを書き出す' }).click();

@@ -22,6 +22,13 @@ const SETTINGS_CATEGORIES: readonly { readonly id: SettingsCategory; readonly la
 
 const READING_SIZES: readonly ReadingFontSize[] = [16, 17, 18];
 
+const isEditorEndNavigationKey = (e: KeyboardEvent<HTMLInputElement>) => {
+  const isEnd = e.key === 'End' && !e.ctrlKey && !e.metaKey && !e.altKey;
+  const isControlE = e.code === 'KeyE' && e.ctrlKey && !e.metaKey && !e.altKey;
+  const isMetaArrowRight = e.key === 'ArrowRight' && e.metaKey && !e.ctrlKey && !e.altKey;
+  return isEnd || isControlE || isMetaArrowRight;
+};
+
 export interface SettingsDialogProps {
   readonly open: boolean;
   readonly settings: AppSettings;
@@ -58,6 +65,8 @@ export function SettingsDialog({
   const [busyAction, setBusyAction] = useState<'backup' | 'cache' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const editorCompositionRef = useRef(false);
+  const editorInputVersionRef = useRef(0);
 
   useEffect(() => {
     setEditorCmd(settings.externalEditorCommand);
@@ -96,6 +105,41 @@ export function SettingsDialog({
       () => onUpdateSettings({ externalEditorCommand: trimmed }),
       '外部エディター設定を保存しました',
     );
+  };
+
+  const handleEditorCmdKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (
+      !isEditorEndNavigationKey(e) ||
+      e.shiftKey ||
+      e.nativeEvent.isComposing ||
+      e.nativeEvent.defaultPrevented ||
+      editorCompositionRef.current
+    ) {
+      return;
+    }
+
+    const input = e.currentTarget;
+    const nativeEvent = e.nativeEvent;
+    const valueAtOperation = input.value;
+    const inputVersionAtOperation = editorInputVersionRef.current;
+    window.requestAnimationFrame(() => {
+      if (nativeEvent.defaultPrevented) return;
+      if (!input.isConnected) return;
+      if (document.activeElement !== input) return;
+      if (editorCompositionRef.current) return;
+      if (input.value !== valueAtOperation) return;
+      if (editorInputVersionRef.current !== inputVersionAtOperation) return;
+      if (
+        input.selectionStart !== input.value.length ||
+        input.selectionEnd !== input.value.length
+      ) {
+        return;
+      }
+      if (input.scrollWidth <= input.clientWidth) return;
+
+      const maxScrollLeft = input.scrollWidth - input.clientWidth;
+      if (input.scrollLeft !== maxScrollLeft) input.scrollLeft = maxScrollLeft;
+    });
   };
 
   const handleSaveMaxSize = async () => {
@@ -215,7 +259,7 @@ export function SettingsDialog({
                 className="vw-settings-tab"
                 onClick={() => setCategory(cat.id)}
               >
-                {cat.label}
+                <span className="vw-control-label">{cat.label}</span>
               </button>
             ))}
           </div>
@@ -244,21 +288,37 @@ export function SettingsDialog({
                     <code>_quotation.md</code> を開きます。
                   </p>
                   <div className="vw-settings-inline">
-                    <input
-                      id="vw-set-editor-cmd"
-                      type="text"
-                      className="vw-inline-input"
-                      placeholder="OS 既定アプリ（例: mm_editor）"
-                      value={editorCmd}
-                      onChange={(e) => setEditorCmd(e.target.value)}
-                      onBlur={() => void handleSaveEditorCmd()}
-                    />
+                    <div className="vw-text-input-frame">
+                      <input
+                        id="vw-set-editor-cmd"
+                        type="text"
+                        className="vw-inline-input"
+                        placeholder="OS 既定アプリ（例: mm_editor）"
+                        value={editorCmd}
+                        onChange={(e) => {
+                          editorInputVersionRef.current += 1;
+                          setEditorCmd(e.target.value);
+                        }}
+                        onKeyDown={handleEditorCmdKeyDown}
+                        onCompositionStart={() => {
+                          editorCompositionRef.current = true;
+                        }}
+                        onCompositionEnd={() => {
+                          editorCompositionRef.current = false;
+                        }}
+                        onBlur={() => {
+                          editorInputVersionRef.current += 1;
+                          editorCompositionRef.current = false;
+                          void handleSaveEditorCmd();
+                        }}
+                      />
+                    </div>
                     <button
                       type="button"
                       className="vw-btn"
                       onClick={() => void handleSaveEditorCmd()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -287,7 +347,7 @@ export function SettingsDialog({
                       className="vw-btn"
                       onClick={() => void handleSaveMaxSize()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -303,7 +363,7 @@ export function SettingsDialog({
                         onOpenImportDialog();
                       }}
                     >
-                      URL・ファイルを取り込む…
+                      <span className="vw-control-label">URL・ファイルを取り込む…</span>
                     </button>
                   </div>
                 </div>
@@ -356,7 +416,7 @@ export function SettingsDialog({
                       className="vw-btn"
                       onClick={() => void handleSaveDebounce()}
                     >
-                      保存
+                      <span className="vw-control-label">保存</span>
                     </button>
                   </div>
                 </div>
@@ -385,7 +445,9 @@ export function SettingsDialog({
                         aria-pressed={settings.theme === mode}
                         onClick={() => void onUpdateSettings({ theme: mode })}
                       >
-                        {mode === 'Dark' ? 'Dark' : 'Light'}
+                        <span className="vw-control-label">
+                          {mode === 'Dark' ? 'Dark' : 'Light'}
+                        </span>
                       </button>
                     ))}
                   </div>
@@ -402,7 +464,7 @@ export function SettingsDialog({
                         aria-pressed={settings.readingFontSize === size}
                         onClick={() => void onUpdateSettings({ readingFontSize: size })}
                       >
-                        {size}px
+                        <span className="vw-control-label">{size}px</span>
                       </button>
                     ))}
                   </div>
@@ -424,7 +486,7 @@ export function SettingsDialog({
                         aria-pressed={settings.readingFontFamily === family}
                         onClick={() => void onUpdateSettings({ readingFontFamily: family })}
                       >
-                        {label}
+                        <span className="vw-control-label">{label}</span>
                       </button>
                     ))}
                   </div>
@@ -446,7 +508,7 @@ export function SettingsDialog({
                       disabled={busyAction !== null}
                       onClick={() => void handleClearCache()}
                     >
-                      キャッシュを削除
+                      <span className="vw-control-label">キャッシュを削除</span>
                     </button>
                   </div>
                 </div>
@@ -468,7 +530,7 @@ export function SettingsDialog({
                       onClick={() => void handleBackup()}
                     >
                       <DownloadIcon size={12} />
-                      <span>バックアップを書き出す</span>
+                      <span className="vw-control-label">バックアップを書き出す</span>
                     </button>
                   </div>
                   {lastBackup && (

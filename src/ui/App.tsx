@@ -621,7 +621,7 @@ export function App({ backend }: AppProps) {
             aria-label="操作エラーを閉じる"
             onClick={actions.dismissOperationError}
           >
-            閉じる
+            <span className="vw-control-label">閉じる</span>
           </button>
         </div>
       )}
@@ -638,7 +638,7 @@ export function App({ backend }: AppProps) {
             className="vw-btn"
             onClick={() => actions.openIngestedItem(isNarrow)}
           >
-            追加した記事を開く
+            <span className="vw-control-label">追加した記事を開く</span>
           </button>
           <button
             type="button"
@@ -646,7 +646,7 @@ export function App({ backend }: AppProps) {
             aria-label="取り込み通知を閉じる"
             onClick={actions.dismissIngestNotice}
           >
-            閉じる
+            <span className="vw-control-label">閉じる</span>
           </button>
         </div>
       )}

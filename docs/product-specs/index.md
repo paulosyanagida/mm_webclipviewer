@@ -9,7 +9,7 @@ Webclip Viewer（`mm_webclipviewer`）のプロダクト要件の正本索引。
 | ------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------- | ------------------- | ---------- | ---------- | ------------------------------------------------------------------------------------------------------------------ |
 | [01-retrospective-requirements.md](./01-retrospective-requirements.md)   | `mm_2.0_ui` v3.14.0 UI モックアップ（全 19 画面＋ゼロ状態）からの遡行要件（ADR-01/02・Phase 0.5 反映済み）          | **Approved (v1.0)** | v1.0       | 2026-12-15 | Product Owner 承認済み（根拠：[08-phase05-spike-report.md](../design-docs/08-phase05-spike-report.md)）            |
 | [02-additional-requirements.md](./02-additional-requirements.md)         | 追加要件（デュアル実行・ブラウザー互換・正本ストレージ・取り込み/隔離・Raindrop 同期・SLA・バックアップ・運用例外） | **Approved (v1.0)** | v1.0       | 2026-12-15 | Product Owner 承認済み（Linux VM 4 スパイク完了。Safari/実 Raindrop は Phase 4/5 実機スモーク `TD-06` として管理） |
-| [../design-docs/05-decisions-adr.md](../design-docs/05-decisions-adr.md) | プロダクトオーナー回答済みの 10 意思決定（ADR-01〜10）                                                              | **Approved (v1.0)** | v1.0       | 2026-12-14 | Product Owner 確定済み（変更時は新 ADR 追記）                                                                      |
+| [../design-docs/05-decisions-adr.md](../design-docs/05-decisions-adr.md) | プロダクトオーナー回答済みの 15 意思決定（ADR-01〜15）                                                              | **Approved (v1.0)** | v1.0       | 2026-12-14 | Product Owner 確定済み（変更時は新 ADR 追記）                                                                      |
 
 ## 要件メタデータ規約（全要件に必須付与）
 
@@ -19,7 +19,7 @@ Webclip Viewer（`mm_webclipviewer`）のプロダクト要件の正本索引。
 
 - `[Source]`：`paulosyanagida/mm_2.0_ui` v3.14.0（`docs/viewer-ux.md` / `scripts/viewer.{js,css}` / `tests/viewer.test.ts`）に明示されている要件
 - `[Derived]`：`mm_2.0_ui` の L0 デザイン原則（`docs/design-principles.md`）や DS ガイドライン・A11y 規約から導出した要件
-- `[New Decision]`：本プロジェクトの ADR-01〜10 または追加要件策定で新たに決定した要件（`mm_2.0_ui` v3.14.0 からの意図的変更を含む）
+- `[New Decision]`：本プロジェクトの ADR-01〜15 または追加要件策定で新たに決定した要件（`mm_2.0_ui` v3.14.0 からの意図的変更を含む）
 - `[Open]`：Phase 0.5 スパイク結果待ち、または未決の要件
 
 ### 優先度（MVP スコープ：ADR-10）

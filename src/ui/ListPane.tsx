@@ -502,7 +502,9 @@ export function ListPane({
           <div className="vw-row-body">
             <div className="vw-row-title">{it.title}</div>
             <div className="vw-row-sub">
-              <span className="vw-fmt-badge">{FORMAT_LABELS[it.format]}</span>
+              <span className="vw-fmt-badge">
+                <span className="vw-control-label">{FORMAT_LABELS[it.format]}</span>
+              </span>
               {it.host && (
                 <>
                   <span className="vw-row-host">{it.host}</span>
@@ -660,7 +662,7 @@ export function ListPane({
           <div className="vw-chips">
             {parsedChips.map((tok) => (
               <span key={tok} className="vw-chip">
-                <span>{tok}</span>
+                <span className="vw-control-label">{tok}</span>
                 <button
                   type="button"
                   className="vw-chip-x"
@@ -673,7 +675,7 @@ export function ListPane({
             ))}
             {parsedSearch.unknown.map((u) => (
               <span key={u} className="vw-chip is-warn" role="alert">
-                <span>未対応: {u}</span>
+                <span className="vw-control-label">未対応: {u}</span>
                 <button
                   type="button"
                   className="vw-chip-x"
@@ -723,7 +725,7 @@ export function ListPane({
                     }}
                   >
                     <span className="vw-menu-check">{sort === id && <CheckIcon size={11} />}</span>
-                    <span>{label}</span>
+                    <span className="vw-control-label">{label}</span>
                   </button>
                 ))}
               </div>
@@ -755,7 +757,7 @@ export function ListPane({
                   <span className={`vw-cb${filterFormats.length === 0 ? ' is-checked' : ''}`}>
                     {filterFormats.length === 0 && <CheckIcon size={10} />}
                   </span>
-                  <span>すべて</span>
+                  <span className="vw-control-label">すべて</span>
                 </button>
                 <hr className="vw-menu-sep" />
                 {ALL_FORMATS.map((fmt) => {
@@ -772,7 +774,7 @@ export function ListPane({
                       <span className={`vw-cb${checked ? ' is-checked' : ''}`}>
                         {checked && <CheckIcon size={10} />}
                       </span>
-                      <span>{FORMAT_LABELS[fmt]}</span>
+                      <span className="vw-control-label">{FORMAT_LABELS[fmt]}</span>
                     </button>
                   );
                 })}
@@ -805,7 +807,7 @@ export function ListPane({
                   <span className={`vw-cb${filterTags.length === 0 ? ' is-checked' : ''}`}>
                     {filterTags.length === 0 && <CheckIcon size={10} />}
                   </span>
-                  <span>すべて</span>
+                  <span className="vw-control-label">すべて</span>
                 </button>
                 <hr className="vw-menu-sep" />
                 {knownTags.map((tag) => {
@@ -822,7 +824,7 @@ export function ListPane({
                       <span className={`vw-cb${checked ? ' is-checked' : ''}`}>
                         {checked && <CheckIcon size={10} />}
                       </span>
-                      <span>#{tag}</span>
+                      <span className="vw-control-label">#{tag}</span>
                     </button>
                   );
                 })}
@@ -855,7 +857,7 @@ export function ListPane({
                   <span className={`vw-cb${filterColors.length === 0 ? ' is-checked' : ''}`}>
                     {filterColors.length === 0 && <CheckIcon size={10} />}
                   </span>
-                  <span>すべて</span>
+                  <span className="vw-control-label">すべて</span>
                 </button>
                 <hr className="vw-menu-sep" />
                 {MARKER_COLORS.map((color) => {
@@ -873,7 +875,7 @@ export function ListPane({
                         {checked && <CheckIcon size={10} />}
                       </span>
                       <span className={`vw-swatch sw-${color}`} aria-hidden="true" />
-                      <span>{COLOR_LABELS[color]}</span>
+                      <span className="vw-control-label">{COLOR_LABELS[color]}</span>
                     </button>
                   );
                 })}
@@ -929,7 +931,7 @@ export function ListPane({
                   onClick={() => onRestoreItems(checkedIds)}
                 >
                   <RestoreIcon size={12} />
-                  <span>復元</span>
+                  <span className="vw-control-label">復元</span>
                 </button>
                 <span className="vw-spacer" />
                 <button
@@ -938,7 +940,7 @@ export function ListPane({
                   onClick={() => onRequestPurgeItems(checkedIds)}
                 >
                   <TrashIcon size={12} />
-                  <span>完全削除</span>
+                  <span className="vw-control-label">完全削除</span>
                 </button>
               </>
             ) : (
@@ -950,7 +952,7 @@ export function ListPane({
                   title="選択した 2 件以上をバンドルに束ねる"
                   onClick={onBulkCreateBundle}
                 >
-                  束ねる
+                  <span className="vw-control-label">束ねる</span>
                 </button>
 
                 <div className="vw-menu-anchor">
@@ -961,7 +963,7 @@ export function ListPane({
                     aria-expanded={bulkMenu === 'tag'}
                     onClick={() => setBulkMenu((m) => (m === 'tag' ? null : 'tag'))}
                   >
-                    タグ
+                    <span className="vw-control-label">タグ</span>
                   </button>
                   {bulkMenu === 'tag' && (
                     <div className="vw-menu vw-bulk-menu" role="menu" aria-label="一括タグ追加">
@@ -975,7 +977,7 @@ export function ListPane({
                           onChange={(e) => setNewTagInput(e.target.value)}
                         />
                         <button type="submit" className="vw-btn">
-                          追加
+                          <span className="vw-control-label">追加</span>
                         </button>
                       </form>
                       {knownTags.length > 0 && <hr className="vw-menu-sep" />}
@@ -991,7 +993,7 @@ export function ListPane({
                           }}
                         >
                           <TagIcon size={11} />
-                          <span>#{tag}</span>
+                          <span className="vw-control-label">#{tag}</span>
                         </button>
                       ))}
                     </div>
@@ -1006,7 +1008,7 @@ export function ListPane({
                     aria-expanded={bulkMenu === 'move'}
                     onClick={() => setBulkMenu((m) => (m === 'move' ? null : 'move'))}
                   >
-                    移動
+                    <span className="vw-control-label">移動</span>
                   </button>
                   {bulkMenu === 'move' && (
                     <div className="vw-menu vw-bulk-menu" role="menu" aria-label="コレクション移動">
@@ -1023,7 +1025,7 @@ export function ListPane({
                           }}
                         >
                           <FolderIcon size={11} />
-                          <span>{col.name}</span>
+                          <span className="vw-control-label">{col.name}</span>
                         </button>
                       ))}
                     </div>
@@ -1031,7 +1033,7 @@ export function ListPane({
                 </div>
 
                 <button type="button" className="vw-bulk-btn" onClick={onBulkToggleRead}>
-                  既読
+                  <span className="vw-control-label">既読</span>
                 </button>
 
                 <span className="vw-spacer" />
@@ -1065,7 +1067,7 @@ export function ListPane({
           <div className="vw-empty" role="alert">
             <p>一覧の読み込みに失敗しました</p>
             <button type="button" className="vw-btn" onClick={onRetry}>
-              再試行
+              <span className="vw-control-label">再試行</span>
             </button>
           </div>
         ) : isLoading ? (
@@ -1093,7 +1095,7 @@ export function ListPane({
                 <p>該当なし</p>
                 {hasActiveFilter && (
                   <button type="button" className="vw-btn" onClick={onClearAllFilters}>
-                    条件を解除
+                    <span className="vw-control-label">条件を解除</span>
                   </button>
                 )}
               </>
