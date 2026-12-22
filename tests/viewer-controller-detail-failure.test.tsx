@@ -17,7 +17,7 @@ function backendWithOverrides(base: MemoryBackend, overrides: Partial<BackendPor
   }) as BackendPort;
 }
 
-describe('useViewerController detail failure safety (REQ-LIST-06)', () => {
+describe('useViewerController detail failure safety (REQ-LIST-06 / REQ-INGEST-05)', () => {
   it('clears stale per-item detail state when loading the newly selected item fails', async () => {
     window.localStorage.clear();
     const base = new MemoryBackend();
@@ -62,7 +62,7 @@ describe('useViewerController detail failure safety (REQ-LIST-06)', () => {
     expect(result.current.state.externalNoteConflict).toBeNull();
   });
 
-  it('clears bundle, conflict, and loaded detail state when refreshing the current item fails', async () => {
+  it('preserves same-item detail and conflict state when refreshing the current item fails', async () => {
     window.localStorage.clear();
     const base = new MemoryBackend();
     const firstItemId = 'wc-20261031-0142';
@@ -120,13 +120,19 @@ describe('useViewerController detail failure safety (REQ-LIST-06)', () => {
     await waitFor(() => {
       expect(result.current.state.detailErrorMessage).toBe('forced current-item note failure');
     });
-    expect(result.current.state.selectedItem).toBeNull();
-    expect(result.current.state.selectedMarkers).toEqual([]);
-    expect(result.current.state.selectedNote).toBe('');
-    expect(result.current.state.selectedNoteBaseHash).toBe(hashTextDeterministic(''));
-    expect(result.current.state.selectedLinks).toEqual({ outgoing: [], backlinks: [] });
-    expect(result.current.state.selectedOriginalHtml).toBeNull();
-    expect(result.current.state.activeBundleChildId).toBeNull();
-    expect(result.current.state.externalNoteConflict).toBeNull();
+    expect(result.current.state.selectedItem?.id).toBe(bundleItemId);
+    expect(result.current.state.selectedMarkers).toHaveLength(1);
+    expect(result.current.state.selectedNote).toBe('bundle stale note');
+    expect(result.current.state.selectedNoteBaseHash).toBe(
+      hashTextDeterministic('bundle stale note'),
+    );
+    expect(result.current.state.selectedLinks.outgoing).toHaveLength(1);
+    expect(result.current.state.selectedOriginalHtml).toContain('和文組版の行間と字間の基準');
+    expect(result.current.state.activeBundleChildId).not.toBeNull();
+    expect(result.current.state.externalNoteConflict).toEqual({
+      itemId: bundleItemId,
+      externalNote: 'externally changed bundle note',
+      viewerDraft: 'viewer draft',
+    });
   });
 });

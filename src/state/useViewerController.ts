@@ -384,6 +384,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const selectedIdRef = useRef<string | null>(null);
   const selectedNoteBaseHashRef = useRef<string>(hashTextDeterministic(''));
+  const loadedDetailItemIdRef = useRef<string | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const lastCheckedIdRef = useRef<string | null>(null);
 
@@ -555,6 +556,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
         }
         const noteHash = hashTextDeterministic(note);
         selectedNoteBaseHashRef.current = noteHash;
+        loadedDetailItemIdRef.current = itemId;
         setSelectedItem(item);
         setDetailErrorMessage(null);
         setSelectedMarkers(mks);
@@ -572,16 +574,18 @@ export function useViewerController(injectedBackend?: BackendPort): {
         }
       } catch (err) {
         if (selectedIdRef.current !== itemId) return;
-        const emptyHash = hashTextDeterministic('');
-        selectedNoteBaseHashRef.current = emptyHash;
-        setSelectedItem(null);
-        setSelectedMarkers([]);
-        setSelectedNote('');
-        setSelectedNoteBaseHash(emptyHash);
-        setExternalNoteConflict(null);
-        setSelectedLinks({ outgoing: [], backlinks: [] });
-        setSelectedOriginalHtml(null);
-        setActiveBundleChildId(null);
+        if (loadedDetailItemIdRef.current !== itemId) {
+          const emptyHash = hashTextDeterministic('');
+          selectedNoteBaseHashRef.current = emptyHash;
+          setSelectedItem(null);
+          setSelectedMarkers([]);
+          setSelectedNote('');
+          setSelectedNoteBaseHash(emptyHash);
+          setExternalNoteConflict(null);
+          setSelectedLinks({ outgoing: [], backlinks: [] });
+          setSelectedOriginalHtml(null);
+          setActiveBundleChildId(null);
+        }
         setDetailErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },
@@ -592,6 +596,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     if (!backend || !selectedId) {
       const emptyHash = hashTextDeterministic('');
       selectedNoteBaseHashRef.current = emptyHash;
+      loadedDetailItemIdRef.current = null;
       setSelectedItem(null);
       setDetailErrorMessage(null);
       setSelectedMarkers([]);
@@ -604,6 +609,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setFocusedMarkerId(null);
       return;
     }
+    loadedDetailItemIdRef.current = null;
     setSelectedItem(null);
     setDetailErrorMessage(null);
     setFocusedMarkerId(null);
