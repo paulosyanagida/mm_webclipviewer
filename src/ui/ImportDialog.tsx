@@ -218,7 +218,7 @@ export function ImportDialog({
     setErrorMsg(null);
     try {
       const originalFileBytes =
-        mode === 'file' && sourceFile && !effectiveLinkOnly
+        mode === 'file' && sourceFile && !effectiveLinkOnly && runtime !== 'singlehtml-memory'
           ? new Uint8Array(await sourceFile.arrayBuffer())
           : undefined;
       const result = await onIngestClip(buildInput(policy, originalFileBytes));
