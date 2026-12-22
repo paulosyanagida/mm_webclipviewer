@@ -119,9 +119,11 @@ export function SettingsDialog({
     }
 
     const input = e.currentTarget;
+    const nativeEvent = e.nativeEvent;
     const valueAtOperation = input.value;
     const inputVersionAtOperation = editorInputVersionRef.current;
     window.requestAnimationFrame(() => {
+      if (nativeEvent.defaultPrevented) return;
       if (!input.isConnected) return;
       if (document.activeElement !== input) return;
       if (editorCompositionRef.current) return;
@@ -305,6 +307,7 @@ export function SettingsDialog({
                           editorCompositionRef.current = false;
                         }}
                         onBlur={() => {
+                          editorInputVersionRef.current += 1;
                           editorCompositionRef.current = false;
                           void handleSaveEditorCmd();
                         }}
