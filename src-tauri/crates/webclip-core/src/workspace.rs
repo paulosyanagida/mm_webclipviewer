@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1236,8 +1237,24 @@ impl LibraryWorkspace {
     fn write_bytes_verified(&self, path: &Path, bytes: &[u8]) -> CoreResult<()> {
         self.ensure_no_symlinked_workspace_path(path)?;
         write_bytes_atomic(path, bytes)?;
-        let written = fs::read(path)?;
-        if written != bytes {
+        let mut file = fs::File::open(path)?;
+        let mut buf = [0_u8; 64 * 1024];
+        let mut offset = 0_usize;
+        loop {
+            let read_len = file.read(&mut buf)?;
+            if read_len == 0 {
+                break;
+            }
+            let end = offset + read_len;
+            if end > bytes.len() || buf[..read_len] != bytes[offset..end] {
+                return Err(CoreError::InvalidInput(format!(
+                    "write verification failed for {}",
+                    path.display()
+                )));
+            }
+            offset = end;
+        }
+        if offset != bytes.len() {
             return Err(CoreError::InvalidInput(format!(
                 "write verification failed for {}",
                 path.display()
