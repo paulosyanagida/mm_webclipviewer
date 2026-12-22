@@ -65,15 +65,25 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
+fn percent_hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(val) = u8::from_str_radix(hex, 16) {
-                out.push(val);
+            let high = percent_hex_value(bytes[i + 1]);
+            let low = percent_hex_value(bytes[i + 2]);
+            if let (Some(high), Some(low)) = (high, low) {
+                out.push((high << 4) | low);
                 i += 3;
                 continue;
             }
@@ -805,6 +815,17 @@ mod tests {
             parsed[0].note.as_deref(),
             Some("設定例:\n\n    ---\n\n> 仕様書からの補足")
         );
+    }
+
+    #[test]
+    fn percent_decode_does_not_panic_when_percent_is_followed_by_non_ascii() {
+        assert_eq!(percent_decode("%日本語"), "%日本語");
+        assert_eq!(percent_decode("%E3%81%82"), "あ");
+
+        let markdown = "# Review_quotation\n\n> 引用\n<!-- wc:id=quote1 color=blue order=10 anchor=%日本語 created=2026-12-15 manual=1 -->\n";
+        let parsed = parse_quotation_markdown("wc-1", markdown);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].anchor, "%日本語");
     }
 
     #[cfg(unix)]

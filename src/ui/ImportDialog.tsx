@@ -176,6 +176,10 @@ export function ImportDialog({
       .map((t) => t.trim().replace(/^#/, ''))
       .filter(Boolean);
 
+  const exceedsImportSizeLimit =
+    mode === 'file' && checkImportSizeWarning(fileSizeBytes, maxImportSizeMb).exceedsLimit;
+  const effectiveLinkOnly = linkOnly || exceedsImportSizeLimit;
+
   const buildInput = (
     duplicatePolicy: DuplicatePolicy,
     originalFileBytes?: Uint8Array,
@@ -190,13 +194,13 @@ export function ImportDialog({
       collection,
       tags: parseTags(),
       body: body.trim(),
-      ...(originalHtml && !linkOnly ? { originalHtml } : {}),
+      ...(originalHtml && !effectiveLinkOnly ? { originalHtml } : {}),
       ...(originalFileBytes ? { originalFileBytes } : {}),
       excerpt: buildExcerpt(body.trim() || resolvedTitle),
       ...(fileSizeBytes > 0 ? { sizeBytes: fileSizeBytes } : {}),
       ...(fileName ? { fileName } : {}),
-      linkOnly,
-      ...(linkOnly && failureReason.trim() ? { failureReason: failureReason.trim() } : {}),
+      linkOnly: effectiveLinkOnly,
+      ...(effectiveLinkOnly && failureReason.trim() ? { failureReason: failureReason.trim() } : {}),
       duplicatePolicy,
     };
   };
@@ -214,7 +218,7 @@ export function ImportDialog({
     setErrorMsg(null);
     try {
       const originalFileBytes =
-        mode === 'file' && sourceFile && !linkOnly
+        mode === 'file' && sourceFile && !effectiveLinkOnly
           ? new Uint8Array(await sourceFile.arrayBuffer())
           : undefined;
       const result = await onIngestClip(buildInput(policy, originalFileBytes));
@@ -444,13 +448,14 @@ export function ImportDialog({
             <label className="vw-check-row">
               <input
                 type="checkbox"
-                checked={linkOnly}
+                checked={effectiveLinkOnly}
+                disabled={exceedsImportSizeLimit}
                 onChange={(e) => setLinkOnly(e.target.checked)}
               />
               <span>リンクのみ保存（認証壁・403・サイズ超過時の安全退避）</span>
             </label>
 
-            {linkOnly && (
+            {effectiveLinkOnly && (
               <div className="vw-form-field">
                 <label className="vw-info-field-label" htmlFor="vw-import-reason">
                   退避理由（任意）

@@ -572,6 +572,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
         }
       } catch (err) {
         if (selectedIdRef.current !== itemId) return;
+        const emptyHash = hashTextDeterministic('');
+        selectedNoteBaseHashRef.current = emptyHash;
+        setSelectedItem(null);
+        setSelectedMarkers([]);
+        setSelectedNote('');
+        setSelectedNoteBaseHash(emptyHash);
+        setExternalNoteConflict(null);
+        setSelectedLinks({ outgoing: [], backlinks: [] });
+        setSelectedOriginalHtml(null);
+        setActiveBundleChildId(null);
         setDetailErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },

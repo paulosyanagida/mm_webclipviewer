@@ -266,10 +266,13 @@ impl LibraryWorkspace {
         let Some(note_path) = self.resolve_note_path(&item)? else {
             return Ok(String::new());
         };
-        if !note_path.exists() {
+        if !self.is_safe_workspace_regular_file(&note_path) {
             return Ok(String::new());
         }
-        let raw = fs::read_to_string(&note_path)?;
+        let bytes = fs::read(&note_path)?;
+        let Ok(raw) = String::from_utf8(bytes) else {
+            return Ok(String::new());
+        };
         Ok(strip_note_disk_header(&raw))
     }
 
@@ -514,9 +517,19 @@ impl LibraryWorkspace {
         }
         let mut records = self.read_catalog_records()?;
         if let Some(pos) = records.iter().position(|r| r.id == bundle_id) {
+            let existing_by_id: HashMap<String, CatalogBundleChild> = records[pos]
+                .children
+                .iter()
+                .map(|child| (child.id.clone(), child.clone()))
+                .collect();
             records[pos].children = updated
                 .iter()
-                .map(Self::catalog_child_from_bundle_child)
+                .map(|child| {
+                    existing_by_id
+                        .get(&child.id)
+                        .cloned()
+                        .unwrap_or_else(|| Self::catalog_child_from_bundle_child(child))
+                })
                 .collect();
             self.write_catalog_records(&records)?;
         }
@@ -804,7 +817,7 @@ impl LibraryWorkspace {
             }
 
             if let Ok(journal_path) = self.promotion_journal_path(&item.id)
-                && journal_path.exists()
+                && self.is_safe_workspace_regular_file(&journal_path)
             {
                 let mut target_cleanup_complete = false;
                 if let Ok(raw) = fs::read_to_string(&journal_path)
@@ -3894,6 +3907,94 @@ mod tests {
     }
 
     #[test]
+    fn reorder_bundle_children_preserves_catalog_child_timestamps() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Timed Child A",
+                    "https://example.test/timed-child-a",
+                    Some("child a body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:34Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Timed Child B",
+                    "https://example.test/timed-child-b",
+                    Some("child b body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:01:35Z",
+            )
+            .expect("ingest second")
+            .item;
+        let bundle = ws
+            .create_bundle(
+                &[first.id.clone(), second.id.clone()],
+                Some("Timed Bundle"),
+                "2026-12-15T10:03:00Z",
+            )
+            .expect("create bundle")
+            .expect("bundle");
+
+        let catalog_path = dir.path().join("catalog.jsonl");
+        let mut records = read_catalog_jsonl(&catalog_path).expect("read catalog");
+        let bundle_pos = records
+            .iter()
+            .position(|record| record.id == bundle.id)
+            .expect("bundle catalog record");
+        let exact_times = [
+            ("2026-12-15T09:58:12Z", "2026-12-15T10:11:22Z"),
+            ("2026-12-15T09:59:34Z", "2026-12-15T10:12:23Z"),
+        ];
+        for (child, (saved_at, updated_at)) in records[bundle_pos]
+            .children
+            .iter_mut()
+            .zip(exact_times.iter())
+        {
+            child.saved_at = (*saved_at).into();
+            child.updated_at = (*updated_at).into();
+        }
+        let original_children = records[bundle_pos].children.clone();
+        write_catalog_jsonl_atomic(&catalog_path, &records).expect("write exact-time catalog");
+
+        let children = ws.get_bundle_children(&bundle.id).expect("children");
+        let reversed_ids = vec![children[1].id.clone(), children[0].id.clone()];
+        ws.reorder_bundle_children(&bundle.id, &reversed_ids)
+            .expect("reorder children");
+
+        let after = read_catalog_jsonl(&catalog_path).expect("read catalog after reorder");
+        let reordered = after
+            .iter()
+            .find(|record| record.id == bundle.id)
+            .expect("bundle catalog record");
+        assert_eq!(reordered.children[0].id, reversed_ids[0]);
+        assert_eq!(reordered.children[1].id, reversed_ids[1]);
+        for child in &reordered.children {
+            let original = original_children
+                .iter()
+                .find(|candidate| candidate.id == child.id)
+                .expect("matching original child");
+            assert_eq!(
+                child.saved_at, original.saved_at,
+                "saved_at must not be truncated"
+            );
+            assert_eq!(
+                child.updated_at, original.updated_at,
+                "updated_at must not be truncated"
+            );
+        }
+    }
+
+    #[test]
     fn handles_phase3_links_url_edit_ingest_duplicates_external_conflict_settings_and_backup_in_tempdir()
      {
         let dir = tempdir().expect("tempdir");
@@ -6424,6 +6525,101 @@ mod tests {
     }
 
     #[test]
+    fn invalid_utf8_active_note_does_not_block_workspace_open() {
+        let dir = tempdir().expect("tempdir");
+        let (item_id, note_path) = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let item = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Invalid Active Note",
+                        "https://example.test/invalid-active-note",
+                        Some("active note item body"),
+                        false,
+                        DuplicatePolicy::CreateNew,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("ingest item")
+                .item;
+            let stem = item.file_stem.clone().expect("file stem");
+            let note_path = dir.path().join(&item.path).join(format!("{stem}_note.md"));
+            write_text_atomic(
+                &note_path,
+                "# Invalid Active Note_note\n\nvalid before corruption\n",
+            )
+            .expect("write initial note");
+            (item.id, note_path)
+        };
+        fs::write(&note_path, [0xff, 0xfe, b'b', b'a', b'd', 0x80])
+            .expect("corrupt active note bytes");
+
+        let reopened = LibraryWorkspace::open(dir.path())
+            .expect("one invalid utf8 active note must not block workspace open");
+        assert_eq!(
+            reopened
+                .get_note(&item_id)
+                .expect("read invalid note safely"),
+            "",
+            "invalid utf8 note bytes are treated as unavailable rather than blocking startup"
+        );
+        assert!(
+            !fs::read(&note_path)
+                .expect("invalid note bytes remain on disk")
+                .is_empty(),
+            "the invalid file is not deleted or rewritten implicitly"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_active_note_is_not_read_from_outside_workspace() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside tempdir");
+        let (item_id, note_path) = {
+            let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+            let item = ws
+                .ingest_clip(
+                    &ingest_html_input(
+                        "Symlinked Active Note",
+                        "https://example.test/symlinked-active-note",
+                        Some("symlink note item body"),
+                        false,
+                        DuplicatePolicy::CreateNew,
+                    ),
+                    "2026-12-15T10:00:00Z",
+                )
+                .expect("ingest item")
+                .item;
+            let stem = item.file_stem.clone().expect("file stem");
+            (
+                item.id,
+                dir.path().join(&item.path).join(format!("{stem}_note.md")),
+            )
+        };
+        let outside_note = outside.path().join("outside-note.md");
+        fs::write(&outside_note, "outside workspace secret").expect("write outside note");
+        if note_path.exists() {
+            fs::remove_file(&note_path).expect("remove seed note");
+        }
+        std::os::unix::fs::symlink(&outside_note, &note_path).expect("symlink active note outside");
+
+        let reopened = LibraryWorkspace::open(dir.path())
+            .expect("symlinked note must not block workspace open");
+        assert_eq!(
+            reopened
+                .get_note(&item_id)
+                .expect("read symlinked note safely"),
+            "",
+            "a symlinked active note must not expose workspace-external content"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_note).expect("outside note remains"),
+            "outside workspace secret"
+        );
+    }
+
+    #[test]
     fn imported_rescue_suffixes_reserve_original_ids_used_later_in_same_file() {
         let dir = tempdir().expect("tempdir");
         let ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
@@ -7576,6 +7772,69 @@ mod tests {
         assert!(
             journal_path.exists(),
             "a dangling parent symlink is not proof that the interrupted target is gone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_does_not_read_or_remove_journal_through_symlinked_parent() {
+        let dir = tempdir().expect("tempdir");
+        let outside = tempdir().expect("outside journal dir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Symlinked Purge Journal",
+                    "https://example.test/symlinked-purge-journal",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item_id = created.item.id.clone();
+        let stem = created
+            .item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+        let target_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
+        let journal = LinkOnlyPromotionJournal {
+            schema: 1,
+            item_id: item_id.clone(),
+            target_path: target_rel.clone(),
+            file_stem: stem.clone(),
+            note_target: format!("{target_rel}{stem}_note.md"),
+            quotation_target: format!("{target_rel}{stem}_quotation.md"),
+            legacy_note_paths: Vec::new(),
+            legacy_quotation_paths: Vec::new(),
+            status: "files-verified".into(),
+            created_at: "2026-12-15T10:01:00Z".into(),
+            updated_at: "2026-12-15T10:01:00Z".into(),
+        };
+
+        let migrations_root = dir.path().join(".webclip-migrations");
+        fs::create_dir_all(&migrations_root).expect("mkdir migrations root");
+        let symlinked_journal_dir = migrations_root.join("link-only-promotion");
+        if symlinked_journal_dir.exists() {
+            fs::remove_dir_all(&symlinked_journal_dir).expect("clear normal journal dir");
+        }
+        std::os::unix::fs::symlink(outside.path(), &symlinked_journal_dir)
+            .expect("symlink journal dir outside workspace");
+        let outside_journal_path = outside.path().join(format!("{item_id}.json"));
+        fs::write(
+            &outside_journal_path,
+            serde_json::to_string_pretty(&journal).expect("serialize journal"),
+        )
+        .expect("write outside journal");
+
+        ws.purge_items(std::slice::from_ref(&item_id))
+            .expect("purge item with symlinked journal parent");
+        assert!(
+            outside_journal_path.exists(),
+            "purge must not read or delete a journal through a symlinked workspace parent"
         );
     }
 
