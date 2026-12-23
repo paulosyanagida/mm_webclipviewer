@@ -243,7 +243,9 @@ function findCloseTagEnd(input: string, start: number, nameLower: string): numbe
     }
     if (
       i + 1 < len &&
-      (isAsciiAlphaCode(input.charCodeAt(i + 1)) || input.charCodeAt(i + 1) === 95)
+      (isAsciiAlphaCode(input.charCodeAt(i + 1)) ||
+        input.charCodeAt(i + 1) === 95 ||
+        input.charCodeAt(i + 1) >= 0x80)
     ) {
       const tag = scanStartTag(input, i);
       if (tag) {
@@ -310,7 +312,8 @@ function scanSvg(input: string): { output: string; dangers: number } {
       i + 1 < len &&
       (isAsciiAlphaCode(input.charCodeAt(i + 1)) ||
         input.charCodeAt(i + 1) === 95 ||
-        input.charCodeAt(i + 1) === 58)
+        input.charCodeAt(i + 1) === 58 ||
+        input.charCodeAt(i + 1) >= 0x80)
     ) {
       const tag = scanStartTag(input, i);
       if (tag === null) {

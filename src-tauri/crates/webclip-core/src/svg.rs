@@ -214,9 +214,14 @@ fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usi
             i = end;
             continue;
         }
-        // Any other markup inside the dropped element is skipped verbatim.
+        // Any other markup inside the dropped element is skipped verbatim. Non-ASCII
+        // bytes are valid XML name starts, so they must enter the tag scan as well —
+        // otherwise a quoted close-tag string inside a unicode-named element could be
+        // mistaken for the real close of the dropped element (Slice 1B human review).
         if rest.len() >= 2
-            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            && (bytes[i + 1].is_ascii_alphabetic()
+                || bytes[i + 1] == b'_'
+                || !bytes[i + 1].is_ascii())
             && let Some(tag) = scan_start_tag(input, i)
         {
             i = tag.end;
@@ -283,7 +288,10 @@ fn scan_svg(input: &str) -> ScanOut {
         }
         if bytes[i] == b'<'
             && rest.len() >= 2
-            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' || bytes[i + 1] == b':')
+            && (bytes[i + 1].is_ascii_alphabetic()
+                || bytes[i + 1] == b'_'
+                || bytes[i + 1] == b':'
+                || !bytes[i + 1].is_ascii())
         {
             match scan_start_tag(input, i) {
                 Some(tag) => {

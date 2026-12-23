@@ -323,3 +323,71 @@ fn scanner_handles_unicode_attribute_names_and_namespaced_script() {
         "benign content stays: {out}"
     );
 }
+
+/// The shared TS/Rust parity fixture pins byte-identical sanitizer output: the frontend
+/// pre-sanitizes for display while Rust re-verifies before persist, so any divergence
+/// either leaks active content into originals or rejects valid saves (REQ-INGEST-04).
+#[test]
+fn sanitizer_matches_shared_parity_fixture() {
+    #[derive(serde::Deserialize)]
+    struct Vector {
+        name: String,
+        input: String,
+        expected: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        vectors: Vec<Vector>,
+    }
+    let raw = include_str!("../../../../tests/fixtures/svg-sanitizer-parity.json");
+    let fixture: Fixture = serde_json::from_str(raw).expect("parse svg-sanitizer-parity.json");
+    assert!(
+        fixture.vectors.len() >= 15,
+        "fixture coverage must not shrink"
+    );
+    for vector in &fixture.vectors {
+        let out = webclip_core::svg::strip_svg_active_content(&vector.input);
+        assert_eq!(
+            out, vector.expected,
+            "parity vector '{}' diverged\ninput:    {}\nexpected: {}\nactual:   {}",
+            vector.name, vector.input, vector.expected, out
+        );
+    }
+}
+
+/// Expired staged tokens must never be persisted: `ingest_clip` sweeps expiry before
+/// looking the token up, so an expired transfer fails instead of saving stale bytes.
+#[test]
+fn ingest_rejects_expired_staged_asset_without_writes() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    let payload: Vec<u8> = vec![7u8; 48];
+    let token = ws.begin_ingest_asset(payload.len() as u64).expect("begin");
+    ws.append_ingest_asset_chunk(&token, &payload)
+        .expect("append");
+
+    // Expire every staged asset, then attempt the save: the sweep inside ingest_clip must
+    // reject the token instead of persisting it.
+    ws.set_ingest_staging_ttl_seconds(0);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+
+    let mut input = svg_input("file:///local/expired.pdf", DuplicatePolicy::Detect);
+    input.format = ClipFormat::Pdf;
+    input.file_name = Some("expired.pdf".into());
+    input.asset_token = Some(token);
+    input.size_bytes = Some(payload.len() as u64);
+
+    let err = ws
+        .ingest_clip(&input, "2026-12-15T10:06:00Z")
+        .expect_err("expired staged asset must not be ingested");
+    assert!(
+        err.to_string().contains("staged ingest asset"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !dir.path().join("clips").exists()
+            || std::fs::read_dir(dir.path().join("clips")).map_or(true, |mut d| d.next().is_none()),
+        "no clip payload may be written for an expired token"
+    );
+}

@@ -2739,6 +2739,10 @@ impl LibraryWorkspace {
         input: &IngestClipInput,
         now_iso: &str,
     ) -> CoreResult<IngestClipResult> {
+        // Expired staged assets must never be persisted: sweep before the token lookup so
+        // a transfer whose TTL has lapsed is rejected rather than saved as-is (Slice 1B
+        // human review).
+        self.sweep_expired_ingest_assets()?;
         // Slice 1B: staged assets are looked up without consuming; the token is consumed
         // only when the original bytes are actually persisted (never on duplicate detection
         // or failure), so retries do not require re-transfer.
