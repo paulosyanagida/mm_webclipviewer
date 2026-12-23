@@ -320,3 +320,58 @@ fn staging_dir_and_spool_use_owner_only_permissions() {
         "spool file must be owner-only, got {file_mode:o}"
     );
 }
+
+/// Slice 1B review round 2: updating an existing clip with a different-bytes same-name
+/// original must atomically replace the old payload, not fail on the hard-link collision.
+#[test]
+fn update_replaces_existing_original_with_new_bytes() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    let v1: Vec<u8> = vec![1u8; 64];
+    let token1 = ws.begin_ingest_asset(v1.len() as u64).expect("begin v1");
+    ws.append_ingest_asset_chunk(&token1, &v1)
+        .expect("append v1");
+    let input_v1 = IngestClipInput {
+        title: "report".into(),
+        url: "file:///local/report.pdf".into(),
+        format: ClipFormat::Pdf,
+        collection: None,
+        tags: None,
+        body: Some("v1 body".into()),
+        original_html: None,
+        excerpt: None,
+        size_bytes: Some(v1.len() as u64),
+        file_name: Some("report.pdf".into()),
+        asset_token: Some(token1),
+        link_only: Some(false),
+        failure_reason: None,
+        duplicate_policy: DuplicatePolicy::Detect,
+    };
+    let created = ws
+        .ingest_clip(&input_v1, "2026-12-15T10:00:00Z")
+        .expect("create v1");
+    assert_eq!(created.status, "created");
+
+    let v2: Vec<u8> = vec![2u8; 96];
+    let token2 = ws.begin_ingest_asset(v2.len() as u64).expect("begin v2");
+    ws.append_ingest_asset_chunk(&token2, &v2)
+        .expect("append v2");
+    let input_v2 = IngestClipInput {
+        asset_token: Some(token2),
+        body: Some("v2 body".into()),
+        size_bytes: Some(v2.len() as u64),
+        duplicate_policy: DuplicatePolicy::Update,
+        ..input_v1.clone()
+    };
+    let updated = ws
+        .ingest_clip(&input_v2, "2026-12-15T10:05:00Z")
+        .expect("update with different bytes must succeed");
+    assert_eq!(updated.status, "updated");
+    let stored = std::fs::read(dir.path().join(&updated.item.path).join("original.pdf"))
+        .expect("read original.pdf");
+    assert_eq!(
+        stored, v2,
+        "original must be atomically replaced with v2 bytes"
+    );
+}

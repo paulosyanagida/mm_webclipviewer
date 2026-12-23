@@ -262,3 +262,64 @@ fn real_active_content_is_removed_while_inert_text_stays() {
         "javascript href must go: {stored}"
     );
 }
+
+#[test]
+fn bom_prefixed_html_ingest_keeps_original_bytes() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    // File.text() strips a leading UTF-8 BOM for display, but the stored original must
+    // stay byte-exact — and the two writes target the same original.html path.
+    let bom_html: Vec<u8> = [
+        vec![0xef, 0xbb, 0xbf],
+        b"<html><body><p>bom document</p></body></html>".to_vec(),
+    ]
+    .concat();
+    let display_html = "<html><body><p>bom document</p></body></html>";
+    let mut input = svg_input("file:///local/report.html", DuplicatePolicy::Detect);
+    input.format = ClipFormat::Html;
+    input.file_name = Some("report.html".into());
+    input.original_html = Some(display_html.into());
+    input.body = Some("bom document".into());
+    input.asset_token = Some(stage_bytes(&mut ws, &bom_html));
+    input.size_bytes = Some(bom_html.len() as u64);
+
+    let result = ws
+        .ingest_clip(&input, "2026-12-15T10:04:00Z")
+        .expect("bom html ingest must succeed");
+    assert_eq!(result.status, "created");
+    let stored = std::fs::read(dir.path().join(&result.item.path).join("original.html"))
+        .expect("read original.html");
+    assert_eq!(
+        stored, bom_html,
+        "original html must keep the exact original bytes"
+    );
+}
+
+#[test]
+fn scanner_handles_unicode_attribute_names_and_namespaced_script() {
+    // Valid XML attribute names containing non-ASCII characters must not break the tag
+    // scan; the script element is still removed instead of leaking into the original.
+    let unicode_attr = "<svg xmlns=\"http://www.w3.org/2000/svg\"><script data-\u{65e5}\u{672c}\u{8a9e}=\"x\">alert(1)</script><text>ok</text></svg>";
+    let out = webclip_core::svg::strip_svg_active_content(unicode_attr);
+    assert!(
+        !out.contains("alert(1)"),
+        "script with unicode attr must go: {out}"
+    );
+    assert!(
+        out.contains("<text>ok</text>"),
+        "benign content stays: {out}"
+    );
+
+    // Namespace-prefixed script in the SVG namespace is still a script element.
+    let ns = "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:x=\"http://www.w3.org/2000/svg\"><x:script>alert(2)</x:script><text>fine</text></svg>";
+    let out = webclip_core::svg::strip_svg_active_content(ns);
+    assert!(
+        !out.contains("alert(2)"),
+        "namespaced script must go: {out}"
+    );
+    assert!(
+        out.contains("<text>fine</text>"),
+        "benign content stays: {out}"
+    );
+}

@@ -2638,10 +2638,13 @@ impl LibraryWorkspace {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(err) => return Err(err.into()),
         };
-        let verify_target = |ws_target: &Path| -> CoreResult<bool> {
-            match Self::hash_file_streaming(ws_target) {
+        let verify_path = |ws_path: &Path| -> CoreResult<bool> {
+            match Self::hash_file_streaming(ws_path) {
                 Ok((hash, len)) => Ok(hash == meta.hash && len == meta.received),
-                Err(_) => Ok(false),
+                Err(crate::CoreError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(false)
+                }
+                Err(err) => Err(err),
             }
         };
         if !spool_present {
@@ -2651,37 +2654,47 @@ impl LibraryWorkspace {
                 "staged ingest asset spool is missing for token (incomplete transfer or already consumed)".into(),
             ));
         }
+        // Idempotent retry fast path: an earlier attempt already placed the same payload.
+        if verify_path(target)? {
+            return Ok(());
+        }
         // Durability (REQ-DATA-03): flush the spool contents to stable storage before
-        // linking it into place so a power loss after a success report cannot lose data.
+        // publishing them so a power loss after a success report cannot lose data.
         fs::File::open(&spool_path)?.sync_all()?;
-        // Place the payload by hard-linking the spool into the clip directory: zero-copy
-        // like rename, but the spool stays intact until the whole ingest commits, so a
-        // retry after a late failure never needs the bytes re-transferred (Slice 1B review).
-        // Filesystems without hard-link support fall back to a verified stream copy.
-        match fs::hard_link(&spool_path, target) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                // Idempotent retry: an earlier attempt already placed the same payload.
-                if !verify_target(target)? {
-                    return Err(CoreError::InvalidInput(format!(
-                        "persisted payload at {} does not match the staged asset",
-                        target.display()
-                    )));
+        // Prepare the payload next to the target, verify and sync it, then atomically
+        // replace the target — a legitimate update may carry different bytes for the same
+        // original file name, and a partial copy must never sit at the final path
+        // (Slice 1B review round 2).
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let temp_path = parent.join(format!(".ingest-publish-{token}"));
+        if temp_path.exists() {
+            // Stale residue of an interrupted earlier attempt with the same token.
+            fs::remove_file(&temp_path)?;
+        }
+        let publish_result = (|| -> CoreResult<()> {
+            match fs::hard_link(&spool_path, &temp_path) {
+                Ok(()) => {}
+                Err(_) => {
+                    // Filesystems without hard-link support: verified streaming copy.
+                    fs::copy(&spool_path, &temp_path)?;
                 }
-                return Ok(());
             }
-            Err(_) => {
-                fs::copy(&spool_path, target)?;
+            if !verify_path(&temp_path)? {
+                return Err(CoreError::InvalidInput(format!(
+                    "write verification failed for {}",
+                    target.display()
+                )));
             }
+            fs::File::open(&temp_path)?.sync_all()?;
+            fs::rename(&temp_path, target)?;
+            Ok(())
+        })();
+        if publish_result.is_err() {
+            // Only the private temp file is cleaned up; any previously verified original
+            // and the retry-capable spool stay untouched.
+            let _ = fs::remove_file(&temp_path);
         }
-        if !verify_target(target)? {
-            let _ = fs::remove_file(target);
-            return Err(CoreError::InvalidInput(format!(
-                "write verification failed for {}",
-                target.display()
-            )));
-        }
-        Ok(())
+        publish_result
     }
 
     /// Releases a staging entry after the ingest that persisted it has fully committed.
@@ -2853,8 +2866,12 @@ impl LibraryWorkspace {
                                 body.as_bytes(),
                             )?;
                         }
+                        let asset_covers_html_target = staged_token.is_some()
+                            && item_dir.join(original_file_name(input))
+                                == item_dir.join("original.html");
                         if let Some(ref html) = input.original_html
                             && !html.is_empty()
+                            && !asset_covers_html_target
                         {
                             let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
                             self.write_bytes_verified(
@@ -2991,8 +3008,11 @@ impl LibraryWorkspace {
             if !body.is_empty() {
                 self.write_bytes_verified(&item_dir.join("article.md"), body.as_bytes())?;
             }
+            let asset_covers_html_target = staged_token.is_some()
+                && item_dir.join(original_file_name(input)) == item_dir.join("original.html");
             if let Some(ref html) = input.original_html
                 && !html.is_empty()
+                && !asset_covers_html_target
             {
                 let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
                 self.write_bytes_verified(&item_dir.join("original.html"), html_out.as_bytes())?;

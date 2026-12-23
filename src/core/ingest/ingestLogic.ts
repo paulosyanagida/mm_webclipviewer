@@ -99,6 +99,9 @@ function isAsciiWsCode(code: number): boolean {
 }
 
 function isNameCharCode(code: number): boolean {
+  // XML Names may contain non-ASCII letters; every structural character the scanner cares
+  // about is ASCII, so treating all non-ASCII code units as name characters keeps the tag
+  // scan aligned with what an XML parser accepts (mirrors the Rust scanner).
   return (
     (code >= 48 && code <= 57) ||
     (code >= 65 && code <= 90) ||
@@ -106,7 +109,8 @@ function isNameCharCode(code: number): boolean {
     code === 45 ||
     code === 95 ||
     code === 58 ||
-    code === 46
+    code === 46 ||
+    code >= 0x80
   );
 }
 
@@ -252,6 +256,19 @@ function findCloseTagEnd(input: string, start: number, nameLower: string): numbe
   return null;
 }
 
+/**
+ * True for script/foreignObject element names, including namespace-prefixed forms like
+ * `x:script` — a prefix bound to the SVG namespace still executes (mirrors the Rust scanner).
+ */
+function isActiveElementName(nameLower: string): boolean {
+  return (
+    nameLower === 'script' ||
+    nameLower.endsWith(':script') ||
+    nameLower === 'foreignobject' ||
+    nameLower.endsWith(':foreignobject')
+  );
+}
+
 function scanSvg(input: string): { output: string; dangers: number } {
   const len = input.length;
   let out = '';
@@ -301,7 +318,7 @@ function scanSvg(input: string): { output: string; dangers: number } {
         i += 1;
         continue;
       }
-      const isActiveElement = tag.nameLower === 'script' || tag.nameLower === 'foreignobject';
+      const isActiveElement = isActiveElementName(tag.nameLower);
       if (isActiveElement) {
         dangers += 1;
         if (tag.selfClosing) {

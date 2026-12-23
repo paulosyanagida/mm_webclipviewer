@@ -17,7 +17,10 @@ fn is_ascii_ws(c: char) -> bool {
 }
 
 fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.'
+    // XML Names may contain non-ASCII letters; every structural character the scanner
+    // cares about is ASCII, so treating all non-ASCII bytes as name characters keeps the
+    // tag scan aligned with what an XML parser accepts (Slice 1B review round 2).
+    c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.' || !c.is_ascii()
 }
 
 /// One scanned attribute inside a start tag.
@@ -224,6 +227,15 @@ fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usi
     None
 }
 
+/// True for script/foreignObject element names, including namespace-prefixed forms like
+/// `x:script` — a prefix bound to the SVG namespace still executes (REQ-INGEST-04).
+fn is_active_element_name(name_lower: &str) -> bool {
+    name_lower == "script"
+        || name_lower.ends_with(":script")
+        || name_lower == "foreignobject"
+        || name_lower.ends_with(":foreignobject")
+}
+
 /// Result of one scanner pass: the byte output and the number of dangerous constructs
 /// encountered (script/foreignObject elements, on* attributes, javascript: hrefs).
 struct ScanOut {
@@ -275,8 +287,7 @@ fn scan_svg(input: &str) -> ScanOut {
         {
             match scan_start_tag(input, i) {
                 Some(tag) => {
-                    let is_active_element =
-                        tag.name_lower == "script" || tag.name_lower == "foreignobject";
+                    let is_active_element = is_active_element_name(&tag.name_lower);
                     if is_active_element {
                         dangers += 1;
                         if tag.self_closing {
