@@ -91,6 +91,8 @@ export function ImportDialog({
   const [dragOver, setDragOver] = useState(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
   const stagedAssetTokenRef = useRef<string | null>(null);
+  const fileLoadGenerationRef = useRef(0);
+  const [fileLoading, setFileLoading] = useState(false);
 
   const discardStagedToken = useCallback(() => {
     const token = stagedAssetTokenRef.current;
@@ -125,6 +127,12 @@ export function ImportDialog({
   const loadLocalFile = useCallback(
     async (file: File) => {
       discardStagedToken();
+      // The decoded text belongs to exactly this file object: a generation counter drops
+      // stale completions, and submission stays disabled until the read finishes so the
+      // previous file's sanitized text can never be staged under a new name (Slice 1B review).
+      const generation = ++fileLoadGenerationRef.current;
+      const isCurrent = () => fileLoadGenerationRef.current === generation;
+      setFileLoading(true);
       setErrorMsg(null);
       setDuplicateHit(null);
       setMode('file');
@@ -144,6 +152,7 @@ export function ImportDialog({
         setFailureReason(`上限超過（${formatSizeLabel(file.size)} > ${maxImportSizeMb} MB）`);
         setBody(`上限サイズを超過したためリンクのみ保存されました: ${file.name}`);
         setOriginalHtml(undefined);
+        setFileLoading(false);
         return;
       }
 
@@ -152,16 +161,28 @@ export function ImportDialog({
       const lower = file.name.toLowerCase();
       try {
         if (lower.endsWith('.svg')) {
-          const raw = await file.text();
+          // Strictly validate UTF-8 before any use: File.text() would silently replace
+          // invalid bytes, hiding the corruption the Rust side is supposed to reject.
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          if (!isCurrent()) return;
+          let raw: string;
+          try {
+            raw = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+          } catch {
+            throw new Error('SVG が有効な UTF-8 ではないため原本を保存できません');
+          }
           const cleaned = sanitizeSvgContent(raw);
+          if (!isCurrent()) return;
           setBody(`SVG 画像ファイル: ${file.name}`);
           setOriginalHtml(cleaned);
         } else if (lower.endsWith('.html') || lower.endsWith('.htm')) {
           const raw = await file.text();
+          if (!isCurrent()) return;
           setOriginalHtml(raw);
           setBody(buildExcerpt(raw, 2000));
         } else if (lower.endsWith('.md') || lower.endsWith('.txt')) {
           const raw = await file.text();
+          if (!isCurrent()) return;
           setBody(raw);
           setOriginalHtml(undefined);
         } else {
@@ -169,9 +190,13 @@ export function ImportDialog({
           setOriginalHtml(undefined);
         }
       } catch (err) {
+        if (!isCurrent()) return;
         setLinkOnly(true);
+        setOriginalHtml(undefined);
         setFailureReason(err instanceof Error ? err.message : 'ファイル読み込みに失敗しました');
         setBody(`読み込み失敗のためリンクのみ保存されました: ${file.name}`);
+      } finally {
+        if (isCurrent()) setFileLoading(false);
       }
     },
     [discardStagedToken, maxImportSizeMb],
@@ -579,7 +604,7 @@ export function ImportDialog({
                 <button
                   type="button"
                   className="vw-btn"
-                  disabled={busy}
+                  disabled={busy || fileLoading}
                   onClick={() => void submitIngest('update')}
                 >
                   <span className="vw-control-label">本文を再取得・更新（引用・メモ保持）</span>
@@ -587,7 +612,7 @@ export function ImportDialog({
                 <button
                   type="button"
                   className="vw-btn"
-                  disabled={busy}
+                  disabled={busy || fileLoading}
                   onClick={() => void submitIngest('create_new')}
                 >
                   <span className="vw-control-label">別アイテムとして新規保存</span>
@@ -603,7 +628,7 @@ export function ImportDialog({
             <button
               type="button"
               className="vw-btn"
-              disabled={busy}
+              disabled={busy || fileLoading}
               onClick={() => void submitIngest('detect')}
             >
               <span className="vw-control-label">取り込む</span>

@@ -86,18 +86,263 @@ export function detectFormatFromUrl(rawUrl: string): ClipFormat {
 }
 
 /**
+ * SVG active-content sanitization (REQ-INGEST-04, Slice 1B).
+ * Mirrors `src-tauri/crates/webclip-core/src/svg.rs` exactly so the display payload and the
+ * stored original converge on the same sanitized bytes. The scanner is XML-context aware:
+ * CDATA sections, comments, and processing instructions are inert text preserved verbatim,
+ * while real `<script>` / `<foreignObject>` elements, `on*` attributes, and `javascript:`
+ * hrefs are removed.
+ */
+
+function isAsciiWsCode(code: number): boolean {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+function isNameCharCode(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 45 ||
+    code === 95 ||
+    code === 58 ||
+    code === 46
+  );
+}
+
+function isAsciiAlphaCode(code: number): boolean {
+  return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+interface SvgAttr {
+  spanStart: number;
+  spanEnd: number;
+  name: string;
+  value: string | null;
+}
+
+interface SvgStartTag {
+  nameLower: string;
+  selfClosing: boolean;
+  end: number;
+  attrs: SvgAttr[];
+}
+
+function scanInertRegion(input: string, start: number, terminator: string): number {
+  const pos = input.indexOf(terminator, start);
+  return pos === -1 ? input.length : pos + terminator.length;
+}
+
+function scanStartTag(input: string, start: number): SvgStartTag | null {
+  const len = input.length;
+  let i = start + 1;
+  const nameStart = i;
+  while (i < len && isNameCharCode(input.charCodeAt(i))) i += 1;
+  const name = input.slice(nameStart, i);
+  if (name.length === 0) return null;
+  const attrs: SvgAttr[] = [];
+  for (;;) {
+    const wsStart = i;
+    while (i < len && isAsciiWsCode(input.charCodeAt(i))) i += 1;
+    if (i >= len) return null;
+    const ch = input.charCodeAt(i);
+    if (ch === 62) {
+      return { nameLower: name.toLowerCase(), selfClosing: false, end: i + 1, attrs };
+    }
+    if (ch === 47) {
+      if (i + 1 < len && input.charCodeAt(i + 1) === 62) {
+        return { nameLower: name.toLowerCase(), selfClosing: true, end: i + 2, attrs };
+      }
+      i += 1;
+      continue;
+    }
+    const attrNameStart = i;
+    while (i < len && isNameCharCode(input.charCodeAt(i))) i += 1;
+    const attrName = input.slice(attrNameStart, i);
+    if (attrName.length === 0) return null;
+    let value: string | null = null;
+    let j = i;
+    while (j < len && isAsciiWsCode(input.charCodeAt(j))) j += 1;
+    if (j < len && input.charCodeAt(j) === 61) {
+      j += 1;
+      while (j < len && isAsciiWsCode(input.charCodeAt(j))) j += 1;
+      if (j < len && (input.charCodeAt(j) === 34 || input.charCodeAt(j) === 39)) {
+        const quote = input.charCodeAt(j);
+        const valStart = j + 1;
+        let k = valStart;
+        while (k < len && input.charCodeAt(k) !== quote) k += 1;
+        if (k >= len) return null;
+        value = input.slice(valStart, k);
+        i = k + 1;
+      } else {
+        const valStart = j;
+        let k = j;
+        while (k < len && !isAsciiWsCode(input.charCodeAt(k)) && input.charCodeAt(k) !== 62) {
+          k += 1;
+        }
+        value = input.slice(valStart, k);
+        i = k;
+      }
+    }
+    attrs.push({ spanStart: wsStart, spanEnd: i, name: attrName.toLowerCase(), value });
+  }
+}
+
+function isEventHandlerAttr(nameLower: string): boolean {
+  if (nameLower.length <= 2) return false;
+  if (nameLower.charCodeAt(0) !== 111 || nameLower.charCodeAt(1) !== 110) return false;
+  for (let i = 2; i < nameLower.length; i += 1) {
+    if (!isAsciiAlphaCode(nameLower.charCodeAt(i))) return false;
+  }
+  return true;
+}
+
+function isJavascriptHref(nameLower: string, value: string): boolean {
+  if (nameLower !== 'href' && nameLower !== 'xlink:href') return false;
+  // ASCII-whitespace-only trim, mirroring the Rust scanner byte-for-byte.
+  let start = 0;
+  while (start < value.length && isAsciiWsCode(value.charCodeAt(start))) start += 1;
+  return value.slice(start).toLowerCase().startsWith('javascript:');
+}
+
+function findCloseTagEnd(input: string, start: number, nameLower: string): number | null {
+  const len = input.length;
+  let i = start;
+  while (i < len) {
+    if (input.charCodeAt(i) !== 60) {
+      i += 1;
+      continue;
+    }
+    if (input.startsWith('<![CDATA[', i)) {
+      i = scanInertRegion(input, i + 9, ']]>');
+      continue;
+    }
+    if (input.startsWith('<!--', i)) {
+      i = scanInertRegion(input, i + 4, '-->');
+      continue;
+    }
+    if (input.startsWith('<?', i)) {
+      i = scanInertRegion(input, i + 2, '?>');
+      continue;
+    }
+    if (i + 1 < len && input.charCodeAt(i + 1) === 47) {
+      let j = i + 2;
+      const closeNameStart = j;
+      while (j < len && isNameCharCode(input.charCodeAt(j))) j += 1;
+      const closeName = input.slice(closeNameStart, j).toLowerCase();
+      let k = j;
+      while (k < len && input.charCodeAt(k) !== 62) k += 1;
+      const end = k < len ? k + 1 : len;
+      if (closeName === nameLower) return end;
+      i = end;
+      continue;
+    }
+    if (
+      i + 1 < len &&
+      (isAsciiAlphaCode(input.charCodeAt(i + 1)) || input.charCodeAt(i + 1) === 95)
+    ) {
+      const tag = scanStartTag(input, i);
+      if (tag) {
+        i = tag.end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function scanSvg(input: string): { output: string; dangers: number } {
+  const len = input.length;
+  let out = '';
+  let dangers = 0;
+  let i = 0;
+  while (i < len) {
+    if (input.startsWith('<![CDATA[', i)) {
+      const end = scanInertRegion(input, i + 9, ']]>');
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (input.startsWith('<!--', i)) {
+      const end = scanInertRegion(input, i + 4, '-->');
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (input.startsWith('<?', i)) {
+      const end = scanInertRegion(input, i + 2, '?>');
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (input.startsWith('<!', i)) {
+      const end = scanInertRegion(input, i + 2, '>');
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (input.charCodeAt(i) === 60 && i + 1 < len && input.charCodeAt(i + 1) === 47) {
+      const end = scanInertRegion(input, i + 2, '>');
+      out += input.slice(i, end);
+      i = end;
+      continue;
+    }
+    if (
+      input.charCodeAt(i) === 60 &&
+      i + 1 < len &&
+      (isAsciiAlphaCode(input.charCodeAt(i + 1)) ||
+        input.charCodeAt(i + 1) === 95 ||
+        input.charCodeAt(i + 1) === 58)
+    ) {
+      const tag = scanStartTag(input, i);
+      if (tag === null) {
+        out += '<';
+        i += 1;
+        continue;
+      }
+      const isActiveElement = tag.nameLower === 'script' || tag.nameLower === 'foreignobject';
+      if (isActiveElement) {
+        dangers += 1;
+        if (tag.selfClosing) {
+          i = tag.end;
+        } else {
+          const closeEnd = findCloseTagEnd(input, tag.end, tag.nameLower);
+          i = closeEnd === null ? len : closeEnd;
+        }
+        continue;
+      }
+      let rebuilt = '';
+      let cursor = i;
+      for (const attr of tag.attrs) {
+        const remove =
+          isEventHandlerAttr(attr.name) ||
+          (attr.value !== null && isJavascriptHref(attr.name, attr.value));
+        if (remove) {
+          dangers += 1;
+          rebuilt += input.slice(cursor, attr.spanStart);
+          cursor = attr.spanEnd;
+        }
+      }
+      rebuilt += input.slice(cursor, tag.end);
+      out += rebuilt;
+      i = tag.end;
+      continue;
+    }
+    out += input[i];
+    i += 1;
+  }
+  return { output: out, dangers };
+}
+
+/**
  * Strips active SVG content (`<script>`, `<foreignObject>`, inline `on*` handlers,
  * `javascript:` hrefs) before storing or displaying imported SVG clips (REQ-INGEST-04).
+ * CDATA sections, comments, and processing instructions are inert text and preserved
+ * verbatim; identical algorithm to the Rust-side scanner so re-sanitization is a no-op.
  */
 export function sanitizeSvgContent(rawSvg: string): string {
-  return rawSvg
-    .replace(/<script\b[\s\S]*?<\/script>/gi, '')
-    .replace(/<foreignObject\b[\s\S]*?<\/foreignObject>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(
-      /(?:xlink:)?href\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|[^\s>]*javascript:[^\s>]*)/gi,
-      '',
-    );
+  return scanSvg(rawSvg).output;
 }
 
 /**

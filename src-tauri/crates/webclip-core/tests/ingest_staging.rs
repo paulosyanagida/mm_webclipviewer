@@ -241,3 +241,82 @@ fn incomplete_staged_asset_cannot_be_persisted() {
         "incomplete spool retained for more appends"
     );
 }
+
+/// Slice 1B review: the token must survive ingest failures that happen after the asset
+/// bytes reached their target, so a retry can commit without re-transfer (consume-on-commit).
+#[test]
+fn retry_after_late_failure_commits_without_retransfer() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+    let payload: Vec<u8> = (0u16..=255).map(|b| b as u8).collect();
+    let token = ws
+        .begin_ingest_asset(payload.len() as u64)
+        .expect("begin staging");
+    ws.append_ingest_asset_chunk(&token, &payload)
+        .expect("append chunk");
+
+    // Force a post-move failure: catalog.jsonl as a directory makes the catalog append fail
+    // after the original bytes have already been moved into the clip directory.
+    let catalog_path = dir.path().join("catalog.jsonl");
+    std::fs::create_dir(&catalog_path).expect("make catalog a directory");
+
+    let input = IngestClipInput {
+        title: "retry me".into(),
+        url: "file:///local/retry.pdf".into(),
+        format: ClipFormat::Pdf,
+        collection: None,
+        tags: None,
+        body: Some("retry body".into()),
+        original_html: None,
+        excerpt: None,
+        size_bytes: Some(payload.len() as u64),
+        file_name: Some("retry.pdf".into()),
+        asset_token: Some(token.clone()),
+        link_only: Some(false),
+        failure_reason: None,
+        duplicate_policy: DuplicatePolicy::Detect,
+    };
+    ws.ingest_clip(&input, "2026-12-15T10:00:00Z")
+        .expect_err("catalog write must fail while catalog.jsonl is a directory");
+
+    // Repair the environment and retry with the SAME token: no re-transfer is needed.
+    std::fs::remove_dir(&catalog_path).expect("remove catalog directory");
+    let retry = ws
+        .ingest_clip(&input, "2026-12-15T10:01:00Z")
+        .expect("retry with the same token must succeed");
+    assert_eq!(retry.status, "created");
+    let stored = std::fs::read(dir.path().join(&retry.item.path).join("original.pdf"))
+        .expect("read original.pdf");
+    assert_eq!(stored, payload, "retried payload must be byte-identical");
+}
+
+#[cfg(unix)]
+#[test]
+fn staging_dir_and_spool_use_owner_only_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+    let token = ws.begin_ingest_asset(4).expect("begin staging");
+    ws.append_ingest_asset_chunk(&token, b"test")
+        .expect("append chunk");
+    let staging = dir.path().join(".ingest-staging");
+    let dir_mode = std::fs::metadata(&staging)
+        .expect("staging dir meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        dir_mode, 0o700,
+        "staging dir must be owner-only, got {dir_mode:o}"
+    );
+    let spool = staging.join(&token);
+    let file_mode = std::fs::metadata(&spool)
+        .expect("spool meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(
+        file_mode, 0o600,
+        "spool file must be owner-only, got {file_mode:o}"
+    );
+}

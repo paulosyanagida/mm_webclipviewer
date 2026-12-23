@@ -442,6 +442,124 @@ describe('ImportDialog Slice 1B probe/stage/discard flow', () => {
     });
   });
 
+  it('rejects non-UTF-8 SVG instead of storing replacement-mangled bytes (Slice 1B review)', async () => {
+    const onStageAsset = vi.fn(async (_blob: Blob) => 'tok-should-not-stage');
+    const onIngestClip = vi.fn(async (_input: unknown) => createdResult({}));
+    render(
+      <ImportDialog
+        open
+        collections={[]}
+        maxImportSizeMb={100}
+        initialFile={null}
+        onClose={() => {}}
+        onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={onStageAsset}
+        onDiscardAsset={async () => {}}
+        onOpenExistingItem={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    // Windows-1252 style bytes: 0xE9 (é) is invalid standalone UTF-8.
+    const brokenBytes = new Uint8Array([
+      ...new TextEncoder().encode('<svg><text>Caf'),
+      0xe9,
+      ...new TextEncoder().encode('</text></svg>'),
+    ]);
+    const svgFile = new File([brokenBytes], 'label.svg', { type: 'image/svg+xml' });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [svgFile] },
+    });
+    // The load must surface a failure and force link-only instead of silently mangling.
+    await waitFor(() => {
+      expect(screen.getByRole('checkbox', { name: /リンクのみ/ })).toBeChecked();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    // REQ-INGEST-03 safe degradation: the save proceeds link-only and the mangled original
+    // bytes are never staged.
+    await waitFor(() => {
+      expect(onIngestClip).toHaveBeenCalledTimes(1);
+    });
+    expect(onStageAsset).not.toHaveBeenCalled();
+    const input = onIngestClip.mock.calls[0]?.[0] as unknown as {
+      linkOnly?: boolean;
+      assetToken?: string;
+      originalHtml?: string;
+    };
+    expect(input.linkOnly).toBe(true);
+    expect(input.assetToken).toBeUndefined();
+    expect(input.originalHtml).toBeUndefined();
+  });
+
+  it('never stages the previous SVG text for a newly selected file (Slice 1B review)', async () => {
+    const stagedBlobs: string[] = [];
+    const onStageAsset = vi.fn(async (blob: Blob) => {
+      stagedBlobs.push(await blob.text());
+      return 'tok-svg';
+    });
+    const onIngestClip = vi.fn(async (_input: unknown) => createdResult({}));
+    render(
+      <ImportDialog
+        open
+        collections={[]}
+        maxImportSizeMb={100}
+        initialFile={null}
+        onClose={() => {}}
+        onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={onStageAsset}
+        onDiscardAsset={async () => {}}
+        onOpenExistingItem={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const first = new File(['<svg><text>first</text></svg>'], 'first.svg', {
+      type: 'image/svg+xml',
+    });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [first] },
+    });
+    await screen.findByText(/選択中: first\.svg/);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取り込む' })).not.toBeDisabled();
+    });
+
+    // Replace with a second SVG whose decode is still pending, then submit immediately.
+    let resolveSecond: (value: ArrayBuffer) => void = () => {};
+    const secondBytes = new TextEncoder().encode('<svg><text>second</text></svg>');
+    const second = new File([secondBytes], 'second.svg', {
+      type: 'image/svg+xml',
+    });
+    Object.defineProperty(second, 'arrayBuffer', {
+      value: () =>
+        new Promise<ArrayBuffer>((resolve) => {
+          resolveSecond = resolve;
+        }),
+    });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [second] },
+    });
+    await screen.findByText(/選択中: second\.svg/);
+
+    // Submission must be blocked while the replacement file is still loading.
+    expect(screen.getByRole('button', { name: '取り込む' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    expect(onIngestClip).not.toHaveBeenCalled();
+
+    // Once the read completes, the staged bytes are the SECOND file's content.
+    resolveSecond(secondBytes.buffer as ArrayBuffer);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取り込む' })).not.toBeDisabled();
+    });
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(onIngestClip).toHaveBeenCalledTimes(1);
+    });
+    expect(stagedBlobs).toEqual(['<svg><text>second</text></svg>']);
+  });
+
   it('discards the staged token when the dialog closes after staging (Slice 1B)', async () => {
     const onCheckDuplicate = vi.fn(async () => null);
     const onStageAsset = vi.fn(async () => 'tok-close');

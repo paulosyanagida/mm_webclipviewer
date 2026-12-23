@@ -1,75 +1,353 @@
 //! SVG active-content sanitization for ingest (REQ-INGEST-04, Slice 1B).
 //!
-//! Mirrors `src/core/ingest/ingestLogic.ts::sanitizeSvgContent` so that the display
-//! payload and the stored original converge on the same sanitized UTF-8 bytes, then
-//! adds a post-sanitization verification pass: if dangerous structure survives the
-//! pattern-based removal (safety cannot be verified), the asset is rejected instead
-//! of being written.
-
-use regex::Regex;
+//! Mirrors `src/core/ingest/ingestLogic.ts::sanitizeSvgContent` exactly so that the display
+//! payload and the stored original converge on the same sanitized UTF-8 bytes. The scanner
+//! is XML-context aware: CDATA sections, comments, and processing instructions are inert
+//! text and preserved verbatim, while real `<script>` / `<foreignObject>` elements, `on*`
+//! attributes, and `javascript:` hrefs are removed. A post-sanitization verification pass
+//! rejects documents whose safety cannot be verified.
 
 use crate::CoreError;
 use crate::CoreResult;
 
-fn script_element_re() -> Regex {
-    Regex::new(r"(?i)<script\b[\s\S]*?</script>").expect("script regex")
+const ASCII_WS: [char; 4] = [' ', '\t', '\n', '\r'];
+
+fn is_ascii_ws(c: char) -> bool {
+    ASCII_WS.contains(&c)
 }
 
-fn foreign_object_re() -> Regex {
-    Regex::new(r"(?i)<foreignObject\b[\s\S]*?</foreignObject>").expect("foreignObject regex")
+fn is_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':' || c == '.'
 }
 
-fn event_handler_attr_re() -> Regex {
-    Regex::new(r#"(?i)\son[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"#).expect("on* attr regex")
+/// One scanned attribute inside a start tag.
+struct Attr {
+    /// Byte offset of the whitespace run preceding the attribute name (removal span start).
+    span_start: usize,
+    /// Byte offset one past the attribute value (removal span end).
+    span_end: usize,
+    name: String,
+    value: Option<String>,
 }
 
-fn javascript_href_re() -> Regex {
-    Regex::new(
-        r#"(?i)(?:xlink:)?href\s*=\s*(?:"\s*javascript:[^"]*"|'\s*javascript:[^']*'|[^\s>]*javascript:[^\s>]*)"#,
-    )
-    .expect("javascript href regex")
+/// Scanned start-tag information.
+struct StartTag {
+    name_lower: String,
+    self_closing: bool,
+    /// Byte offset one past the tag's closing `>`.
+    end: usize,
+    attrs: Vec<Attr>,
 }
 
-fn residual_script_re() -> Regex {
-    Regex::new(r"(?i)<\s*script\b").expect("residual script regex")
+/// Parses a start tag beginning at `start` (the `<`). Returns `None` when the input is
+/// malformed in a way that prevents locating the tag end — the caller then treats the
+/// remainder as plain text (safe direction: active content inside malformed markup is
+/// still matched by later scanning positions).
+fn scan_start_tag(input: &str, start: usize) -> Option<StartTag> {
+    let bytes = input.as_bytes();
+    let mut i = start + 1;
+    let name_start = i;
+    while i < bytes.len() && is_name_char(bytes[i] as char) {
+        i += 1;
+    }
+    let name = &input[name_start..i];
+    if name.is_empty() {
+        return None;
+    }
+    let mut attrs = Vec::new();
+    loop {
+        let ws_start = i;
+        while i < bytes.len() && is_ascii_ws(bytes[i] as char) {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return None;
+        }
+        if bytes[i] == b'>' {
+            return Some(StartTag {
+                name_lower: name.to_ascii_lowercase(),
+                self_closing: false,
+                end: i + 1,
+                attrs,
+            });
+        }
+        if bytes[i] == b'/' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                return Some(StartTag {
+                    name_lower: name.to_ascii_lowercase(),
+                    self_closing: true,
+                    end: i + 2,
+                    attrs,
+                });
+            }
+            i += 1;
+            continue;
+        }
+        // Attribute name
+        let attr_name_start = i;
+        while i < bytes.len() && is_name_char(bytes[i] as char) {
+            i += 1;
+        }
+        let attr_name = &input[attr_name_start..i];
+        if attr_name.is_empty() {
+            // Malformed input: give up on this tag, but never skip past a `>` blindly.
+            return None;
+        }
+        let mut value: Option<String> = None;
+        // Optional = value
+        let mut j = i;
+        while j < bytes.len() && is_ascii_ws(bytes[j] as char) {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b'=' {
+            j += 1;
+            while j < bytes.len() && is_ascii_ws(bytes[j] as char) {
+                j += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                let quote = bytes[j];
+                let val_start = j + 1;
+                let mut k = val_start;
+                while k < bytes.len() && bytes[k] != quote {
+                    k += 1;
+                }
+                if k >= bytes.len() {
+                    return None; // unterminated quote
+                }
+                value = Some(input[val_start..k].to_string());
+                i = k + 1;
+            } else {
+                // Unquoted value: up to whitespace or `>`
+                let val_start = j;
+                let mut k = j;
+                while k < bytes.len() && !is_ascii_ws(bytes[k] as char) && bytes[k] != b'>' {
+                    k += 1;
+                }
+                value = Some(input[val_start..k].to_string());
+                i = k;
+            }
+        } else {
+            i = attr_name_start + attr_name.len();
+        }
+        attrs.push(Attr {
+            span_start: ws_start,
+            span_end: i,
+            name: attr_name.to_ascii_lowercase(),
+            value,
+        });
+    }
 }
 
-fn residual_foreign_object_re() -> Regex {
-    Regex::new(r"(?i)<\s*foreignobject\b").expect("residual foreignObject regex")
+fn is_event_handler_attr(name_lower: &str) -> bool {
+    let bytes = name_lower.as_bytes();
+    bytes.len() > 2
+        && bytes[0] == b'o'
+        && bytes[1] == b'n'
+        && bytes[2..].iter().all(|b| b.is_ascii_alphabetic())
 }
 
-fn residual_javascript_re() -> Regex {
-    Regex::new(r"(?i)javascript:").expect("residual javascript regex")
+fn is_javascript_href(name_lower: &str, value: &str) -> bool {
+    if name_lower != "href" && name_lower != "xlink:href" {
+        return false;
+    }
+    value
+        .trim_start_matches(ASCII_WS)
+        .to_ascii_lowercase()
+        .starts_with("javascript:")
+}
+
+/// Finds the end of a `<![CDATA[`, `<!--`, `<?`, or `<!` region starting at `start`,
+/// returning the byte offset one past the region terminator (or input end when unterminated).
+fn scan_inert_region(input: &str, start: usize, terminator: &str) -> usize {
+    let rest = &input[start..];
+    match rest.find(terminator) {
+        Some(pos) => start + pos + terminator.len(),
+        None => input.len(),
+    }
+}
+
+/// Finds the close tag `</name` for a script/foreignObject element being dropped, scanning
+/// with XML-context awareness so CDATA/comment text inside the element does not end the
+/// removal early. Returns the byte offset one past the close tag's `>`, or `None` when the
+/// close tag is missing (caller drops through end of input).
+fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        let rest = &input[i..];
+        if rest.starts_with("<![CDATA[") {
+            i = scan_inert_region(input, i + "<![CDATA[".len(), "]]>");
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            i = scan_inert_region(input, i + 4, "-->");
+            continue;
+        }
+        if rest.starts_with("<?") {
+            i = scan_inert_region(input, i + 2, "?>");
+            continue;
+        }
+        if rest.len() >= 2 && bytes[i + 1] == b'/' {
+            // Candidate close tag: compare the name case-insensitively.
+            let mut j = i + 2;
+            let name_start = j;
+            while j < bytes.len() && is_name_char(bytes[j] as char) {
+                j += 1;
+            }
+            let close_name = input[name_start..j].to_ascii_lowercase();
+            // Scan through the close tag end (quote-aware not needed: close tags carry no
+            // attributes in XML; tolerate malformed whitespace).
+            let mut k = j;
+            while k < bytes.len() && bytes[k] != b'>' {
+                k += 1;
+            }
+            let end = if k < bytes.len() { k + 1 } else { bytes.len() };
+            if close_name == name_lower {
+                return Some(end);
+            }
+            i = end;
+            continue;
+        }
+        // Any other markup inside the dropped element is skipped verbatim.
+        if rest.len() >= 2
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
+            && let Some(tag) = scan_start_tag(input, i)
+        {
+            i = tag.end;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Result of one scanner pass: the byte output and the number of dangerous constructs
+/// encountered (script/foreignObject elements, on* attributes, javascript: hrefs).
+struct ScanOut {
+    output: String,
+    dangers: usize,
+}
+
+fn scan_svg(input: &str) -> ScanOut {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut dangers = 0_usize;
+    let mut i = 0_usize;
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if rest.starts_with("<![CDATA[") {
+            let end = scan_inert_region(input, i + "<![CDATA[".len(), "]]>");
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            let end = scan_inert_region(input, i + 4, "-->");
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if rest.starts_with("<?") {
+            let end = scan_inert_region(input, i + 2, "?>");
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if rest.starts_with("<!") {
+            let end = scan_inert_region(input, i + 2, ">");
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<' && rest.len() >= 2 && bytes[i + 1] == b'/' {
+            // Close tags are inert; copy through `>`.
+            let end = scan_inert_region(input, i + 2, ">");
+            out.push_str(&input[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && rest.len() >= 2
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' || bytes[i + 1] == b':')
+        {
+            match scan_start_tag(input, i) {
+                Some(tag) => {
+                    let is_active_element =
+                        tag.name_lower == "script" || tag.name_lower == "foreignobject";
+                    if is_active_element {
+                        dangers += 1;
+                        if tag.self_closing {
+                            i = tag.end;
+                        } else {
+                            match find_close_tag_end(input, tag.end, &tag.name_lower) {
+                                Some(end) => {
+                                    i = end;
+                                }
+                                None => {
+                                    // Unterminated active element: drop through end of input.
+                                    i = bytes.len();
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    // Ordinary element: copy the tag, cutting removed attribute spans.
+                    let tag_src = &input[i..tag.end];
+                    let mut rebuilt = String::with_capacity(tag_src.len());
+                    let mut cursor = i;
+                    for attr in &tag.attrs {
+                        let remove = is_event_handler_attr(&attr.name)
+                            || attr
+                                .value
+                                .as_deref()
+                                .is_some_and(|v| is_javascript_href(&attr.name, v));
+                        if remove {
+                            dangers += 1;
+                            rebuilt.push_str(&input[cursor..attr.span_start]);
+                            cursor = attr.span_end;
+                        }
+                    }
+                    rebuilt.push_str(&input[cursor..tag.end]);
+                    out.push_str(&rebuilt);
+                    i = tag.end;
+                    continue;
+                }
+                None => {
+                    // Malformed tag: copy the `<` as text and continue scanning after it.
+                    out.push('<');
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+        // Plain text byte: copy verbatim. Multi-byte UTF-8 sequences contain no ASCII
+        // bytes, so byte-wise copying never splits a code point's structure detection.
+        let ch_len = input[i..].chars().next().map_or(1, |c| c.len_utf8());
+        out.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    ScanOut {
+        output: out,
+        dangers,
+    }
 }
 
 /// Sanitizes SVG markup text by removing active content (`<script>`, `<foreignObject>`,
-/// inline `on*` handlers, `javascript:` hrefs). Pure string transform; use
-/// `sanitize_svg_bytes` / `sanitize_svg_str` for the validated entry points.
+/// inline `on*` handlers, `javascript:` hrefs). CDATA sections, comments, and processing
+/// instructions are inert text and preserved verbatim (Slice 1B review).
 pub fn strip_svg_active_content(input: &str) -> String {
-    let without_scripts = script_element_re().replace_all(input, "");
-    let without_foreign = foreign_object_re().replace_all(&without_scripts, "");
-    let without_handlers = event_handler_attr_re().replace_all(&without_foreign, "");
-    javascript_href_re()
-        .replace_all(&without_handlers, "")
-        .into_owned()
+    scan_svg(input).output
 }
 
 /// Returns an error when post-sanitization markup still contains dangerous structure
-/// that pattern-based removal cannot verifiably eliminate (REQ-INGEST-04).
+/// that the scanner cannot verifiably eliminate (REQ-INGEST-04).
 fn verify_svg_sanitized(sanitized: &str) -> CoreResult<()> {
-    if residual_script_re().is_match(sanitized) {
+    if scan_svg(sanitized).dangers > 0 {
         return Err(CoreError::InvalidInput(
-            "SVG safety cannot be verified: residual <script> structure".into(),
-        ));
-    }
-    if residual_foreign_object_re().is_match(sanitized) {
-        return Err(CoreError::InvalidInput(
-            "SVG safety cannot be verified: residual <foreignObject> structure".into(),
-        ));
-    }
-    if residual_javascript_re().is_match(sanitized) {
-        return Err(CoreError::InvalidInput(
-            "SVG safety cannot be verified: residual javascript: reference".into(),
+            "SVG safety cannot be verified: residual active content".into(),
         ));
     }
     Ok(())

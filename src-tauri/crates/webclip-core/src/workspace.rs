@@ -2465,6 +2465,13 @@ impl LibraryWorkspace {
             ));
         }
         fs::create_dir_all(&dir)?;
+        // Staged originals are user-private data: keep the spool area owner-only so other
+        // local users cannot read or swap in-progress payloads (Slice 1B review).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+        }
 
         let seq = INGEST_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
@@ -2478,7 +2485,16 @@ impl LibraryWorkspace {
         let token = format!("ingest-asset-{nanos:x}-{seq:x}-{}", &entropy[..8]);
         let rel_path = format!("{INGEST_STAGING_DIR}/{token}");
         let abs_path = self.safe_join(&rel_path)?;
-        fs::write(&abs_path, b"")?;
+        {
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            opts.open(&abs_path)?;
+        }
         self.staged_ingest_assets.insert(
             token.clone(),
             StagedIngestAsset {
@@ -2535,6 +2551,14 @@ impl LibraryWorkspace {
             ));
         }
         let abs_path = self.safe_join(&rel_path)?;
+        // Defense in depth against a swapped spool file: never append through a symlink
+        // (the 0700 staging directory is the primary control for the multi-user threat).
+        let meta_on_disk = fs::symlink_metadata(&abs_path)?;
+        if meta_on_disk.file_type().is_symlink() {
+            return Err(CoreError::InvalidInput(
+                "staged ingest asset spool must not be a symlink".into(),
+            ));
+        }
         use std::io::Write as _;
         let mut file = fs::OpenOptions::new().append(true).open(&abs_path)?;
         file.write_all(chunk)?;
@@ -2581,8 +2605,11 @@ impl LibraryWorkspace {
     }
 
     /// Moves a fully staged binary asset into place via rename within the same filesystem
-    /// and verifies the persisted content by streaming hash comparison. Removes the staging
-    /// entry on success (Slice 1B consume-on-write semantics).
+    /// and verifies the persisted content by streaming hash comparison. The operation is
+    /// idempotent: when an earlier attempt already moved the bytes into place but the ingest
+    /// failed before commit, a retry recognizes the verified target instead of failing on
+    /// the missing spool. The staging entry is NOT consumed here — it is released only when
+    /// the whole ingest commits, so retries never require re-transfer (Slice 1B review).
     fn persist_staged_binary(&mut self, token: &str, target: &Path) -> CoreResult<()> {
         let meta = self
             .staged_ingest_assets
@@ -2599,10 +2626,55 @@ impl LibraryWorkspace {
         }
         let spool_path = self.safe_join(&meta.rel_path)?;
         self.ensure_no_symlinked_workspace_path(target)?;
-        fs::rename(&spool_path, target)?;
-        self.staged_ingest_assets.remove(token);
-        let (hash, len) = Self::hash_file_streaming(target)?;
-        if hash != meta.hash || len != meta.received {
+        let spool_present = match fs::symlink_metadata(&spool_path) {
+            Ok(meta_on_disk) => {
+                if meta_on_disk.file_type().is_symlink() {
+                    return Err(CoreError::InvalidInput(
+                        "staged ingest asset spool must not be a symlink".into(),
+                    ));
+                }
+                true
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(err) => return Err(err.into()),
+        };
+        let verify_target = |ws_target: &Path| -> CoreResult<bool> {
+            match Self::hash_file_streaming(ws_target) {
+                Ok((hash, len)) => Ok(hash == meta.hash && len == meta.received),
+                Err(_) => Ok(false),
+            }
+        };
+        if !spool_present {
+            // The spool is only ever removed after commit, so a missing spool here means the
+            // asset was never fully staged or already consumed — never silently proceed.
+            return Err(CoreError::InvalidInput(
+                "staged ingest asset spool is missing for token (incomplete transfer or already consumed)".into(),
+            ));
+        }
+        // Durability (REQ-DATA-03): flush the spool contents to stable storage before
+        // linking it into place so a power loss after a success report cannot lose data.
+        fs::File::open(&spool_path)?.sync_all()?;
+        // Place the payload by hard-linking the spool into the clip directory: zero-copy
+        // like rename, but the spool stays intact until the whole ingest commits, so a
+        // retry after a late failure never needs the bytes re-transferred (Slice 1B review).
+        // Filesystems without hard-link support fall back to a verified stream copy.
+        match fs::hard_link(&spool_path, target) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Idempotent retry: an earlier attempt already placed the same payload.
+                if !verify_target(target)? {
+                    return Err(CoreError::InvalidInput(format!(
+                        "persisted payload at {} does not match the staged asset",
+                        target.display()
+                    )));
+                }
+                return Ok(());
+            }
+            Err(_) => {
+                fs::copy(&spool_path, target)?;
+            }
+        }
+        if !verify_target(target)? {
             let _ = fs::remove_file(target);
             return Err(CoreError::InvalidInput(format!(
                 "write verification failed for {}",
@@ -2610,6 +2682,12 @@ impl LibraryWorkspace {
             )));
         }
         Ok(())
+    }
+
+    /// Releases a staging entry after the ingest that persisted it has fully committed.
+    /// Best-effort: failures are reclaimed by TTL and startup sweeps (Slice 1B).
+    fn consume_staged_asset_after_commit(&mut self, token: &str) {
+        let _ = self.discard_ingest_asset(token);
     }
 
     /// Reads a staged SVG spool, validates UTF-8, sanitizes active content, and verifies
@@ -2627,12 +2705,6 @@ impl LibraryWorkspace {
         let spool_path = self.safe_join(&meta.rel_path)?;
         let raw = fs::read(&spool_path)?;
         crate::svg::sanitize_svg_bytes(&raw)
-    }
-
-    /// Removes the spool file and staging entry after the sanitized SVG content has been
-    /// written through the verified path (Slice 1B consume-on-write semantics).
-    fn finish_staged_svg(&mut self, token: &str) -> CoreResult<()> {
-        self.discard_ingest_asset(token)
     }
 
     /// Metadata-only duplicate lookup used by the ingest probe so duplicate checks do not
@@ -2696,6 +2768,9 @@ impl LibraryWorkspace {
         } else {
             None
         };
+        // Set when this ingest actually writes the staged asset into the clip payload; the
+        // token is released only after the whole ingest commits (Slice 1B review).
+        let mut asset_persisted = false;
         let canonical = normalize_canonical_url(&input.url);
         let settings = self.state.get_app_settings()?;
         let max_bytes = u64::from(settings.max_import_size_mb) * 1024 * 1024;
@@ -2791,10 +2866,10 @@ impl LibraryWorkspace {
                             let asset_target = item_dir.join(original_file_name(input));
                             if let Some(ref sanitized) = sanitized_svg_asset {
                                 self.write_bytes_verified(&asset_target, sanitized)?;
-                                self.finish_staged_svg(token)?;
                             } else {
                                 self.persist_staged_binary(token, &asset_target)?;
                             }
+                            asset_persisted = true;
                         }
                         next_link_only = false;
                     }
@@ -2860,6 +2935,9 @@ impl LibraryWorkspace {
                         .ok_or_else(|| CoreError::NotFound(existing.id.clone()))?;
                     self.content_item_ids_since_baseline
                         .insert(existing.id.clone());
+                    if asset_persisted && let Some(token) = staged_token.as_deref() {
+                        self.consume_staged_asset_after_commit(token);
+                    }
                     return Ok(IngestClipResult {
                         status: "updated".into(),
                         item: refreshed,
@@ -2923,10 +3001,10 @@ impl LibraryWorkspace {
                 let asset_target = item_dir.join(original_file_name(input));
                 if let Some(ref sanitized) = sanitized_svg_asset {
                     self.write_bytes_verified(&asset_target, sanitized)?;
-                    self.finish_staged_svg(token)?;
                 } else {
                     self.persist_staged_binary(token, &asset_target)?;
                 }
+                asset_persisted = true;
             }
         }
 
@@ -2983,6 +3061,9 @@ impl LibraryWorkspace {
         let created = self
             .get_item(&id)?
             .ok_or_else(|| CoreError::NotFound("failed to read ingested clip".into()))?;
+        if asset_persisted && let Some(token) = staged_token.as_deref() {
+            self.consume_staged_asset_after_commit(token);
+        }
         Ok(IngestClipResult {
             status: "created".into(),
             item: created,

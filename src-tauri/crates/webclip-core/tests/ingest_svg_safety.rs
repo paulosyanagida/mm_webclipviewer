@@ -186,3 +186,79 @@ fn png_and_pdf_originals_remain_byte_identical() {
         .expect("read original.pdf");
     assert_eq!(stored_pdf, pdf_bytes, "pdf bytes must be identical");
 }
+
+#[test]
+fn cdata_and_comment_text_is_preserved_verbatim() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    // Inert text that merely looks like markup inside CDATA / comments / plain text must
+    // survive sanitization byte-for-byte; only real elements and attributes are removed.
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\">",
+        "<text><![CDATA[<script>example</script>]]></text>",
+        "<!-- <script>commented</script> -->",
+        "<text x=\"1\" y=\"9\">javascript: scheme explanation</text>",
+        "</svg>"
+    );
+    let mut input = svg_input("file:///local/cdata.svg", DuplicatePolicy::Detect);
+    input.original_html = Some(svg.into());
+    input.asset_token = Some(stage_bytes(&mut ws, svg.as_bytes()));
+    input.size_bytes = Some(svg.len() as u64);
+
+    let result = ws
+        .ingest_clip(&input, "2026-12-15T10:02:00Z")
+        .expect("svg with inert script-like text must be accepted");
+    let stored = std::fs::read_to_string(dir.path().join(&result.item.path).join("original.svg"))
+        .expect("read stored svg");
+    assert!(
+        stored.contains("<![CDATA[<script>example</script>]]>"),
+        "CDATA example text must be preserved verbatim: {stored}"
+    );
+    assert!(
+        stored.contains("<!-- <script>commented</script> -->"),
+        "comment text must be preserved verbatim: {stored}"
+    );
+    assert!(
+        stored.contains("javascript: scheme explanation"),
+        "plain text mentioning javascript: must not reject or strip: {stored}"
+    );
+}
+
+#[test]
+fn real_active_content_is_removed_while_inert_text_stays() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    let svg = concat!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" onload=\"alert(1)\">",
+        "<text><![CDATA[<script>inert</script>]]></text>",
+        "<script>alert('real')</script>",
+        "<a href=\"javascript:alert(2)\"><rect width=\"4\" height=\"4\"/></a>",
+        "</svg>"
+    );
+    let mut input = svg_input("file:///local/mixed.svg", DuplicatePolicy::Detect);
+    input.original_html = Some(svg.into());
+    input.asset_token = Some(stage_bytes(&mut ws, svg.as_bytes()));
+    input.size_bytes = Some(svg.len() as u64);
+
+    let result = ws
+        .ingest_clip(&input, "2026-12-15T10:03:00Z")
+        .expect("mixed svg ingest");
+    let stored = std::fs::read_to_string(dir.path().join(&result.item.path).join("original.svg"))
+        .expect("read stored svg");
+    assert!(
+        stored.contains("<![CDATA[<script>inert</script>]]>"),
+        "CDATA text must survive: {stored}"
+    );
+    assert!(
+        !stored.contains("alert('real')"),
+        "real script must go: {stored}"
+    );
+    assert!(!stored.contains("onload"), "onload must go: {stored}");
+    // The <a> element remains but its javascript: href attribute is stripped.
+    assert!(
+        !stored.contains("javascript:alert"),
+        "javascript href must go: {stored}"
+    );
+}
