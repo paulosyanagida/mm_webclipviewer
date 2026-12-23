@@ -90,15 +90,21 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
-  const stagedAssetTokenRef = useRef<string | null>(null);
+  // A staged token is bound to the file-load generation that produced its bytes: reusing
+  // it for a different generation would associate one file's bytes with another file's
+  // metadata (Slice 1B review round 3).
+  const stagedAssetTokenRef = useRef<{ token: string; generation: number } | null>(null);
   const fileLoadGenerationRef = useRef(0);
   const [fileLoading, setFileLoading] = useState(false);
 
   const discardStagedToken = useCallback(() => {
-    const token = stagedAssetTokenRef.current;
+    // Advancing the generation here as well as in loadLocalFile means a staging transfer
+    // that resolves after close/replacement can never be retained for a later context.
+    fileLoadGenerationRef.current += 1;
+    const entry = stagedAssetTokenRef.current;
     stagedAssetTokenRef.current = null;
-    if (token) {
-      void onDiscardAsset(token).catch(() => {
+    if (entry) {
+      void onDiscardAsset(entry.token).catch(() => {
         // best-effort release; expired or consumed tokens are reclaimed server-side
       });
     }
@@ -301,12 +307,29 @@ export function ImportDialog({
       const needsAsset = Boolean(mode === 'file' && sourceFile && !effectiveLinkOnly);
       let assetToken: string | null = null;
       if (needsAsset) {
-        assetToken = stagedAssetTokenRef.current;
+        const retained = stagedAssetTokenRef.current;
+        if (retained && retained.generation === fileLoadGenerationRef.current) {
+          assetToken = retained.token;
+        } else if (retained) {
+          // Leftover from a different file context: release it before staging fresh bytes.
+          discardStagedToken();
+        }
         if (!assetToken) {
           const blob = buildAssetBlob();
           if (blob) {
-            assetToken = await onStageAsset(blob);
-            if (assetToken) stagedAssetTokenRef.current = assetToken;
+            // Captured after any stale-release above, which itself advances the generation.
+            const generationAtStaging = fileLoadGenerationRef.current;
+            const staged = await onStageAsset(blob);
+            if (staged) {
+              // The bytes always belong to this submission's own frozen file context, so
+              // the token is always correct for THIS ingest. Only RETENTION for later
+              // reuse is generation-bound: if the dialog moved on mid-flight, the token
+              // must never resurface under a different file (Slice 1B review round 3).
+              assetToken = staged;
+              if (fileLoadGenerationRef.current === generationAtStaging) {
+                stagedAssetTokenRef.current = { token: staged, generation: generationAtStaging };
+              }
+            }
           }
         }
       }
@@ -339,6 +362,7 @@ export function ImportDialog({
   };
 
   const handleFileInput = (e: ChangeEvent<HTMLInputElement>) => {
+    if (busy) return;
     const file = e.target.files?.[0];
     if (file) void loadLocalFile(file);
   };
@@ -346,6 +370,9 @@ export function ImportDialog({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragOver(false);
+    // Replacing the file mid-submission cannot corrupt the ingest (the token is bound to
+    // its generation), but ignoring the drop keeps the dialog state unambiguous.
+    if (busy) return;
     const file = e.dataTransfer.files?.[0];
     if (file) void loadLocalFile(file);
   };

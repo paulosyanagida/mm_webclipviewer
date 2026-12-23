@@ -560,6 +560,82 @@ describe('ImportDialog Slice 1B probe/stage/discard flow', () => {
     expect(stagedBlobs).toEqual(['<svg><text>second</text></svg>']);
   });
 
+  it('never associates a staged token with a replacement file selected mid-submission (Slice 1B review round 3)', async () => {
+    let resolveStaging: (token: string) => void = () => {};
+    const onStageAsset = vi.fn(
+      async () =>
+        new Promise<string>((resolve) => {
+          resolveStaging = resolve;
+        }),
+    );
+    const onDiscardAsset = vi.fn(async () => {});
+    const ingestInputs: Array<{ fileName?: string | undefined; assetToken?: string | undefined }> =
+      [];
+    const onIngestClip = vi.fn(async (input: { fileName?: string; assetToken?: string }) => {
+      ingestInputs.push({ fileName: input.fileName, assetToken: input.assetToken });
+      if (ingestInputs.length === 1) {
+        throw new Error('ingest failed');
+      }
+      return createdResult({});
+    });
+    render(
+      <ImportDialog
+        open
+        collections={[]}
+        maxImportSizeMb={100}
+        initialFile={null}
+        onClose={() => {}}
+        onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={onStageAsset}
+        onDiscardAsset={onDiscardAsset}
+        onOpenExistingItem={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const fileA = new File([new Uint8Array([65, 65, 65])], 'a.pdf', { type: 'application/pdf' });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [fileA] },
+    });
+    await screen.findByText(/選択中: a\.pdf/);
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取り込む' })).not.toBeDisabled();
+    });
+
+    // Start the submission, then replace the file while asset staging is still in flight.
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(onStageAsset).toHaveBeenCalledTimes(1);
+    });
+    const fileB = new File([new Uint8Array([66, 66, 66])], 'b.pdf', { type: 'application/pdf' });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [fileB] },
+    });
+
+    // Staging for file A resolves late; the first ingest fails, keeping the dialog open.
+    resolveStaging('tok-a');
+    await waitFor(() => {
+      expect(ingestInputs).toHaveLength(1);
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '取り込む' })).not.toBeDisabled();
+    });
+
+    // Retry. Whatever file context the dialog is in, a token must never be paired with a
+    // different file's metadata: B's name with A's bytes would corrupt the clip original.
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(ingestInputs.length).toBeGreaterThanOrEqual(2);
+    });
+    for (const input of ingestInputs) {
+      expect(
+        input.fileName === 'b.pdf' && input.assetToken === 'tok-a',
+        `mismatched pairing: ${JSON.stringify(input)}`,
+      ).toBe(false);
+    }
+  });
+
   it('discards the staged token when the dialog closes after staging (Slice 1B)', async () => {
     const onCheckDuplicate = vi.fn(async () => null);
     const onStageAsset = vi.fn(async () => 'tok-close');
