@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { IngestClipResult } from '../src/core/types/clip';
+import type { ClipItem, IngestClipResult } from '../src/core/types/clip';
 import { ImportDialog } from '../src/ui/ImportDialog';
 
 describe('ImportDialog local binary ingest contract', () => {
@@ -41,6 +41,12 @@ describe('ImportDialog local binary ingest contract', () => {
         initialFile={null}
         onClose={() => {}}
         onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async (blob) => {
+          expect(Array.from(new Uint8Array(await blob.arrayBuffer()))).toEqual([37, 80, 68, 70]);
+          return 'tok-pdf';
+        }}
+        onDiscardAsset={async () => {}}
         onOpenExistingItem={() => {}}
       />,
     );
@@ -61,8 +67,9 @@ describe('ImportDialog local binary ingest contract', () => {
     const input = onIngestClip.mock.calls[0]?.[0];
     expect(input?.fileName).toBe('paper.pdf');
     expect(input?.format).toBe('pdf');
-    expect(input?.originalFileBytes).toBeInstanceOf(Uint8Array);
-    expect(Array.from(input?.originalFileBytes ?? [])).toEqual([37, 80, 68, 70]);
+    // Original bytes reach the backend through the staged asset token, not inline (Slice 1B).
+    expect(input?.assetToken).toBe('tok-pdf');
+    expect(input?.originalFileBytes).toBeUndefined();
   });
 
   it('forces oversized files to link-only without reading original bytes even if the checkbox is unchecked (REQ-INGEST-03)', async () => {
@@ -100,6 +107,9 @@ describe('ImportDialog local binary ingest contract', () => {
         initialFile={null}
         onClose={() => {}}
         onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async () => 'tok-large'}
+        onDiscardAsset={async () => {}}
         onOpenExistingItem={() => {}}
       />,
     );
@@ -163,6 +173,9 @@ describe('ImportDialog local binary ingest contract', () => {
         initialFile={null}
         onClose={() => {}}
         onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async () => null}
+        onDiscardAsset={async () => {}}
         onOpenExistingItem={() => {}}
       />,
     );
@@ -198,11 +211,308 @@ describe('ImportDialog local binary ingest contract', () => {
         onIngestClip={async () => {
           throw new Error('not used');
         }}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async () => null}
+        onDiscardAsset={async () => {}}
         onOpenExistingItem={() => {}}
       />,
     );
 
     expect(screen.getByText(/Portable mode の取り込みはセッション限定/)).toBeInTheDocument();
     expect(screen.getByText(/原本バイナリは差分パッチに含まれません/)).toBeInTheDocument();
+  });
+});
+
+describe('ImportDialog Slice 1B probe/stage/discard flow', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const dupItem: ClipItem = {
+    id: 'wc-dup-1',
+    title: 'existing paper',
+    host: 'local',
+    url: 'file:///local/paper.pdf',
+    format: 'pdf',
+    saved: '2026-12-16',
+    updated: '2026-12-16',
+    collection: '未分類',
+    tags: [],
+    unread: true,
+    fav: false,
+    path: 'clips/2026/12/16/wc-dup-1/',
+    excerpt: 'PDF',
+    size: '4 B',
+    body: 'PDF',
+  };
+
+  const createdResult = (input: { url?: string }): IngestClipResult => ({
+    status: 'created',
+    canonicalUrl: input.url ?? 'file:///local/paper.pdf',
+    item: { ...dupItem, id: 'wc-new-1' },
+  });
+
+  function renderDialog(overrides: Record<string, unknown> = {}) {
+    const props = {
+      open: true,
+      collections: [],
+      maxImportSizeMb: 100,
+      initialFile: null,
+      onClose: vi.fn(),
+      onIngestClip: vi.fn(async (input: { url?: string }) => createdResult(input)),
+      onOpenExistingItem: vi.fn(),
+      ...overrides,
+    };
+    // biome-ignore lint/suspicious/noExplicitAny: test harness prop assembly
+    render(<ImportDialog {...(props as any)} />);
+    return props;
+  }
+
+  async function dropPdf(name = 'paper.pdf') {
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const pdfFile = new File([new Uint8Array([37, 80, 68, 70])], name, {
+      type: 'application/pdf',
+    });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [pdfFile] },
+    });
+    await screen.findByText(new RegExp(`選択中: ${name.replace('.', '.')}`));
+    return pdfFile;
+  }
+
+  it('probes duplicates metadata-only without staging bytes or calling ingest (ADR-07, Slice 1B)', async () => {
+    const arrayBufferSpy = vi.spyOn(Blob.prototype, 'arrayBuffer');
+    const onCheckDuplicate = vi.fn(async () => ({ item: dupItem, canonicalUrl: dupItem.url }));
+    const onStageAsset = vi.fn(async () => 'tok-1');
+    const props = renderDialog({ onCheckDuplicate, onStageAsset });
+    await dropPdf();
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+
+    await screen.findByText(/同じ URL のクリップが既に存在します/);
+    expect(onCheckDuplicate).toHaveBeenCalledWith('file:///local/paper.pdf');
+    expect(onStageAsset).not.toHaveBeenCalled();
+    expect(props.onIngestClip).not.toHaveBeenCalled();
+    expect(arrayBufferSpy).not.toHaveBeenCalled();
+  });
+
+  it('stages the asset once and ingests with the token when no duplicate exists (Slice 1B)', async () => {
+    const onCheckDuplicate = vi.fn(async () => null);
+    const onStageAsset = vi.fn(async () => 'tok-1');
+    const props = renderDialog({ onCheckDuplicate, onStageAsset });
+    await dropPdf();
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+
+    await waitFor(() => {
+      expect(props.onIngestClip).toHaveBeenCalledTimes(1);
+    });
+    expect(onStageAsset).toHaveBeenCalledTimes(1);
+    const input = props.onIngestClip.mock.calls[0]?.[0] as {
+      assetToken?: string;
+      originalFileBytes?: unknown;
+    };
+    expect(input.assetToken).toBe('tok-1');
+    expect(input.originalFileBytes).toBeUndefined();
+  });
+
+  it('reuses the staged token on retry after a failed ingest without re-transferring (Slice 1B)', async () => {
+    const onCheckDuplicate = vi.fn(async () => null);
+    const onStageAsset = vi.fn(async () => 'tok-retry');
+    let attempts = 0;
+    const onIngestClip = vi.fn(async (_input: unknown) => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('disk write failed');
+      return createdResult({});
+    });
+    renderDialog({ onCheckDuplicate, onStageAsset, onIngestClip });
+    await dropPdf();
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await screen.findByText('disk write failed');
+    expect(onStageAsset).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(onIngestClip).toHaveBeenCalledTimes(2);
+    });
+    expect(onStageAsset).toHaveBeenCalledTimes(1);
+    const second = onIngestClip.mock.calls[1]?.[0] as unknown as { assetToken?: string };
+    expect(second.assetToken).toBe('tok-retry');
+  });
+
+  it('never attaches a file-mode staged token to a URL-mode ingest (Slice 1B)', async () => {
+    let fileAttempts = 0;
+    const onIngestClip = vi.fn(async (_input: unknown) => {
+      fileAttempts += 1;
+      if (fileAttempts === 1) throw new Error('transient disk failure');
+      return createdResult({});
+    });
+    const onDiscardAsset = vi.fn(async (_token: string) => {});
+    render(
+      <ImportDialog
+        open
+        collections={[]}
+        maxImportSizeMb={100}
+        initialFile={null}
+        onClose={() => {}}
+        onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async () => 'tok-file-asset'}
+        onDiscardAsset={onDiscardAsset}
+        onOpenExistingItem={() => {}}
+      />,
+    );
+
+    // Stage a file asset through a failing ingest so the token is retained for retry.
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const pdfFile = new File([new Uint8Array([37, 80, 68, 70])], 'paper.pdf', {
+      type: 'application/pdf',
+    });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [pdfFile] },
+    });
+    await screen.findByText(/選択中: paper\.pdf/);
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await screen.findByText('transient disk failure');
+
+    // Switch to URL mode and ingest a URL instead: the file token must not leak into it.
+    fireEvent.click(screen.getByRole('tab', { name: 'URL を追加' }));
+    fireEvent.change(screen.getByLabelText('URL'), {
+      target: { value: 'https://example.com/article' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(onIngestClip).toHaveBeenCalledTimes(2);
+    });
+    const urlInput = onIngestClip.mock.calls[1]?.[0] as unknown as {
+      assetToken?: string;
+      url?: string;
+    };
+    expect(urlInput.url).toBe('https://example.com/article');
+    expect(urlInput.assetToken).toBeUndefined();
+  });
+
+  it('releases an unused staged token when a different successful ingest closes the dialog (Slice 1B)', async () => {
+    let fileAttempts = 0;
+    const onIngestClip = vi.fn(async (_input: unknown) => {
+      fileAttempts += 1;
+      if (fileAttempts === 1) throw new Error('transient disk failure');
+      return createdResult({});
+    });
+    const onDiscardAsset = vi.fn(async (_token: string) => {});
+    render(
+      <ImportDialog
+        open
+        collections={[]}
+        maxImportSizeMb={100}
+        initialFile={null}
+        onClose={() => {}}
+        onIngestClip={onIngestClip}
+        onCheckDuplicate={async () => null}
+        onStageAsset={async () => 'tok-file-asset'}
+        onDiscardAsset={onDiscardAsset}
+        onOpenExistingItem={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const pdfFile = new File([new Uint8Array([37, 80, 68, 70])], 'paper.pdf', {
+      type: 'application/pdf',
+    });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [pdfFile] },
+    });
+    await screen.findByText(/選択中: paper\.pdf/);
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await screen.findByText('transient disk failure');
+
+    fireEvent.click(screen.getByRole('tab', { name: 'URL を追加' }));
+    fireEvent.change(screen.getByLabelText('URL'), {
+      target: { value: 'https://example.com/other' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(onIngestClip).toHaveBeenCalledTimes(2);
+    });
+    // The successful URL ingest did not consume the file token server-side, so it must be
+    // released explicitly instead of leaking until the TTL sweep.
+    await waitFor(() => {
+      expect(onDiscardAsset).toHaveBeenCalledWith('tok-file-asset');
+    });
+  });
+
+  it('discards the staged token when the dialog closes after staging (Slice 1B)', async () => {
+    const onCheckDuplicate = vi.fn(async () => null);
+    const onStageAsset = vi.fn(async () => 'tok-close');
+    const onDiscardAsset = vi.fn(async () => {});
+    const onIngestClip = vi.fn(async () => {
+      throw new Error('ingest failed');
+    });
+    const props = renderDialog({ onCheckDuplicate, onStageAsset, onDiscardAsset, onIngestClip });
+    await dropPdf();
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await screen.findByText('ingest failed');
+
+    fireEvent.click(screen.getByRole('button', { name: 'キャンセル' }));
+    await waitFor(() => {
+      expect(onDiscardAsset).toHaveBeenCalledWith('tok-close');
+    });
+    expect(props.onClose).toHaveBeenCalled();
+  });
+
+  it('discards the staged token when the file is replaced (Slice 1B)', async () => {
+    const onCheckDuplicate = vi.fn(async () => null);
+    const onStageAsset = vi.fn(async () => 'tok-replace');
+    const onDiscardAsset = vi.fn(async () => {});
+    const onIngestClip = vi.fn(async () => {
+      throw new Error('ingest failed');
+    });
+    renderDialog({ onCheckDuplicate, onStageAsset, onDiscardAsset, onIngestClip });
+    await dropPdf('first.pdf');
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await screen.findByText('ingest failed');
+
+    await dropPdf('second.pdf');
+    await waitFor(() => {
+      expect(onDiscardAsset).toHaveBeenCalledWith('tok-replace');
+    });
+  });
+
+  it('stages sanitized SVG bytes identical to the display payload instead of the raw file (REQ-INGEST-04, Slice 1B)', async () => {
+    const onCheckDuplicate = vi.fn(async () => null);
+    let stagedBlobText = '';
+    const onStageAsset = vi.fn(async (blob: Blob) => {
+      stagedBlobText = await blob.text();
+      return 'tok-svg';
+    });
+    const props = renderDialog({ onCheckDuplicate, onStageAsset });
+
+    fireEvent.click(screen.getByRole('tab', { name: 'ローカルファイル' }));
+    const dangerous =
+      '<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>alert(2)</script><text x="1" y="9">keep-me</text></svg>';
+    const svgFile = new File([dangerous], 'diagram.svg', { type: 'image/svg+xml' });
+    fireEvent.drop(screen.getByLabelText('ファイルドロップ領域'), {
+      dataTransfer: { files: [svgFile] },
+    });
+    await screen.findByText(/選択中: diagram\.svg/);
+
+    fireEvent.click(screen.getByRole('button', { name: '取り込む' }));
+    await waitFor(() => {
+      expect(props.onIngestClip).toHaveBeenCalledTimes(1);
+    });
+    expect(onStageAsset).toHaveBeenCalledTimes(1);
+    expect(stagedBlobText).not.toContain('<script');
+    expect(stagedBlobText).not.toContain('onload');
+    expect(stagedBlobText).toContain('keep-me');
+    const input = props.onIngestClip.mock.calls[0]?.[0] as {
+      originalHtml?: string;
+      assetToken?: string;
+    };
+    // display payload and staged original are the same sanitized data
+    expect(input.originalHtml).toBe(stagedBlobText);
+    expect(input.assetToken).toBe('tok-svg');
   });
 });

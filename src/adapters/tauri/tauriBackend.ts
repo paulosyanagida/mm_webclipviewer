@@ -107,6 +107,18 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.ingestClip(input));
   }
 
+  async checkDuplicateClip(url: string): Promise<ClipItem | null> {
+    return this.callIpc(() => this.ipc.checkDuplicateClip(url));
+  }
+
+  async stageClipAsset(data: Blob): Promise<string | null> {
+    return this.callIpc(() => this.ipc.stageClipAsset(data));
+  }
+
+  async discardClipAsset(token: string): Promise<void> {
+    return this.callIpc(() => this.ipc.discardClipAsset(token));
+  }
+
   async getBundleChildren(bundleId: string): Promise<readonly BundleChild[]> {
     return this.callIpc(() => this.ipc.getBundleChildren(bundleId));
   }

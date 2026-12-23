@@ -711,6 +711,9 @@ export function App({ backend }: AppProps) {
           setDroppedFile(null);
         }}
         onIngestClip={actions.ingestClip}
+        onCheckDuplicate={actions.checkDuplicateClip}
+        onStageAsset={actions.stageClipAsset}
+        onDiscardAsset={actions.discardClipAsset}
         onOpenExistingItem={(id) => actions.selectItem(id, isNarrow)}
       />
 

@@ -358,15 +358,56 @@ pub fn update_item_url(
 }
 
 #[tauri::command]
-pub fn stage_ingest_asset(
+pub fn begin_ingest_asset(
+    state: State<'_, WorkspaceState>,
+    size_bytes: u64,
+) -> Result<String, String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.begin_ingest_asset(size_bytes).map_err(|e| e.to_string())
+}
+
+/// Appends one chunk to a disk-spooled ingest asset (Slice 1B).
+/// Raw frame format: `[1 byte token_len][token utf-8][chunk bytes]` — raw IPC bodies
+/// cannot carry sideband metadata, so the token travels inside the frame.
+#[tauri::command]
+pub fn append_ingest_asset_chunk(
     state: State<'_, WorkspaceState>,
     request: Request<'_>,
-) -> Result<String, String> {
-    let InvokeBody::Raw(bytes) = request.body() else {
-        return Err("expected raw binary ingest asset payload".into());
+) -> Result<(), String> {
+    let InvokeBody::Raw(frame) = request.body() else {
+        return Err("expected raw binary ingest asset chunk frame".into());
     };
+    let Some(&token_len) = frame.first() else {
+        return Err("empty ingest asset chunk frame".into());
+    };
+    let token_len = token_len as usize;
+    if token_len == 0 || frame.len() < 1 + token_len {
+        return Err("malformed ingest asset chunk frame".into());
+    }
+    let token = std::str::from_utf8(&frame[1..1 + token_len])
+        .map_err(|_| "invalid utf-8 ingest asset token".to_string())?;
+    let chunk = &frame[1 + token_len..];
     let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    Ok(ws.stage_ingest_asset(bytes.clone()))
+    ws.append_ingest_asset_chunk(token, chunk)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn discard_ingest_asset(state: State<'_, WorkspaceState>, token: String) -> Result<(), String> {
+    let mut ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.discard_ingest_asset(&token).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn check_clip_duplicate(
+    state: State<'_, WorkspaceState>,
+    url: String,
+) -> Result<Option<ClipItem>, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    Ok(ws
+        .check_clip_duplicate(&url)
+        .map_err(|e| e.to_string())?
+        .map(|(_, item)| item))
 }
 
 #[tauri::command]
@@ -528,7 +569,10 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use webclip_core::model::{ClipFormat, DuplicatePolicy, IngestClipInput, IngestClipResult};
 
-    use super::{LibraryWorkspace, WorkspaceState, ingest_clip, stage_ingest_asset};
+    use super::{
+        LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
+        discard_ingest_asset, ingest_clip,
+    };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
         InvokeRequest {
@@ -563,7 +607,12 @@ mod tests {
         };
         let app = tauri::test::mock_builder()
             .manage(state)
-            .invoke_handler(tauri::generate_handler![stage_ingest_asset, ingest_clip])
+            .invoke_handler(tauri::generate_handler![
+                begin_ingest_asset,
+                append_ingest_asset_chunk,
+                discard_ingest_asset,
+                ingest_clip
+            ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("build mock app");
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -573,12 +622,27 @@ mod tests {
         let pdf_bytes = b"%PDF-1.7\nraw-ipc-binary\n".to_vec();
         let token: String = get_ipc_response(
             &webview,
-            ipc_request("stage_ingest_asset", InvokeBody::Raw(pdf_bytes.clone())),
+            ipc_request(
+                "begin_ingest_asset",
+                InvokeBody::Json(serde_json::json!({ "sizeBytes": pdf_bytes.len() })),
+            ),
         )
-        .expect("stage raw asset")
+        .expect("begin staged asset")
         .deserialize()
         .expect("token response");
         assert!(!token.is_empty());
+
+        // Chunked raw frame: [1 byte token_len][token utf-8][chunk bytes]
+        let token_bytes = token.as_bytes();
+        let mut frame = Vec::with_capacity(1 + token_bytes.len() + pdf_bytes.len());
+        frame.push(token_bytes.len() as u8);
+        frame.extend_from_slice(token_bytes);
+        frame.extend_from_slice(&pdf_bytes);
+        get_ipc_response(
+            &webview,
+            ipc_request("append_ingest_asset_chunk", InvokeBody::Raw(frame)),
+        )
+        .expect("append raw chunk");
 
         let input = IngestClipInput {
             title: "Raw IPC PDF".into(),

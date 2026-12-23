@@ -700,6 +700,24 @@ export class MemoryBackend implements BackendPort {
     return next;
   }
 
+  async checkDuplicateClip(url: string): Promise<ClipItem | null> {
+    const canonicalUrl = normalizeCanonicalUrl(url);
+    if (!canonicalUrl) return null;
+    return (
+      this.items.find((it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl) ??
+      null
+    );
+  }
+
+  async stageClipAsset(_data: Blob): Promise<string | null> {
+    // Memory runtime never persists original binaries; staging is a no-op (Slice 1B).
+    return null;
+  }
+
+  async discardClipAsset(_token: string): Promise<void> {
+    // No-op: memory runtime does not stage assets.
+  }
+
   async ingestClip(input: IngestClipInput): Promise<IngestClipResult> {
     const canonicalUrl = normalizeCanonicalUrl(input.url);
     const today = new Date().toISOString().slice(0, 10);

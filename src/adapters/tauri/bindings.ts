@@ -37,6 +37,41 @@ export type IpcInvokeFn = <T>(
 
 export type BundleChildDto = BundleChild;
 
+const INGEST_ASSET_CHUNK_BYTES = 4 * 1024 * 1024;
+
+/**
+ * Streams an asset to the desktop disk-spool staging area in bounded chunks so neither
+ * the WebView nor the Rust side ever holds the whole payload in memory at once (Slice 1B).
+ * Frame format: `[1 byte token_len][token utf-8][chunk bytes]` because raw IPC bodies
+ * cannot carry sideband metadata.
+ */
+async function stageAssetChunked(invoker: IpcInvokeFn, data: Blob): Promise<string> {
+  const token = assertString(
+    await invoker<unknown>('begin_ingest_asset', { sizeBytes: data.size }),
+    'begin_ingest_asset',
+  );
+  const tokenBytes = new TextEncoder().encode(token);
+  try {
+    for (let offset = 0; offset < data.size; offset += INGEST_ASSET_CHUNK_BYTES) {
+      const slice = data.slice(offset, Math.min(offset + INGEST_ASSET_CHUNK_BYTES, data.size));
+      const chunk = new Uint8Array(await slice.arrayBuffer());
+      const frame = new Uint8Array(1 + tokenBytes.length + chunk.length);
+      frame[0] = tokenBytes.length;
+      frame.set(tokenBytes, 1);
+      frame.set(chunk, 1 + tokenBytes.length);
+      await invoker<unknown>('append_ingest_asset_chunk', frame);
+    }
+  } catch (err) {
+    try {
+      await invoker<void>('discard_ingest_asset', { token });
+    } catch {
+      // best-effort release of the partial spool
+    }
+    throw err;
+  }
+  return token;
+}
+
 export interface TauriIpcBindings {
   ping(): Promise<string>;
   listCollections(): Promise<readonly CollectionNode[]>;
@@ -53,6 +88,9 @@ export interface TauriIpcBindings {
   removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
   updateItemUrl(itemId: string, url: string): Promise<ClipItem | null>;
   ingestClip(input: IngestClipInput): Promise<IngestClipResult>;
+  checkDuplicateClip(url: string): Promise<ClipItem | null>;
+  stageClipAsset(data: Blob): Promise<string>;
+  discardClipAsset(token: string): Promise<void>;
   getBundleChildren(bundleId: string): Promise<readonly BundleChild[]>;
   reorderBundleChildren(
     bundleId: string,
@@ -274,15 +312,42 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       const res = await invoker<ClipItem | null>('update_item_url', { itemId, url });
       return res ?? null;
     },
+    async checkDuplicateClip(url: string) {
+      const res = await invoker<unknown>('check_clip_duplicate', { url });
+      if (res === null || res === undefined) return null;
+      return res as ClipItem;
+    },
+    async stageClipAsset(data: Blob) {
+      return stageAssetChunked(invoker, data);
+    },
+    async discardClipAsset(token: string) {
+      await invoker<void>('discard_ingest_asset', { token });
+    },
     async ingestClip(input: IngestClipInput) {
       const { originalFileBytes, ...serializableInput } = input;
       const wireInput: Record<string, unknown> = { ...serializableInput };
+      // Compatibility path: callers that still hand raw bytes to ingestClip get them
+      // staged through the same chunked disk-spool protocol; failed ingests release the
+      // internally staged token because callers cannot reference it for retries (Slice 1B).
       if (originalFileBytes !== undefined) {
-        const assetToken = assertString(
-          await invoker<unknown>('stage_ingest_asset', originalFileBytes),
-          'stage_ingest_asset',
+        const token = await stageAssetChunked(
+          invoker,
+          new Blob([originalFileBytes as unknown as BlobPart]),
         );
-        wireInput.assetToken = assetToken;
+        try {
+          return assertIngestResult(
+            await invoker<unknown>('ingest_clip', {
+              input: { ...wireInput, assetToken: token },
+            }),
+          );
+        } catch (err) {
+          try {
+            await invoker<void>('discard_ingest_asset', { token });
+          } catch {
+            // best-effort release; the token is otherwise reclaimed by TTL/startup sweep
+          }
+          throw err;
+        }
       }
       return assertIngestResult(await invoker<unknown>('ingest_clip', { input: wireInput }));
     },

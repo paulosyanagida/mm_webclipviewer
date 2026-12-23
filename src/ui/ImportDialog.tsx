@@ -33,6 +33,11 @@ export interface ImportDialogProps {
   readonly initialFile: File | null;
   readonly onClose: () => void;
   readonly onIngestClip: (input: IngestClipInput) => Promise<IngestClipResult | null>;
+  readonly onCheckDuplicate: (
+    url: string,
+  ) => Promise<{ readonly item: IngestClipResult['item']; readonly canonicalUrl: string } | null>;
+  readonly onStageAsset: (data: Blob) => Promise<string | null>;
+  readonly onDiscardAsset: (token: string) => Promise<void>;
   readonly onOpenExistingItem: (itemId: string) => void;
 }
 
@@ -61,6 +66,9 @@ export function ImportDialog({
   initialFile,
   onClose,
   onIngestClip,
+  onCheckDuplicate,
+  onStageAsset,
+  onDiscardAsset,
   onOpenExistingItem,
 }: ImportDialogProps) {
   const [mode, setMode] = useState<'url' | 'file'>('url');
@@ -82,6 +90,17 @@ export function ImportDialog({
   const [busy, setBusy] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const urlInputRef = useRef<HTMLInputElement>(null);
+  const stagedAssetTokenRef = useRef<string | null>(null);
+
+  const discardStagedToken = useCallback(() => {
+    const token = stagedAssetTokenRef.current;
+    stagedAssetTokenRef.current = null;
+    if (token) {
+      void onDiscardAsset(token).catch(() => {
+        // best-effort release; expired or consumed tokens are reclaimed server-side
+      });
+    }
+  }, [onDiscardAsset]);
 
   const collectionNames = collectCollectionNames(collections);
 
@@ -105,6 +124,7 @@ export function ImportDialog({
 
   const loadLocalFile = useCallback(
     async (file: File) => {
+      discardStagedToken();
       setErrorMsg(null);
       setDuplicateHit(null);
       setMode('file');
@@ -154,7 +174,7 @@ export function ImportDialog({
         setBody(`読み込み失敗のためリンクのみ保存されました: ${file.name}`);
       }
     },
-    [maxImportSizeMb],
+    [discardStagedToken, maxImportSizeMb],
   );
 
   useEffect(() => {
@@ -167,6 +187,12 @@ export function ImportDialog({
       window.setTimeout(() => urlInputRef.current?.focus(), 0);
     }
   }, [initialFile, loadLocalFile, open, resetForm]);
+
+  // Release any staged asset when the dialog unmounts or closes (Slice 1B explicit release).
+  useEffect(() => {
+    if (!open) discardStagedToken();
+    return () => discardStagedToken();
+  }, [discardStagedToken, open]);
 
   if (!open) return null;
 
@@ -182,7 +208,7 @@ export function ImportDialog({
 
   const buildInput = (
     duplicatePolicy: DuplicatePolicy,
-    originalFileBytes?: Uint8Array,
+    assetToken?: string | null,
   ): IngestClipInput => {
     const trimmedUrl = url.trim();
     const resolvedFormat = mode === 'url' ? detectFormatFromUrl(trimmedUrl) : format;
@@ -195,7 +221,7 @@ export function ImportDialog({
       tags: parseTags(),
       body: body.trim(),
       ...(originalHtml && !effectiveLinkOnly ? { originalHtml } : {}),
-      ...(originalFileBytes ? { originalFileBytes } : {}),
+      ...(assetToken ? { assetToken } : {}),
       excerpt: buildExcerpt(body.trim() || resolvedTitle),
       ...(fileSizeBytes > 0 ? { sizeBytes: fileSizeBytes } : {}),
       ...(fileName ? { fileName } : {}),
@@ -203,6 +229,20 @@ export function ImportDialog({
       ...(effectiveLinkOnly && failureReason.trim() ? { failureReason: failureReason.trim() } : {}),
       duplicatePolicy,
     };
+  };
+
+  const buildAssetBlob = (): Blob | null => {
+    if (!sourceFile) return null;
+    // SVG originals are the same sanitized UTF-8 data used for display (REQ-INGEST-04, Slice 1B).
+    if (fileName.toLowerCase().endsWith('.svg') && originalHtml !== undefined) {
+      return new Blob([originalHtml], { type: 'image/svg+xml' });
+    }
+    return sourceFile;
+  };
+
+  const handleDialogClose = () => {
+    discardStagedToken();
+    onClose();
   };
 
   const submitIngest = async (policy: DuplicatePolicy) => {
@@ -217,20 +257,57 @@ export function ImportDialog({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const originalFileBytes =
-        mode === 'file' && sourceFile && !effectiveLinkOnly && runtime !== 'singlehtml-memory'
-          ? new Uint8Array(await sourceFile.arrayBuffer())
-          : undefined;
-      const result = await onIngestClip(buildInput(policy, originalFileBytes));
+      // ADR-07 duplicate probing is metadata-only: original bytes are transferred exactly
+      // once, after the save is confirmed (Slice 1B).
+      if (policy === 'detect') {
+        const duplicate = await onCheckDuplicate(url.trim());
+        if (duplicate) {
+          setDuplicateHit({
+            status: 'duplicate_found',
+            item: duplicate.item,
+            canonicalUrl: duplicate.canonicalUrl,
+          });
+          return;
+        }
+      }
+      // A retained token belongs to the currently loaded file only: it must never be
+      // attached to a URL-mode or link-only ingest, where it would either corrupt the
+      // clip's original payload or leak the spool until TTL expiry (Slice 1B).
+      const needsAsset = Boolean(mode === 'file' && sourceFile && !effectiveLinkOnly);
+      let assetToken: string | null = null;
+      if (needsAsset) {
+        assetToken = stagedAssetTokenRef.current;
+        if (!assetToken) {
+          const blob = buildAssetBlob();
+          if (blob) {
+            assetToken = await onStageAsset(blob);
+            if (assetToken) stagedAssetTokenRef.current = assetToken;
+          }
+        }
+      }
+      const result = await onIngestClip(buildInput(policy, assetToken));
       if (!result) return;
       if (result.status === 'duplicate_found') {
         setDuplicateHit(result);
         return;
       }
+      if (assetToken) {
+        // The token is consumed server-side once the payload is persisted (Slice 1B).
+        stagedAssetTokenRef.current = null;
+      } else {
+        // This ingest never used the staged asset, so nothing consumes it server-side;
+        // release it explicitly instead of dropping the reference into a TTL leak.
+        discardStagedToken();
+      }
       setDuplicateHit(null);
       onClose();
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      if (message.includes('staged ingest asset')) {
+        // Token expired or was swept: re-stage on the next attempt instead of looping.
+        stagedAssetTokenRef.current = null;
+      }
+      setErrorMsg(message);
     } finally {
       setBusy(false);
     }
@@ -251,7 +328,7 @@ export function ImportDialog({
   const onDialogKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
     if (e.key === 'Escape') {
       e.preventDefault();
-      onClose();
+      handleDialogClose();
     }
   };
 
@@ -262,7 +339,7 @@ export function ImportDialog({
         className="vw-scrim-backdrop"
         aria-label="取り込みダイアログを閉じる"
         tabIndex={-1}
-        onClick={onClose}
+        onClick={handleDialogClose}
       />
       <div
         role="dialog"
@@ -277,7 +354,7 @@ export function ImportDialog({
             type="button"
             className="vw-ib"
             aria-label="取り込みダイアログを閉じる"
-            onClick={onClose}
+            onClick={handleDialogClose}
           >
             <CloseIcon size={12} />
           </button>
@@ -493,7 +570,7 @@ export function ImportDialog({
                   onClick={() => {
                     const targetId = duplicateHit.item.id;
                     setDuplicateHit(null);
-                    onClose();
+                    handleDialogClose();
                     onOpenExistingItem(targetId);
                   }}
                 >
@@ -520,7 +597,7 @@ export function ImportDialog({
           )}
 
           <div className="vw-alert-actions">
-            <button type="button" className="vw-btn" onClick={onClose}>
+            <button type="button" className="vw-btn" onClick={handleDialogClose}>
               <span className="vw-control-label">キャンセル</span>
             </button>
             <button

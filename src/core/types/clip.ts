@@ -265,6 +265,7 @@ export interface IngestClipInput {
   readonly body?: string;
   readonly originalHtml?: string;
   readonly originalFileBytes?: Uint8Array;
+  readonly assetToken?: string;
   readonly excerpt?: string;
   readonly sizeBytes?: number;
   readonly fileName?: string;

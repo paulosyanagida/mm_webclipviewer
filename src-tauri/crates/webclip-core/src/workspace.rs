@@ -132,9 +132,43 @@ pub struct LibraryWorkspace {
     state: StateStore,
     index: SearchIndex,
     patch_baseline: WorkspacePatchBaseline,
-    pending_ingest_assets: HashMap<String, Vec<u8>>,
+    staged_ingest_assets: HashMap<String, StagedIngestAsset>,
+    ingest_staging_ttl_seconds: u64,
     content_item_ids_since_baseline: HashSet<String>,
     structure_changes_since_baseline: usize,
+}
+
+/// Directory inside the workspace root where ingest assets are spooled to disk instead of
+/// being retained in memory (Slice 1B, REQ-INGEST-03). Tokens are memory-only; the directory
+/// is wiped on workspace open because no live token can reference leftovers after a restart.
+const INGEST_STAGING_DIR: &str = ".ingest-staging";
+/// Maximum number of concurrently staged assets (Slice 1B staging cap).
+const INGEST_STAGING_MAX_COUNT: usize = 4;
+/// Total staged bytes cap expressed as a multiple of the configured single-import limit.
+const INGEST_STAGING_TOTAL_MULTIPLIER: u64 = 2;
+/// Default time-to-live for staged assets; expired entries are swept lazily (Slice 1B).
+const DEFAULT_INGEST_STAGING_TTL_SECONDS: u64 = 3600;
+/// FNV-1a offset basis / prime for streaming staged-asset integrity verification.
+const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// Metadata for one disk-spooled staged ingest asset. The bytes live only in the spool
+/// file, never in process memory (Slice 1B).
+#[derive(Debug, Clone)]
+struct StagedIngestAsset {
+    rel_path: String,
+    declared_size: u64,
+    received: u64,
+    created: SystemTime,
+    hash: u64,
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
 }
 
 static INGEST_ASSET_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -197,12 +231,14 @@ impl LibraryWorkspace {
                 exported_at: current_iso_timestamp(),
                 items: HashMap::new(),
             },
-            pending_ingest_assets: HashMap::new(),
+            staged_ingest_assets: HashMap::new(),
+            ingest_staging_ttl_seconds: DEFAULT_INGEST_STAGING_TTL_SECONDS,
             content_item_ids_since_baseline: HashSet::new(),
             structure_changes_since_baseline: 0,
         };
         let has_active_items = workspace.state.get_nav_counts()?.all > 0;
         let rebuild_missing_index = has_active_items && workspace.index.document_count()? == 0;
+        workspace.clean_ingest_staging_dir()?;
         workspace.recover_link_only_annotation_migrations()?;
         if rebuild_missing_index {
             workspace.rebuild_index()?;
@@ -2332,22 +2368,284 @@ impl LibraryWorkspace {
         self.rescue_promoted_annotation_files()
     }
 
-    /// Stages raw bytes for the next manual ingest without serializing large binaries as JSON IPC.
-    /// The token is single-use; `ingest_clip` consumes and atomically writes the bytes as `original.<ext>`.
-    pub fn stage_ingest_asset(&mut self, bytes: Vec<u8>) -> String {
+    fn ingest_staging_dir(&self) -> PathBuf {
+        self.root.join(INGEST_STAGING_DIR)
+    }
+
+    /// Removes every file in the ingest staging spool directory. Tokens are memory-only,
+    /// so after a restart no live reference can exist; symlinked entries are unlinked rather
+    /// than traversed (Slice 1B crash-residue cleanup).
+    fn clean_ingest_staging_dir(&self) -> CoreResult<()> {
+        let dir = self.ingest_staging_dir();
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(err.into()),
+        };
+        if meta.file_type().is_symlink() {
+            fs::remove_file(&dir)?;
+            return Ok(());
+        }
+        if !meta.is_dir() {
+            fs::remove_file(&dir)?;
+            return Ok(());
+        }
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let entry_meta = entry.metadata()?;
+            if entry_meta.is_file() || entry_meta.file_type().is_symlink() {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweeps staged assets whose TTL expired, deleting their spool files (Slice 1B).
+    pub fn sweep_expired_ingest_assets(&mut self) -> CoreResult<usize> {
+        let ttl = self.ingest_staging_ttl_seconds;
+        let now = SystemTime::now();
+        let expired: Vec<String> = self
+            .staged_ingest_assets
+            .iter()
+            .filter(|(_, meta)| {
+                now.duration_since(meta.created)
+                    .map(|age| age.as_secs() >= ttl)
+                    .unwrap_or(true)
+            })
+            .map(|(token, _)| token.clone())
+            .collect();
+        let count = expired.len();
+        for token in expired {
+            self.discard_ingest_asset(&token)?;
+        }
+        Ok(count)
+    }
+
+    /// Overrides the staging TTL in seconds. Intended for tests and operations tuning.
+    pub fn set_ingest_staging_ttl_seconds(&mut self, seconds: u64) {
+        self.ingest_staging_ttl_seconds = seconds;
+    }
+
+    fn ingest_size_limit_bytes(&self) -> CoreResult<u64> {
+        let settings = self.state.get_app_settings()?;
+        Ok(u64::from(settings.max_import_size_mb) * 1024 * 1024)
+    }
+
+    /// Begins a disk-spooled staging session for one original asset (Slice 1B).
+    /// Enforces the single-asset size limit, a count cap, and a total-bytes cap.
+    pub fn begin_ingest_asset(&mut self, size_bytes: u64) -> CoreResult<String> {
+        let limit = self.ingest_size_limit_bytes()?;
+        if size_bytes > limit {
+            return Err(CoreError::InvalidInput(format!(
+                "staged asset size ({size_bytes} bytes) exceeds the configured import limit"
+            )));
+        }
+        self.sweep_expired_ingest_assets()?;
+        if self.staged_ingest_assets.len() >= INGEST_STAGING_MAX_COUNT {
+            return Err(CoreError::InvalidInput(format!(
+                "too many staged ingest assets (max {INGEST_STAGING_MAX_COUNT})"
+            )));
+        }
+        let total_cap = limit.saturating_mul(INGEST_STAGING_TOTAL_MULTIPLIER);
+        let staged_total: u64 = self
+            .staged_ingest_assets
+            .values()
+            .map(|meta| meta.declared_size)
+            .sum();
+        if staged_total.saturating_add(size_bytes) > total_cap {
+            return Err(CoreError::InvalidInput(
+                "staged ingest assets exceed the total bytes cap".into(),
+            ));
+        }
+
+        let dir = self.ingest_staging_dir();
+        if self.path_or_parent_is_symlink(&dir) {
+            return Err(CoreError::InvalidInput(
+                "ingest staging directory must not be a symlink".into(),
+            ));
+        }
+        fs::create_dir_all(&dir)?;
+
         let seq = INGEST_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let entropy = hash_text_deterministic(&format!(
-            "{seq}|{nanos}|{}|{}",
-            std::process::id(),
-            bytes.len()
+            "{seq}|{nanos}|{}|{size_bytes}",
+            std::process::id()
         ));
         let token = format!("ingest-asset-{nanos:x}-{seq:x}-{}", &entropy[..8]);
-        self.pending_ingest_assets.insert(token.clone(), bytes);
-        token
+        let rel_path = format!("{INGEST_STAGING_DIR}/{token}");
+        let abs_path = self.safe_join(&rel_path)?;
+        fs::write(&abs_path, b"")?;
+        self.staged_ingest_assets.insert(
+            token.clone(),
+            StagedIngestAsset {
+                rel_path,
+                declared_size: size_bytes,
+                received: 0,
+                created: SystemTime::now(),
+                hash: FNV1A_OFFSET,
+            },
+        );
+        Ok(token)
+    }
+
+    /// Appends one chunk to a staged asset spool file. Chunks are streamed to disk and
+    /// never accumulated in memory (Slice 1B).
+    pub fn append_ingest_asset_chunk(&mut self, token: &str, chunk: &[u8]) -> CoreResult<()> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        let ttl = self.ingest_staging_ttl_seconds;
+        let expired = self.staged_ingest_assets.get(token).map(|meta| {
+            SystemTime::now()
+                .duration_since(meta.created)
+                .map(|age| age.as_secs() >= ttl)
+                .unwrap_or(true)
+        });
+        let Some(expired) = expired else {
+            return Err(CoreError::InvalidInput(format!(
+                "staged ingest asset not found: {token}"
+            )));
+        };
+        if expired {
+            self.discard_ingest_asset(token)?;
+            return Err(CoreError::InvalidInput(format!(
+                "staged ingest asset expired: {token}"
+            )));
+        }
+        let (rel_path, declared, received, hash) = {
+            let meta = self
+                .staged_ingest_assets
+                .get(token)
+                .expect("meta checked above");
+            (
+                meta.rel_path.clone(),
+                meta.declared_size,
+                meta.received,
+                meta.hash,
+            )
+        };
+        let next_received = received.saturating_add(chunk.len() as u64);
+        if next_received > declared {
+            return Err(CoreError::InvalidInput(
+                "staged ingest asset received more bytes than declared".into(),
+            ));
+        }
+        let abs_path = self.safe_join(&rel_path)?;
+        use std::io::Write as _;
+        let mut file = fs::OpenOptions::new().append(true).open(&abs_path)?;
+        file.write_all(chunk)?;
+        file.flush()?;
+        let meta = self
+            .staged_ingest_assets
+            .get_mut(token)
+            .expect("meta checked above");
+        meta.hash = fnv1a_update(hash, chunk);
+        meta.received = next_received;
+        Ok(())
+    }
+
+    /// Discards a staged asset and deletes its spool file. Unknown tokens are a no-op so
+    /// that post-consumption cleanup is idempotent (Slice 1B explicit release).
+    pub fn discard_ingest_asset(&mut self, token: &str) -> CoreResult<()> {
+        if let Some(meta) = self.staged_ingest_assets.remove(token) {
+            let abs_path = self.safe_join(&meta.rel_path)?;
+            match fs::remove_file(&abs_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// Computes the FNV-1a hash and length of a file by streaming 64 KiB chunks.
+    fn hash_file_streaming(path: &Path) -> CoreResult<(u64, u64)> {
+        use std::io::Read as _;
+        let mut file = fs::File::open(path)?;
+        let mut buf = [0_u8; 64 * 1024];
+        let mut hash = FNV1A_OFFSET;
+        let mut len = 0_u64;
+        loop {
+            let read_len = file.read(&mut buf)?;
+            if read_len == 0 {
+                break;
+            }
+            hash = fnv1a_update(hash, &buf[..read_len]);
+            len += read_len as u64;
+        }
+        Ok((hash, len))
+    }
+
+    /// Moves a fully staged binary asset into place via rename within the same filesystem
+    /// and verifies the persisted content by streaming hash comparison. Removes the staging
+    /// entry on success (Slice 1B consume-on-write semantics).
+    fn persist_staged_binary(&mut self, token: &str, target: &Path) -> CoreResult<()> {
+        let meta = self
+            .staged_ingest_assets
+            .get(token)
+            .cloned()
+            .ok_or_else(|| {
+                CoreError::InvalidInput(format!("staged ingest asset not found: {token}"))
+            })?;
+        if meta.received != meta.declared_size {
+            return Err(CoreError::InvalidInput(format!(
+                "staged ingest asset incomplete: {} of {} bytes received",
+                meta.received, meta.declared_size
+            )));
+        }
+        let spool_path = self.safe_join(&meta.rel_path)?;
+        self.ensure_no_symlinked_workspace_path(target)?;
+        fs::rename(&spool_path, target)?;
+        self.staged_ingest_assets.remove(token);
+        let (hash, len) = Self::hash_file_streaming(target)?;
+        if hash != meta.hash || len != meta.received {
+            let _ = fs::remove_file(target);
+            return Err(CoreError::InvalidInput(format!(
+                "write verification failed for {}",
+                target.display()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reads a staged SVG spool, validates UTF-8, sanitizes active content, and verifies
+    /// safety before anything is persisted (REQ-INGEST-04, Slice 1B).
+    fn read_staged_sanitized_svg(&self, token: &str) -> CoreResult<Vec<u8>> {
+        let meta = self.staged_ingest_assets.get(token).ok_or_else(|| {
+            CoreError::InvalidInput(format!("staged ingest asset not found: {token}"))
+        })?;
+        if meta.received != meta.declared_size {
+            return Err(CoreError::InvalidInput(format!(
+                "staged ingest asset incomplete: {} of {} bytes received",
+                meta.received, meta.declared_size
+            )));
+        }
+        let spool_path = self.safe_join(&meta.rel_path)?;
+        let raw = fs::read(&spool_path)?;
+        crate::svg::sanitize_svg_bytes(&raw)
+    }
+
+    /// Removes the spool file and staging entry after the sanitized SVG content has been
+    /// written through the verified path (Slice 1B consume-on-write semantics).
+    fn finish_staged_svg(&mut self, token: &str) -> CoreResult<()> {
+        self.discard_ingest_asset(token)
+    }
+
+    /// Metadata-only duplicate lookup used by the ingest probe so duplicate checks do not
+    /// require transferring original bytes (ADR-07, Slice 1B).
+    pub fn check_clip_duplicate(&self, url: &str) -> CoreResult<Option<(String, ClipItem)>> {
+        let canonical = normalize_canonical_url(url);
+        if canonical.is_empty() {
+            return Ok(None);
+        }
+        Ok(self
+            .state
+            .find_active_by_canonical_url(&canonical)?
+            .map(|item| (canonical, item)))
     }
 
     /// Manual URL / local file ingest with ADR-07 duplicate URL detection & non-destructive update.
@@ -2356,10 +2654,45 @@ impl LibraryWorkspace {
         input: &IngestClipInput,
         now_iso: &str,
     ) -> CoreResult<IngestClipResult> {
-        let staged_asset = if let Some(token) = input.asset_token.as_deref() {
-            Some(self.pending_ingest_assets.remove(token).ok_or_else(|| {
-                CoreError::InvalidInput(format!("staged ingest asset not found: {token}"))
-            })?)
+        // Slice 1B: staged assets are looked up without consuming; the token is consumed
+        // only when the original bytes are actually persisted (never on duplicate detection
+        // or failure), so retries do not require re-transfer.
+        let staged_token = input.asset_token.clone();
+        let has_staged_asset = if let Some(token) = staged_token.as_deref() {
+            let Some(meta) = self.staged_ingest_assets.get(token) else {
+                return Err(CoreError::InvalidInput(format!(
+                    "staged ingest asset not found: {token}"
+                )));
+            };
+            // Completeness is validated up front so a truncated transfer never produces
+            // partial payload writes (Slice 1B).
+            if meta.received != meta.declared_size {
+                return Err(CoreError::InvalidInput(format!(
+                    "staged ingest asset incomplete: {} of {} bytes received",
+                    meta.received, meta.declared_size
+                )));
+            }
+            true
+        } else {
+            false
+        };
+        let staged_declared_size = staged_token
+            .as_deref()
+            .and_then(|token| self.staged_ingest_assets.get(token))
+            .map(|meta| meta.declared_size);
+        // SVG payloads are validated and sanitized up front so a rejection never leaves
+        // partial payload writes behind (REQ-INGEST-04, Slice 1B).
+        let is_svg = crate::svg::is_svg_file_name(input.file_name.as_deref());
+        let sanitized_svg_asset: Option<Vec<u8>> = if is_svg && has_staged_asset {
+            Some(self.read_staged_sanitized_svg(staged_token.as_deref().expect("token checked"))?)
+        } else {
+            None
+        };
+        let sanitized_svg_html: Option<String> = if is_svg {
+            match input.original_html.as_deref() {
+                Some(html) if !html.is_empty() => Some(crate::svg::sanitize_svg_str(html)?),
+                _ => None,
+            }
         } else {
             None
         };
@@ -2372,7 +2705,7 @@ impl LibraryWorkspace {
                 .as_deref()
                 .map_or(0, |b| b.len() as u64)
                 .max(input.original_html.as_deref().map_or(0, |h| h.len() as u64))
-                .max(staged_asset.as_ref().map_or(0, |bytes| bytes.len() as u64))
+                .max(staged_declared_size.unwrap_or(0))
         });
 
         let mut warning = input.failure_reason.clone();
@@ -2403,7 +2736,7 @@ impl LibraryWorkspace {
                             .original_html
                             .as_deref()
                             .is_some_and(|html| !html.is_empty())
-                        || staged_asset.is_some();
+                        || has_staged_asset;
                     let store_payload = !link_only && has_payload;
                     let mut next_path = existing.path.clone();
                     let mut next_link_only = existing.link_only.unwrap_or(false);
@@ -2448,16 +2781,20 @@ impl LibraryWorkspace {
                         if let Some(ref html) = input.original_html
                             && !html.is_empty()
                         {
+                            let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
                             self.write_bytes_verified(
                                 &item_dir.join("original.html"),
-                                html.as_bytes(),
+                                html_out.as_bytes(),
                             )?;
                         }
-                        if let Some(ref bytes) = staged_asset {
-                            self.write_bytes_verified(
-                                &item_dir.join(original_file_name(input)),
-                                bytes,
-                            )?;
+                        if let Some(token) = staged_token.as_deref() {
+                            let asset_target = item_dir.join(original_file_name(input));
+                            if let Some(ref sanitized) = sanitized_svg_asset {
+                                self.write_bytes_verified(&asset_target, sanitized)?;
+                                self.finish_staged_svg(token)?;
+                            } else {
+                                self.persist_staged_binary(token, &asset_target)?;
+                            }
                         }
                         next_link_only = false;
                     }
@@ -2579,10 +2916,17 @@ impl LibraryWorkspace {
             if let Some(ref html) = input.original_html
                 && !html.is_empty()
             {
-                self.write_bytes_verified(&item_dir.join("original.html"), html.as_bytes())?;
+                let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
+                self.write_bytes_verified(&item_dir.join("original.html"), html_out.as_bytes())?;
             }
-            if let Some(ref bytes) = staged_asset {
-                self.write_bytes_verified(&item_dir.join(original_file_name(input)), bytes)?;
+            if let Some(token) = staged_token.as_deref() {
+                let asset_target = item_dir.join(original_file_name(input));
+                if let Some(ref sanitized) = sanitized_svg_asset {
+                    self.write_bytes_verified(&asset_target, sanitized)?;
+                    self.finish_staged_svg(token)?;
+                } else {
+                    self.persist_staged_binary(token, &asset_target)?;
+                }
             }
         }
 
@@ -8312,7 +8656,14 @@ mod tests {
         assert_eq!(created.item.path, "");
 
         let pdf_bytes = b"%PDF-1.7\nbinary-original\n".to_vec();
-        let asset_token = ws.stage_ingest_asset(pdf_bytes.clone());
+        let asset_token = {
+            let token = ws
+                .begin_ingest_asset(pdf_bytes.clone().len() as u64)
+                .expect("begin staging");
+            ws.append_ingest_asset_chunk(&token, &pdf_bytes.clone())
+                .expect("append staging chunk");
+            token
+        };
         let mut update_input = ingest_html_input(
             "Paper PDF",
             "file:///local/paper.pdf",
@@ -8362,7 +8713,15 @@ mod tests {
         );
         create_input.format = ClipFormat::Image;
         create_input.file_name = Some("diagram.png".into());
-        create_input.asset_token = Some(reopened.stage_ingest_asset(png_bytes.clone()));
+        create_input.asset_token = Some({
+            let token = reopened
+                .begin_ingest_asset(png_bytes.clone().len() as u64)
+                .expect("begin staging");
+            reopened
+                .append_ingest_asset_chunk(&token, &png_bytes.clone())
+                .expect("append staging chunk");
+            token
+        });
         let created_binary = reopened
             .ingest_clip(&create_input, "2026-12-15T10:02:00Z")
             .expect("create with original binary");

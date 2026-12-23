@@ -38,6 +38,9 @@ export interface BackendPort {
   removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData>;
   updateItemUrl(itemId: string, url: string): Promise<ClipItem | null>;
   ingestClip(input: IngestClipInput): Promise<IngestClipResult>;
+  checkDuplicateClip(url: string): Promise<ClipItem | null>;
+  stageClipAsset(data: Blob): Promise<string | null>;
+  discardClipAsset(token: string): Promise<void>;
   getBundleChildren(bundleId: string): Promise<readonly BundleChild[]>;
   reorderBundleChildren(
     bundleId: string,
