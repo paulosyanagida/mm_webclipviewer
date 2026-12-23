@@ -202,15 +202,84 @@ function isEventHandlerAttr(nameLower: string): boolean {
 }
 
 function isJavascriptHref(nameLower: string, value: string): boolean {
-  if (nameLower !== 'href' && nameLower !== 'xlink:href') return false;
-  // ASCII-whitespace-only trim, mirroring the Rust scanner byte-for-byte.
+  // Any namespace prefix can be bound to the XLink namespace, so every `*:href` form is
+  // checked, not just the conventional `xlink` prefix (mirrors the Rust scanner).
+  if (nameLower !== 'href' && !nameLower.endsWith(':href')) return false;
+  // The XML parser decodes character references in attribute values before the scheme is
+  // resolved, so the check must decode them too — output bytes stay verbatim regardless.
+  const decoded = decodeXmlEntitiesForCheck(value);
   let start = 0;
-  while (start < value.length && isAsciiWsCode(value.charCodeAt(start))) start += 1;
-  return value.slice(start).toLowerCase().startsWith('javascript:');
+  while (start < decoded.length && decoded.charCodeAt(start) <= 0x20) start += 1;
+  return asciiLower(decoded.slice(start)).startsWith('javascript:');
+}
+
+/** ASCII-only lowercase, mirroring Rust `to_ascii_lowercase` exactly. */
+function asciiLower(input: string): string {
+  return input.replace(/[A-Z]/g, (c) => c.toLowerCase());
+}
+
+/**
+ * Decodes XML numeric character references (`&#..;` / `&#x..;`) and the five predefined
+ * entities for scheme checking only. Invalid or out-of-range code points are left as
+ * their literal source text — never throwing — and unknown entities stay verbatim
+ * (mirrors the Rust scanner byte-for-byte).
+ */
+function decodeXmlEntitiesForCheck(value: string): string {
+  if (!value.includes('&')) return value;
+  const len = value.length;
+  let out = '';
+  let i = 0;
+  while (i < len) {
+    if (value.charCodeAt(i) !== 38) {
+      out += value[i];
+      i += 1;
+      continue;
+    }
+    // Entity bodies are short ASCII-only forms; scan the candidate while it is made of
+    // alphanumerics or '#', then require the terminating ';'.
+    let j = i + 1;
+    while (
+      j < len &&
+      j - i <= 12 &&
+      ((value.charCodeAt(j) >= 48 && value.charCodeAt(j) <= 57) ||
+        (value.charCodeAt(j) >= 65 && value.charCodeAt(j) <= 90) ||
+        (value.charCodeAt(j) >= 97 && value.charCodeAt(j) <= 122) ||
+        value.charCodeAt(j) === 35)
+    ) {
+      j += 1;
+    }
+    if (j < len && value.charCodeAt(j) === 59 && j > i + 1) {
+      const body = value.slice(i + 1, j);
+      let decoded: string | null = null;
+      if (body === 'amp') decoded = '&';
+      else if (body === 'lt') decoded = '<';
+      else if (body === 'gt') decoded = '>';
+      else if (body === 'quot') decoded = '"';
+      else if (body === 'apos') decoded = "'";
+      else if (/^#[xX][0-9a-fA-F]+$/.test(body)) {
+        const cp = Number.parseInt(body.slice(2), 16);
+        if (cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) decoded = String.fromCodePoint(cp);
+      } else if (/^#[0-9]+$/.test(body)) {
+        const cp = Number.parseInt(body.slice(1), 10);
+        if (cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) decoded = String.fromCodePoint(cp);
+      }
+      if (decoded !== null) {
+        out += decoded;
+        i = j + 1;
+        continue;
+      }
+    }
+    out += '&';
+    i += 1;
+  }
+  return out;
 }
 
 function findCloseTagEnd(input: string, start: number, nameLower: string): number | null {
   const len = input.length;
+  // Nested same-named opens must not end the dropped region at the inner close tag:
+  // depth counts unmatched same-named starts (mirrors the Rust scanner).
+  let depth = 0;
   let i = start;
   while (i < len) {
     if (input.charCodeAt(i) !== 60) {
@@ -237,7 +306,10 @@ function findCloseTagEnd(input: string, start: number, nameLower: string): numbe
       let k = j;
       while (k < len && input.charCodeAt(k) !== 62) k += 1;
       const end = k < len ? k + 1 : len;
-      if (closeName === nameLower) return end;
+      if (closeName === nameLower) {
+        if (depth === 0) return end;
+        depth -= 1;
+      }
       i = end;
       continue;
     }
@@ -249,6 +321,9 @@ function findCloseTagEnd(input: string, start: number, nameLower: string): numbe
     ) {
       const tag = scanStartTag(input, i);
       if (tag) {
+        if (tag.nameLower === nameLower && !tag.selfClosing) {
+          depth += 1;
+        }
         i = tag.end;
         continue;
       }

@@ -375,3 +375,138 @@ fn update_replaces_existing_original_with_new_bytes() {
         "original must be atomically replaced with v2 bytes"
     );
 }
+
+/// Final review round: when an update overwrites the existing original but the catalog
+/// commit then fails, the previous original bytes and metadata must survive intact —
+/// the update must not lose the only copy of the old payload.
+#[test]
+fn failed_update_restores_previous_original_and_metadata() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    let v1: Vec<u8> = vec![1u8; 64];
+    let token1 = ws.begin_ingest_asset(v1.len() as u64).expect("begin v1");
+    ws.append_ingest_asset_chunk(&token1, &v1)
+        .expect("append v1");
+    let input_v1 = IngestClipInput {
+        title: "report".into(),
+        url: "file:///local/report.pdf".into(),
+        format: ClipFormat::Pdf,
+        collection: None,
+        tags: None,
+        body: Some("v1 body".into()),
+        original_html: None,
+        excerpt: None,
+        size_bytes: Some(v1.len() as u64),
+        file_name: Some("report.pdf".into()),
+        asset_token: Some(token1),
+        link_only: Some(false),
+        failure_reason: None,
+        duplicate_policy: DuplicatePolicy::Detect,
+    };
+    let created = ws
+        .ingest_clip(&input_v1, "2026-12-15T10:00:00Z")
+        .expect("create v1");
+    assert_eq!(created.status, "created");
+    let original_path = dir.path().join(&created.item.path).join("original.pdf");
+
+    // Force the catalog step to fail after the payload writes: replacing catalog.jsonl
+    // with a directory makes the read-modify-write of the catalog error out inside the
+    // commit window.
+    let catalog_path = dir.path().join("catalog.jsonl");
+    std::fs::remove_file(&catalog_path).expect("remove catalog file");
+    std::fs::create_dir(&catalog_path).expect("make catalog a directory");
+
+    let v2: Vec<u8> = vec![2u8; 96];
+    let token2 = ws.begin_ingest_asset(v2.len() as u64).expect("begin v2");
+    ws.append_ingest_asset_chunk(&token2, &v2)
+        .expect("append v2");
+    let input_v2 = IngestClipInput {
+        asset_token: Some(token2),
+        body: Some("v2 body".into()),
+        size_bytes: Some(v2.len() as u64),
+        duplicate_policy: DuplicatePolicy::Update,
+        ..input_v1.clone()
+    };
+    ws.ingest_clip(&input_v2, "2026-12-15T10:05:00Z")
+        .expect_err("catalog failure must abort the update");
+
+    // The previous original bytes are restored rather than lost to the failed overwrite.
+    let stored = std::fs::read(&original_path).expect("original.pdf must still exist");
+    assert_eq!(
+        stored, v1,
+        "failed update must restore the previous original bytes"
+    );
+    assert!(
+        !std::fs::read_dir(dir.path().join(&created.item.path))
+            .expect("read clip dir")
+            .any(|e| e
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ingest-backup-")),
+        "backup file must not remain after restore"
+    );
+
+    // Metadata also still reflects the pre-update clip: the catalog step never committed.
+    std::fs::remove_dir(&catalog_path).expect("restore catalog path");
+    let item = ws
+        .get_item(&created.item.id)
+        .expect("get item")
+        .expect("item must still exist");
+    assert_eq!(item.size, created.item.size, "size metadata unchanged");
+}
+
+/// Successful updates clean up their backup file once the catalog commit completes.
+#[test]
+fn successful_update_leaves_no_backup_residue() {
+    let dir = tempdir().expect("tempdir");
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+
+    let v1: Vec<u8> = vec![1u8; 32];
+    let token1 = ws.begin_ingest_asset(v1.len() as u64).expect("begin v1");
+    ws.append_ingest_asset_chunk(&token1, &v1)
+        .expect("append v1");
+    let input_v1 = IngestClipInput {
+        title: "report".into(),
+        url: "file:///local/report2.pdf".into(),
+        format: ClipFormat::Pdf,
+        collection: None,
+        tags: None,
+        body: Some("v1 body".into()),
+        original_html: None,
+        excerpt: None,
+        size_bytes: Some(v1.len() as u64),
+        file_name: Some("report2.pdf".into()),
+        asset_token: Some(token1),
+        link_only: Some(false),
+        failure_reason: None,
+        duplicate_policy: DuplicatePolicy::Detect,
+    };
+    let created = ws
+        .ingest_clip(&input_v1, "2026-12-15T10:00:00Z")
+        .expect("create v1");
+
+    let v2: Vec<u8> = vec![2u8; 48];
+    let token2 = ws.begin_ingest_asset(v2.len() as u64).expect("begin v2");
+    ws.append_ingest_asset_chunk(&token2, &v2)
+        .expect("append v2");
+    let input_v2 = IngestClipInput {
+        asset_token: Some(token2),
+        size_bytes: Some(v2.len() as u64),
+        duplicate_policy: DuplicatePolicy::Update,
+        ..input_v1.clone()
+    };
+    ws.ingest_clip(&input_v2, "2026-12-15T10:05:00Z")
+        .expect("update succeeds");
+    assert!(
+        !std::fs::read_dir(dir.path().join(&created.item.path))
+            .expect("read clip dir")
+            .any(|e| e
+                .expect("entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ingest-backup-")),
+        "no backup residue after committed update"
+    );
+}

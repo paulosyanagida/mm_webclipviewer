@@ -85,6 +85,51 @@
       "name": "mixed",
       "input": "<svg onload=\"x()\"><script>a()</script><!-- <script>b()</script> --><text><![CDATA[<script>c()</script>]]></text><a xlink:href=\"javascript:d()\">l</a></svg>",
       "expected": "<svg><!-- <script>b()</script> --><text><![CDATA[<script>c()</script>]]></text><a>l</a></svg>"
+    },
+    {
+      "name": "nested-foreignobject-with-trailing-shape",
+      "input": "<svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:foreignObject><svg><s:foreignObject><div>x</div></s:foreignObject></svg></s:foreignObject><rect width=\"10\" height=\"10\"/></svg>",
+      "expected": "<svg xmlns:s=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>"
+    },
+    {
+      "name": "nested-script-same-name",
+      "input": "<svg><script>var a=1;<script>var b=2;</script>alert(1)</script><text>ok</text></svg>",
+      "expected": "<svg><text>ok</text></svg>"
+    },
+    {
+      "name": "nested-script-selfclosing-inner",
+      "input": "<svg><script><script/>alert(1)</script><text>z</text></svg>",
+      "expected": "<svg><text>z</text></svg>"
+    },
+    {
+      "name": "href-namespaced-alias",
+      "input": "<svg><a q:href=\"javascript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-hex-charref",
+      "input": "<svg><a href=\"java&#x73;cript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-decimal-charref-uppercase",
+      "input": "<svg><a href=\"JAVA&#83;CRIPT:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-invalid-charref-kept-literal",
+      "input": "<svg><a href=\"java&#xD800;script:alert(1)\">x</a></svg>",
+      "expected": "<svg><a href=\"java&#xD800;script:alert(1)\">x</a></svg>"
+    },
+    {
+      "name": "href-leading-control-after-decode",
+      "input": "<svg><a href=\"&#x09;javascript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "benign-entity-value-preserved",
+      "input": "<svg><a href=\"https://example.com/?a=1&amp;b=2\">x</a></svg>",
+      "expected": "<svg><a href=\"https://example.com/?a=1&amp;b=2\">x</a></svg>"
     }
   ]
 }

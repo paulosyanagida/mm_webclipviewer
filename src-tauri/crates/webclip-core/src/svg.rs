@@ -150,13 +150,83 @@ fn is_event_handler_attr(name_lower: &str) -> bool {
 }
 
 fn is_javascript_href(name_lower: &str, value: &str) -> bool {
-    if name_lower != "href" && name_lower != "xlink:href" {
+    // Any namespace prefix can be bound to the XLink namespace, so every `*:href` form is
+    // checked, not just the conventional `xlink` prefix (Slice 1B final review round).
+    if name_lower != "href" && !name_lower.ends_with(":href") {
         return false;
     }
-    value
-        .trim_start_matches(ASCII_WS)
+    // The XML parser decodes character references in attribute values before the scheme is
+    // resolved, so the check must decode them too — output bytes stay verbatim regardless.
+    let decoded = decode_xml_entities_for_check(value);
+    decoded
+        .trim_start_matches(|c: char| (c as u32) <= 0x20)
         .to_ascii_lowercase()
         .starts_with("javascript:")
+}
+
+/// Decodes XML numeric character references (`&#..;` / `&#x..;`) and the five predefined
+/// entities for scheme checking only. Invalid or out-of-range code points are left as
+/// their literal source text — never panicking — and unknown entities stay verbatim,
+/// matching what an XML parser would resolve (Slice 1B final review round).
+fn decode_xml_entities_for_check(value: &str) -> String {
+    if !value.contains('&') {
+        return value.to_string();
+    }
+    let bytes = value.as_bytes();
+    let mut out = String::with_capacity(value.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'&' {
+            let ch_len = value[i..].chars().next().map_or(1, |c| c.len_utf8());
+            out.push_str(&value[i..i + ch_len]);
+            i += ch_len;
+            continue;
+        }
+        // Entity bodies are short ASCII-only forms; scan the candidate while it is made of
+        // alphanumerics or '#', then require the terminating ';'.
+        let mut j = i + 1;
+        while j < bytes.len()
+            && j - i <= 12
+            && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'#')
+        {
+            j += 1;
+        }
+        if j < bytes.len() && bytes[j] == b';' && j > i + 1 {
+            let body = &value[i + 1..j];
+            let decoded = match body {
+                "amp" => Some('&'),
+                "lt" => Some('<'),
+                "gt" => Some('>'),
+                "quot" => Some('"'),
+                "apos" => Some('\''),
+                _ => {
+                    if let Some(hex) = body.strip_prefix("#x").or_else(|| body.strip_prefix("#X")) {
+                        if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        } else {
+                            None
+                        }
+                    } else if let Some(dec) = body.strip_prefix('#') {
+                        if !dec.is_empty() && dec.chars().all(|c| c.is_ascii_digit()) {
+                            dec.parse::<u32>().ok().and_then(char::from_u32)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(c) = decoded {
+                out.push(c);
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push('&');
+        i += 1;
+    }
+    out
 }
 
 /// Finds the end of a `<![CDATA[`, `<!--`, `<?`, or `<!` region starting at `start`,
@@ -175,6 +245,9 @@ fn scan_inert_region(input: &str, start: usize, terminator: &str) -> usize {
 /// close tag is missing (caller drops through end of input).
 fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usize> {
     let bytes = input.as_bytes();
+    // Nested same-named opens must not end the dropped region at the inner close tag:
+    // depth counts unmatched same-named starts (Slice 1B final review round).
+    let mut depth = 0usize;
     while i < bytes.len() {
         if bytes[i] != b'<' {
             i += 1;
@@ -209,7 +282,10 @@ fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usi
             }
             let end = if k < bytes.len() { k + 1 } else { bytes.len() };
             if close_name == name_lower {
-                return Some(end);
+                if depth == 0 {
+                    return Some(end);
+                }
+                depth -= 1;
             }
             i = end;
             continue;
@@ -224,6 +300,9 @@ fn find_close_tag_end(input: &str, mut i: usize, name_lower: &str) -> Option<usi
                 || !bytes[i + 1].is_ascii())
             && let Some(tag) = scan_start_tag(input, i)
         {
+            if tag.name_lower == name_lower && !tag.self_closing {
+                depth += 1;
+            }
             i = tag.end;
             continue;
         }

@@ -127,6 +127,60 @@ struct LinkOnlyPromotionJournal {
 
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
 /// Designed to sit directly behind thin Tauri IPC commands (`src-tauri/src/commands.rs`).
+/// Backs up an existing original payload before an update overwrites it, restoring the
+/// previous bytes if the ingest fails before the catalog commit completes. The backup is
+/// a hard link (or a copy where hard links are unsupported) inside the same directory, so
+/// the replace-by-rename publish never mutates the saved inode (Slice 1B final review).
+#[derive(Default)]
+struct OriginalBackupGuard {
+    /// `(backup path, original target path)` pairs in workspace-absolute form.
+    entries: Vec<(PathBuf, PathBuf)>,
+    committed: bool,
+}
+
+impl OriginalBackupGuard {
+    /// Creates the backup for `target` when it already exists; a fresh target needs none.
+    fn backup(&mut self, target: &Path, token: &str) -> CoreResult<()> {
+        if fs::symlink_metadata(target).is_err() {
+            return Ok(());
+        }
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let backup_path = parent.join(format!(".ingest-backup-{token}"));
+        if backup_path.exists() {
+            // Stale residue of an interrupted earlier attempt with the same token.
+            fs::remove_file(&backup_path)?;
+        }
+        match fs::hard_link(target, &backup_path) {
+            Ok(()) => {}
+            Err(_) => {
+                fs::copy(target, &backup_path)?;
+            }
+        }
+        self.entries.push((backup_path, target.to_path_buf()));
+        Ok(())
+    }
+
+    /// Marks the catalog commit as completed: dropping now removes the backups instead of
+    /// restoring them.
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for OriginalBackupGuard {
+    fn drop(&mut self) {
+        for (backup, target) in std::mem::take(&mut self.entries) {
+            if self.committed {
+                let _ = fs::remove_file(&backup);
+            } else {
+                // Best-effort restore: the rename atomically replaces the half-published
+                // new payload with the previous original bytes.
+                let _ = fs::rename(&backup, &target);
+            }
+        }
+    }
+}
+
 pub struct LibraryWorkspace {
     root: PathBuf,
     state: StateStore,
@@ -2835,6 +2889,9 @@ impl LibraryWorkspace {
                     let promotes_link_only = store_payload
                         && (existing.path.is_empty() || existing.link_only.unwrap_or(false));
                     let mut promotion_journal = None;
+                    // Overwriting the existing original must not lose it when the update
+                    // fails before the catalog commit completes (Slice 1B final review).
+                    let mut backup_guard = OriginalBackupGuard::default();
 
                     if store_payload {
                         if next_path.is_empty() {
@@ -2885,6 +2942,10 @@ impl LibraryWorkspace {
                         }
                         if let Some(token) = staged_token.as_deref() {
                             let asset_target = item_dir.join(original_file_name(input));
+                            // Covers both the staged-binary publish and the sanitized SVG
+                            // write below: whichever path overwrites the original, the
+                            // previous bytes stay recoverable until the catalog commits.
+                            backup_guard.backup(&asset_target, token)?;
                             if let Some(ref sanitized) = sanitized_svg_asset {
                                 self.write_bytes_verified(&asset_target, sanitized)?;
                             } else {
@@ -2935,6 +2996,9 @@ impl LibraryWorkspace {
                         self.refresh_link_only_promotion_staging(&existing, journal, now_iso)?;
                     }
                     self.upsert_catalog_record_and_project(rec)?;
+                    // Catalog commit completed: the backup is released (deleted) rather
+                    // than restored; later failures cannot resurrect inconsistent bytes.
+                    backup_guard.commit();
                     if let Some(ref journal) = promotion_journal {
                         let projected_journal =
                             self.record_link_only_promotion_projected(journal, now_iso)?;
