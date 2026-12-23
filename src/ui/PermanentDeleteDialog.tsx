@@ -104,10 +104,10 @@ export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentD
 
         <div className="vw-alert-actions">
           <button ref={cancelBtnRef} type="button" className="vw-btn" onClick={onCancel}>
-            キャンセル
+            <span className="vw-control-label">キャンセル</span>
           </button>
           <button type="button" className="vw-btn is-danger" onClick={onConfirm}>
-            完全削除する
+            <span className="vw-control-label">完全削除する</span>
           </button>
         </div>
       </div>

@@ -3,7 +3,7 @@
 | ドキュメント                                                               | 内容                                                                                                           | 状態                  |
 | -------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- | --------------------- |
 | [core-beliefs.md](./core-beliefs.md)                                       | 開発・設計・エージェント運用の基本原則（Golden Principles）                                                    | Active                |
-| [05-decisions-adr.md](./05-decisions-adr.md)                               | プロダクトオーナー承認済み意思決定台帳（ADR-01〜ADR-10）                                                       | **Decided (v1.0)**    |
+| [05-decisions-adr.md](./05-decisions-adr.md)                               | プロダクトオーナー承認済み意思決定台帳（ADR-01〜ADR-15）                                                       | **Decided (v1.0)**    |
 | [01-dual-runtime-architecture.md](./01-dual-runtime-architecture.md)       | Tauri 2 ＆ Single-HTML 両立設計・ブラウザー保証マトリクス・`.webclip-patch.json` 再統合仕様                    | v1.1 (Spike Verified) |
 | [02-data-schema.md](./02-data-schema.md)                                   | ローカル正本・投影キャッシュ・正規化バンドル・12 色＋引用内メモ・`sync_outbox`・Two-Tier FTS5+2gram スキーマ   | v1.2 (Spike Verified) |
 | [03-raindrop-sync-spec.md](./03-raindrop-sync-spec.md)                     | Raindrop.io REST API v1 双方向同期（12 色・note・削除/完全削除・Test Token/OAuth・outbox・定期 ID 照合）       | v1.1 (Mock Verified)  |

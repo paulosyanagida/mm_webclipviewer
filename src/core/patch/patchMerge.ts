@@ -30,6 +30,34 @@ export function hashTextDeterministic(input: string): string {
   return hash.toString(16).padStart(16, '0');
 }
 
+function encodeUtf8Hex(input: string): string {
+  return [...new TextEncoder().encode(input)]
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function patchRescueMarkerPrefix(itemId: string, baseId: string, created: string): string {
+  return `patch-rescue-${encodeUtf8Hex(itemId)}-${encodeUtf8Hex(baseId)}-${encodeUtf8Hex(created)}-`;
+}
+
+/** Builds the provenance-carrying marker ID specified for rescued patch quotations. */
+export function buildPatchRescueMarkerId(
+  itemId: string,
+  baseId: string,
+  created: string,
+  attempt: number,
+): string {
+  return `${patchRescueMarkerPrefix(itemId, baseId, created)}${attempt}`;
+}
+
+function patchRescueMarkerAttempt(candidate: string, prefix: string): number | null {
+  if (!candidate.startsWith(prefix)) return null;
+  const suffix = candidate.slice(prefix.length);
+  if (!/^\d+$/.test(suffix)) return null;
+  const attempt = Number(suffix);
+  return Number.isSafeInteger(attempt) && String(attempt) === suffix ? attempt : null;
+}
+
 export interface SnapshotBaseline {
   readonly exportedAt: string;
   readonly items: ReadonlyMap<string, ClipItem>;
@@ -68,14 +96,26 @@ export function buildWebclipPatch(params: {
   readonly currentMarkersByItem: ReadonlyMap<string, readonly Marker[]>;
   readonly currentNotes: ReadonlyMap<string, string>;
   readonly sourceRuntime: RuntimeCapabilities['runtime'];
+  readonly contentItemIds?: ReadonlySet<string>;
+  readonly structureChanges?: number;
   readonly nowIso?: string;
 }): WebclipPatch {
   const nowIso = params.nowIso ?? new Date().toISOString();
   const changes: WebclipPatchItemChange[] = [];
+  const currentIds = new Set<string>();
+  let newItems = 0;
+  let contentItems = 0;
 
   for (const cur of params.currentItems) {
+    currentIds.add(cur.id);
     const base = params.baseline.items.get(cur.id);
-    if (!base) continue;
+    if (!base) {
+      newItems += 1;
+      continue;
+    }
+    if (params.contentItemIds?.has(cur.id)) {
+      contentItems += 1;
+    }
 
     const tagsAdd = cur.tags.filter((t) => !base.tags.includes(t));
     const tagsRemove = base.tags.filter((t) => !cur.tags.includes(t));
@@ -130,12 +170,23 @@ export function buildWebclipPatch(params: {
     });
   }
 
+  let removedItems = 0;
+  for (const baseId of params.baseline.items.keys()) {
+    if (!currentIds.has(baseId)) removedItems += 1;
+  }
+
   return {
     schema: 1,
     exportedAt: nowIso,
     baseSnapshotAt: params.baseline.exportedAt,
     sourceRuntime: params.sourceRuntime,
     items: changes,
+    outOfScope: {
+      newItems,
+      contentItems,
+      removedItems,
+      structureChanges: params.structureChanges ?? 0,
+    },
   };
 }
 
@@ -203,6 +254,55 @@ export function mergeWebclipPatchInMemory(params: {
   const nextNotes = new Map<string, string>(params.notes);
   const conflictFiles = new Map<string, string>();
   const conflicts: PatchConflict[] = [];
+  const markerOwner = new Map<string, string>();
+  const reservedMarkerIds = new Set<string>();
+  for (const [itemId, markers] of params.markersByItem.entries()) {
+    for (const marker of markers) {
+      reservedMarkerIds.add(marker.id);
+      if (!markerOwner.has(marker.id)) markerOwner.set(marker.id, itemId);
+    }
+  }
+  const patchOriginalMarkerIds = new Set<string>();
+  for (const change of params.patch.items) {
+    for (const marker of change.markers ?? []) {
+      patchOriginalMarkerIds.add(marker.id);
+    }
+  }
+  const assignedPatchMarkerIds = new Set<string>();
+  const collisionFreeMarkerId = (
+    baseId: string,
+    itemId: string,
+    created: string,
+    existingMarkers: readonly Marker[],
+  ): string => {
+    const rescuePrefix = patchRescueMarkerPrefix(itemId, baseId, created);
+    const priorRescues = existingMarkers
+      .filter((marker) => marker.created === created)
+      .map((marker) => ({
+        id: marker.id,
+        attempt: patchRescueMarkerAttempt(marker.id, rescuePrefix),
+      }))
+      .filter(
+        (entry): entry is { id: string; attempt: number } =>
+          entry.attempt !== null &&
+          !patchOriginalMarkerIds.has(entry.id) &&
+          !assignedPatchMarkerIds.has(entry.id),
+      )
+      .sort((a, b) => a.attempt - b.attempt);
+    const priorRescue = priorRescues[0];
+    if (priorRescue) return priorRescue.id;
+    if (!assignedPatchMarkerIds.has(baseId) && !markerOwner.has(baseId)) return baseId;
+
+    for (let attempt = 0; ; attempt += 1) {
+      const candidate = buildPatchRescueMarkerId(itemId, baseId, created, attempt);
+      if (patchOriginalMarkerIds.has(candidate) || assignedPatchMarkerIds.has(candidate)) continue;
+      const owner = markerOwner.get(candidate);
+      if (owner) continue;
+      if (reservedMarkerIds.has(candidate)) continue;
+      reservedMarkerIds.add(candidate);
+      return candidate;
+    }
+  };
 
   let appliedItems = 0;
   let skippedItems = 0;
@@ -259,10 +359,25 @@ export function mergeWebclipPatchInMemory(params: {
       const existing = nextMarkers.get(current.id) ?? [];
       const mergedById = new Map<string, Marker>(existing.map((m) => [m.id, m]));
       for (const incoming of change.markers) {
-        mergedById.set(incoming.id, {
+        const normalizedIncoming: Marker = {
           ...incoming,
           itemId: current.id,
           color: normalizeMarkerColor(incoming.color),
+        };
+        const owner = markerOwner.get(incoming.id);
+        const canReuseOwnedBaseId =
+          !assignedPatchMarkerIds.has(incoming.id) && owner === current.id;
+        const id = canReuseOwnedBaseId
+          ? incoming.id
+          : collisionFreeMarkerId(incoming.id, current.id, incoming.created, [
+              ...mergedById.values(),
+            ]);
+        if (!markerOwner.has(id)) markerOwner.set(id, current.id);
+        reservedMarkerIds.add(id);
+        assignedPatchMarkerIds.add(id);
+        mergedById.set(id, {
+          ...normalizedIncoming,
+          id,
         });
       }
       const mergedList = [...mergedById.values()].sort(

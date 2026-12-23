@@ -122,10 +122,18 @@ export interface ExternalNoteConflict {
   readonly viewerDraft: string;
 }
 
+export interface IngestNotice {
+  readonly itemId: string;
+  readonly title: string;
+  readonly status: 'created' | 'updated';
+}
+
 export interface ViewerState {
   readonly ready: boolean;
   readonly isLoading: boolean;
   readonly errorMessage: string | null;
+  readonly detailErrorMessage: string | null;
+  readonly operationError: string | null;
   readonly capabilities: RuntimeCapabilities | null;
   readonly theme: ThemeMode;
   readonly settings: AppSettings;
@@ -154,6 +162,8 @@ export interface ViewerState {
   readonly navCounts: NavCounts | null;
   readonly entries: readonly ListEntry[];
   readonly selectedId: string | null;
+  readonly selectedItem: ClipItem | null;
+  readonly ingestNotice: IngestNotice | null;
   readonly selectedMarkers: readonly Marker[];
   readonly selectedNote: string;
   readonly selectedNoteBaseHash: string;
@@ -183,7 +193,7 @@ export interface ViewerActions {
   readonly resetPaneWidths: () => void;
   readonly toggleTheme: () => void;
   readonly setTheme: (theme: ThemeMode) => void;
-  readonly updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  readonly updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   readonly setSettingsOpen: (open: boolean) => void;
   readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
@@ -211,6 +221,8 @@ export interface ViewerActions {
   readonly setPaletteOpen: (open: boolean) => void;
   readonly selectItem: (id: string, openMobileDoc?: boolean) => void;
   readonly selectRelative: (delta: -1 | 1) => void;
+  readonly openIngestedItem: (openMobileDoc?: boolean) => void;
+  readonly dismissIngestNotice: () => void;
   readonly toggleBundleExpand: (bundleId: string) => Promise<void>;
   readonly setBundleExpanded: (bundleId: string, open: boolean) => Promise<void>;
   readonly selectBundleChild: (bundleId: string, childId: string, openMobileDoc?: boolean) => void;
@@ -251,7 +263,11 @@ export interface ViewerActions {
   readonly updateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
   readonly deleteMarker: (itemId: string, markerId: string) => Promise<void>;
   readonly deleteAllMarkers: (itemId: string) => Promise<void>;
-  readonly saveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => Promise<void>;
+  readonly saveNote: (
+    itemId: string,
+    markdown: string,
+    options?: SaveNoteOptions,
+  ) => Promise<boolean>;
   readonly checkExternalNoteChange: (
     itemId: string,
     viewerDraft: string,
@@ -266,11 +282,42 @@ export interface ViewerActions {
   readonly undo: () => Promise<void>;
   readonly clearUndoHistory: () => void;
   readonly announce: (message: string) => void;
+  readonly dismissOperationError: () => void;
   readonly retry: () => void;
 }
 
 function toggleInList<T>(prev: readonly T[], value: T): readonly T[] {
   return prev.includes(value) ? prev.filter((x) => x !== value) : [...prev, value];
+}
+
+function guardVoidAction<Args extends unknown[]>(
+  label: string,
+  action: (...args: Args) => Promise<void>,
+  report: (label: string, err: unknown) => void,
+): (...args: Args) => Promise<void> {
+  return async (...args) => {
+    try {
+      await action(...args);
+    } catch (err) {
+      report(label, err);
+    }
+  };
+}
+
+function guardResultAction<Args extends unknown[], Result>(
+  label: string,
+  action: (...args: Args) => Promise<Result>,
+  report: (label: string, err: unknown) => void,
+  fallback: Result,
+): (...args: Args) => Promise<Result> {
+  return async (...args) => {
+    try {
+      return await action(...args);
+    } catch (err) {
+      report(label, err);
+      return fallback;
+    }
+  };
 }
 
 export function useViewerController(injectedBackend?: BackendPort): {
@@ -303,6 +350,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [navCounts, setNavCounts] = useState<NavCounts | null>(null);
   const [entries, setEntries] = useState<readonly ListEntry[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedItem, setSelectedItem] = useState<ClipItem | null>(null);
+  const [ingestNotice, setIngestNotice] = useState<IngestNotice | null>(null);
   const [selectedMarkers, setSelectedMarkers] = useState<readonly Marker[]>([]);
   const [selectedNote, setSelectedNote] = useState('');
   const [selectedNoteBaseHash, setSelectedNoteBaseHash] = useState(() => hashTextDeterministic(''));
@@ -327,12 +376,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [lastBackup, setLastBackup] = useState<BackupResult | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [detailErrorMessage, setDetailErrorMessage] = useState<string | null>(null);
+  const [operationError, setOperationError] = useState<string | null>(null);
   const [undoCount, setUndoCount] = useState(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const selectedIdRef = useRef<string | null>(null);
   const selectedNoteBaseHashRef = useRef<string>(hashTextDeterministic(''));
+  const loadedDetailItemIdRef = useRef<string | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const lastCheckedIdRef = useRef<string | null>(null);
 
@@ -407,54 +459,80 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setStatusAnnouncement(message);
   }, []);
 
-  const refreshList = useCallback(async () => {
-    if (!backend) return;
-    const seq = ++requestSeqRef.current;
-    setErrorMessage(null);
+  const reportOperationError = useCallback((label: string, err: unknown) => {
+    const detail = err instanceof Error ? err.message : String(err);
+    setOperationError(`${label}に失敗しました: ${detail}`);
+  }, []);
 
-    // REQ-LIST-06: Show SkeletonRow only when loading exceeds 400ms
-    const timer = window.setTimeout(() => {
-      if (requestSeqRef.current === seq) setIsLoading(true);
-    }, LOADING_SKELETON_DELAY_MS);
+  const dismissOperationError = useCallback(() => {
+    setOperationError(null);
+  }, []);
 
-    try {
-      const [cols, tags, counts, rows] = await Promise.all([
-        backend.listCollections(),
-        backend.listKnownTags(),
-        backend.getNavCounts(),
-        backend.queryItems({
-          nav,
-          search: committedSearch,
-          sort,
-          ...(filterFormats.length > 0 ? { formats: filterFormats } : {}),
-          ...(filterTags.length > 0 ? { tags: filterTags } : {}),
-          ...(filterColors.length > 0 ? { colors: filterColors } : {}),
-        }),
-      ]);
-      window.clearTimeout(timer);
-      if (requestSeqRef.current !== seq) return;
-      setIsLoading(false);
-      setCollections(cols);
-      setKnownTags(tags);
-      setNavCounts(counts);
-      setEntries(rows);
-      setCheckedIds((prev) => {
-        if (prev.length === 0) return prev;
-        const present = new Set(rows.map((r) => r.item.id));
-        const filtered = prev.filter((id) => present.has(id));
-        return filtered.length === prev.length ? prev : filtered;
-      });
-      setSelectedId((prev) => {
-        if (prev && rows.some((r) => r.item.id === prev)) return prev;
-        return rows[0]?.item.id ?? null;
-      });
-    } catch (err) {
-      window.clearTimeout(timer);
-      if (requestSeqRef.current !== seq) return;
-      setIsLoading(false);
-      setErrorMessage(err instanceof Error ? err.message : String(err));
-    }
-  }, [backend, nav, committedSearch, sort, filterFormats, filterTags, filterColors]);
+  const refreshList = useCallback(
+    async (options: { preserveSelection?: boolean } = {}) => {
+      if (!backend) return undefined;
+      const seq = ++requestSeqRef.current;
+      setErrorMessage(null);
+
+      // REQ-LIST-06: Show SkeletonRow only when loading exceeds 400ms
+      const timer = window.setTimeout(() => {
+        if (requestSeqRef.current === seq) setIsLoading(true);
+      }, LOADING_SKELETON_DELAY_MS);
+
+      try {
+        const [cols, tags, counts, rows] = await Promise.all([
+          backend.listCollections(),
+          backend.listKnownTags(),
+          backend.getNavCounts(),
+          backend.queryItems({
+            nav,
+            search: committedSearch,
+            sort,
+            ...(filterFormats.length > 0 ? { formats: filterFormats } : {}),
+            ...(filterTags.length > 0 ? { tags: filterTags } : {}),
+            ...(filterColors.length > 0 ? { colors: filterColors } : {}),
+          }),
+        ]);
+        window.clearTimeout(timer);
+        if (requestSeqRef.current !== seq) return;
+        setIsLoading(false);
+        setCollections(cols);
+        setKnownTags(tags);
+        setNavCounts(counts);
+        setEntries(rows);
+        setCheckedIds((prev) => {
+          if (prev.length === 0) return prev;
+          const present = new Set(rows.map((r) => r.item.id));
+          const filtered = prev.filter((id) => present.has(id));
+          return filtered.length === prev.length ? prev : filtered;
+        });
+        setSelectedItem((prev) => {
+          if (!prev) return prev;
+          const row = rows.find((r) => r.item.id === prev.id);
+          if (!row) return prev;
+          return {
+            ...row.item,
+            body: row.item.body || prev.body,
+            ...(prev.originalHtml ? { originalHtml: prev.originalHtml } : {}),
+          };
+        });
+        setSelectedId((prev) => {
+          if (prev && (options.preserveSelection || rows.some((r) => r.item.id === prev))) {
+            return prev;
+          }
+          return rows[0]?.item.id ?? null;
+        });
+        return rows;
+      } catch (err) {
+        window.clearTimeout(timer);
+        if (requestSeqRef.current !== seq) return;
+        setIsLoading(false);
+        setErrorMessage(err instanceof Error ? err.message : String(err));
+        return undefined;
+      }
+    },
+    [backend, nav, committedSearch, sort, filterFormats, filterTags, filterColors],
+  );
 
   useEffect(() => {
     void refreshList();
@@ -463,28 +541,52 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
       if (!backend) return;
-      const [mks, note, html, children, links] = await Promise.all([
-        backend.getMarkers(itemId),
-        backend.getNote(itemId),
-        backend.getOriginalHtml(itemId),
-        backend.getBundleChildren(itemId),
-        backend.getItemLinks(itemId),
-      ]);
-      if (selectedIdRef.current !== itemId) return;
-      const noteHash = hashTextDeterministic(note);
-      selectedNoteBaseHashRef.current = noteHash;
-      setSelectedMarkers(mks);
-      setSelectedNote(note);
-      setSelectedNoteBaseHash(noteHash);
-      setSelectedLinks(links);
-      setSelectedOriginalHtml(html);
-      if (children.length > 0) {
-        setBundleChildrenById((prev) => ({ ...prev, [itemId]: children }));
-        setActiveBundleChildId((prev) =>
-          prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
-        );
-      } else {
-        setActiveBundleChildId(null);
+      try {
+        const [item, mks, note, html, children, links] = await Promise.all([
+          backend.getItem(itemId),
+          backend.getMarkers(itemId),
+          backend.getNote(itemId),
+          backend.getOriginalHtml(itemId),
+          backend.getBundleChildren(itemId),
+          backend.getItemLinks(itemId),
+        ]);
+        if (selectedIdRef.current !== itemId) return;
+        if (!item) {
+          throw new Error('選択されたアイテムが見つかりません');
+        }
+        const noteHash = hashTextDeterministic(note);
+        selectedNoteBaseHashRef.current = noteHash;
+        loadedDetailItemIdRef.current = itemId;
+        setSelectedItem(item);
+        setDetailErrorMessage(null);
+        setSelectedMarkers(mks);
+        setSelectedNote(note);
+        setSelectedNoteBaseHash(noteHash);
+        setSelectedLinks(links);
+        setSelectedOriginalHtml(html);
+        if (children.length > 0) {
+          setBundleChildrenById((prev) => ({ ...prev, [itemId]: children }));
+          setActiveBundleChildId((prev) =>
+            prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
+          );
+        } else {
+          setActiveBundleChildId(null);
+        }
+      } catch (err) {
+        if (selectedIdRef.current !== itemId) return;
+        if (loadedDetailItemIdRef.current !== itemId) {
+          const emptyHash = hashTextDeterministic('');
+          selectedNoteBaseHashRef.current = emptyHash;
+          setSelectedItem(null);
+          setSelectedMarkers([]);
+          setSelectedNote('');
+          setSelectedNoteBaseHash(emptyHash);
+          setExternalNoteConflict(null);
+          setSelectedLinks({ outgoing: [], backlinks: [] });
+          setSelectedOriginalHtml(null);
+          setActiveBundleChildId(null);
+        }
+        setDetailErrorMessage(err instanceof Error ? err.message : String(err));
       }
     },
     [backend],
@@ -494,6 +596,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
     if (!backend || !selectedId) {
       const emptyHash = hashTextDeterministic('');
       selectedNoteBaseHashRef.current = emptyHash;
+      loadedDetailItemIdRef.current = null;
+      setSelectedItem(null);
+      setDetailErrorMessage(null);
       setSelectedMarkers([]);
       setSelectedNote('');
       setSelectedNoteBaseHash(emptyHash);
@@ -504,55 +609,19 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setFocusedMarkerId(null);
       return;
     }
-    let active = true;
+    loadedDetailItemIdRef.current = null;
+    setSelectedItem(null);
+    setDetailErrorMessage(null);
     setFocusedMarkerId(null);
     setExternalNoteConflict(null);
     setImageZoom(100);
-    void Promise.all([
-      backend.getMarkers(selectedId),
-      backend.getNote(selectedId),
-      backend.getOriginalHtml(selectedId),
-      backend.getBundleChildren(selectedId),
-      backend.getItemLinks(selectedId),
-    ])
-      .then(([mks, note, html, children, links]) => {
-        if (!active) return;
-        const noteHash = hashTextDeterministic(note);
-        selectedNoteBaseHashRef.current = noteHash;
-        setSelectedMarkers(mks);
-        setSelectedNote(note);
-        setSelectedNoteBaseHash(noteHash);
-        setSelectedLinks(links);
-        setSelectedOriginalHtml(html);
-        if (children.length > 0) {
-          setBundleChildrenById((prev) => ({ ...prev, [selectedId]: children }));
-          setActiveBundleChildId((prev) =>
-            prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
-          );
-        } else {
-          setActiveBundleChildId(null);
-        }
-      })
-      .catch(() => {
-        if (!active) return;
-        const emptyHash = hashTextDeterministic('');
-        selectedNoteBaseHashRef.current = emptyHash;
-        setSelectedMarkers([]);
-        setSelectedNote('');
-        setSelectedNoteBaseHash(emptyHash);
-        setSelectedLinks({ outgoing: [], backlinks: [] });
-        setSelectedOriginalHtml(null);
-        setActiveBundleChildId(null);
-      });
-    return () => {
-      active = false;
-    };
-  }, [backend, selectedId]);
+    void reloadSelectedDetail(selectedId);
+  }, [backend, reloadSelectedDetail, selectedId]);
 
   // REQ-INSP-02 & REQ-DOC-03a: Auto-fallback outline tab on image/video and reset non-HTML view mode
   useEffect(() => {
-    const activeItem = entries.find((e) => e.item.id === selectedId)?.item;
-    if (!activeItem) return;
+    if (!selectedItem) return;
+    const activeItem = selectedItem;
     if (
       (activeItem.format === 'image' || activeItem.format === 'video') &&
       inspectorTab === 'outline'
@@ -562,7 +631,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     if (activeItem.format !== 'html' && activeItem.format !== 'bundle' && docViewMode !== 'md') {
       setDocViewModeState('md');
     }
-  }, [docViewMode, entries, inspectorTab, selectedId]);
+  }, [docViewMode, inspectorTab, selectedItem]);
 
   const cycleLeftStage = useCallback(() => {
     setLeftStage((prev) => (prev === 2 ? 1 : prev === 1 ? 0 : 2));
@@ -585,17 +654,25 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, []);
 
   const updateSettings = useCallback(
-    async (patch: Partial<AppSettings>) => {
-      const next: AppSettings = { ...settingsRef.current, ...patch };
+    async (patch: Partial<AppSettings>): Promise<boolean> => {
+      const previous = settingsRef.current;
+      const next: AppSettings = { ...previous, ...patch };
       settingsRef.current = next;
       setSettings(next);
-      if (backend) {
+      if (!backend) return true;
+      try {
         const saved = await backend.saveAppSettings(next);
         settingsRef.current = saved;
         setSettings(saved);
+        return true;
+      } catch (err) {
+        settingsRef.current = previous;
+        setSettings(previous);
+        reportOperationError('設定保存', err);
+        return false;
       }
     },
-    [backend],
+    [backend, reportOperationError],
   );
 
   const setTheme = useCallback(
@@ -710,6 +787,20 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const selectItem = useCallback((id: string, openMobileDoc = false) => {
     setSelectedId(id);
     if (openMobileDoc) setMobilePane('doc');
+  }, []);
+
+  const openIngestedItem = useCallback(
+    (openMobileDoc = false) => {
+      if (!ingestNotice) return;
+      clearAllFilters();
+      selectItem(ingestNotice.itemId, openMobileDoc);
+      setIngestNotice(null);
+    },
+    [clearAllFilters, ingestNotice, selectItem],
+  );
+
+  const dismissIngestNotice = useCallback(() => {
+    setIngestNotice(null);
   }, []);
 
   const selectRelative = useCallback(
@@ -888,51 +979,57 @@ export function useViewerController(injectedBackend?: BackendPort): {
   );
 
   const saveNote = useCallback(
-    async (itemId: string, markdown: string, options: SaveNoteOptions = {}) => {
-      if (!backend) return;
-      const trimmed = markdown.trim();
-      if (selectedIdRef.current === itemId) {
-        const extCheck = await backend.checkExternalNoteChange(
-          itemId,
-          selectedNoteBaseHashRef.current,
-        );
-        if (extCheck.changed && extCheck.diskNote.trim() !== trimmed) {
-          setExternalNoteConflict({
+    async (itemId: string, markdown: string, options: SaveNoteOptions = {}): Promise<boolean> => {
+      if (!backend) return false;
+      try {
+        const trimmed = markdown.trim();
+        if (selectedIdRef.current === itemId) {
+          const extCheck = await backend.checkExternalNoteChange(
             itemId,
-            externalNote: extCheck.diskNote,
-            viewerDraft: trimmed,
-          });
-          setStatusAnnouncement('外部エディターとのメモ競合を検知しました');
-          return;
+            selectedNoteBaseHashRef.current,
+          );
+          if (extCheck.changed && extCheck.diskNote.trim() !== trimmed) {
+            setExternalNoteConflict({
+              itemId,
+              externalNote: extCheck.diskNote,
+              viewerDraft: trimmed,
+            });
+            setStatusAnnouncement('外部エディターとのメモ競合を検知しました');
+            return false;
+          }
         }
+        const prevNote = options.previousNote ?? (await backend.getNote(itemId));
+        await backend.saveNote(itemId, trimmed);
+        const nextHash = hashTextDeterministic(trimmed);
+        if (selectedIdRef.current === itemId) {
+          selectedNoteBaseHashRef.current = nextHash;
+          setSelectedNote(trimmed);
+          setSelectedNoteBaseHash(nextHash);
+          setExternalNoteConflict(null);
+        }
+        if (options.recordUndo && prevNote.trim() !== trimmed) {
+          pushUndo({
+            label: 'メモ編集',
+            undo: async () => {
+              await backend.saveNote(itemId, prevNote);
+              const prevHash = hashTextDeterministic(prevNote);
+              if (selectedIdRef.current === itemId) {
+                selectedNoteBaseHashRef.current = prevHash;
+                setSelectedNote(prevNote);
+                setSelectedNoteBaseHash(prevHash);
+              }
+              await refreshList();
+            },
+          });
+        }
+        await refreshList();
+        return true;
+      } catch (err) {
+        reportOperationError('メモ保存', err);
+        return false;
       }
-      const prevNote = options.previousNote ?? (await backend.getNote(itemId));
-      await backend.saveNote(itemId, trimmed);
-      const nextHash = hashTextDeterministic(trimmed);
-      if (selectedIdRef.current === itemId) {
-        selectedNoteBaseHashRef.current = nextHash;
-        setSelectedNote(trimmed);
-        setSelectedNoteBaseHash(nextHash);
-        setExternalNoteConflict(null);
-      }
-      if (options.recordUndo && prevNote.trim() !== trimmed) {
-        pushUndo({
-          label: 'メモ編集',
-          undo: async () => {
-            await backend.saveNote(itemId, prevNote);
-            const prevHash = hashTextDeterministic(prevNote);
-            if (selectedIdRef.current === itemId) {
-              selectedNoteBaseHashRef.current = prevHash;
-              setSelectedNote(prevNote);
-              setSelectedNoteBaseHash(prevHash);
-            }
-            await refreshList();
-          },
-        });
-      }
-      await refreshList();
     },
-    [backend, pushUndo, refreshList],
+    [backend, pushUndo, refreshList, reportOperationError],
   );
 
   const loadBundleChildren = useCallback(
@@ -1366,12 +1463,25 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (!backend) return null;
       const result = await backend.ingestClip(input);
       if (result.status === 'created' || result.status === 'updated') {
-        await refreshList();
-        setSelectedId(result.item.id);
-        await reloadSelectedDetail(result.item.id);
+        const rows = await refreshList({ preserveSelection: true });
+        const visibleInCurrentList = rows?.some((row) => row.item.id === result.item.id) ?? false;
         const verb = result.status === 'created' ? '取り込みました' : '本文を更新しました';
         const warn = result.warning ? `（${result.warning}）` : '';
-        setStatusAnnouncement(`${result.item.title} を${verb}${warn}`);
+        if (visibleInCurrentList) {
+          setIngestNotice(null);
+          setSelectedId(result.item.id);
+          await reloadSelectedDetail(result.item.id);
+          setStatusAnnouncement(`${result.item.title} を${verb}${warn}`);
+        } else {
+          setIngestNotice({
+            itemId: result.item.id,
+            title: result.item.title,
+            status: result.status,
+          });
+          setStatusAnnouncement(
+            `${result.item.title} を${verb}${warn}。現在の絞り込み対象外のため選択は保持しました`,
+          );
+        }
       }
       return result;
     },
@@ -1446,12 +1556,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
         const opened = await backend.openInExternalEditor(itemId, kind);
         setStatusAnnouncement(`外部エディターで開きました: ${opened}`);
       } catch (err) {
-        setStatusAnnouncement(
-          `外部エディター起動に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        reportOperationError('外部エディター起動', err);
       }
     },
-    [backend],
+    [backend, reportOperationError],
   );
 
   const revealInFinder = useCallback(
@@ -1461,12 +1569,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
         const revealed = await backend.revealInFileManager(itemId);
         setStatusAnnouncement(`ファイルマネージャーで表示しました: ${revealed}`);
       } catch (err) {
-        setStatusAnnouncement(
-          `ファイル表示に失敗しました: ${err instanceof Error ? err.message : String(err)}`,
-        );
+        reportOperationError('ファイルマネージャー表示', err);
       }
     },
-    [backend],
+    [backend, reportOperationError],
   );
 
   const undo = useCallback(async () => {
@@ -1489,6 +1595,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       ready: backend !== null && navCounts !== null,
       isLoading,
       errorMessage,
+      detailErrorMessage,
+      operationError,
       capabilities,
       theme,
       settings,
@@ -1517,6 +1625,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       navCounts,
       entries,
       selectedId,
+      selectedItem,
+      ingestNotice,
       selectedMarkers,
       selectedNote,
       selectedNoteBaseHash,
@@ -1549,7 +1659,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setSettingsOpen,
       setImportDialogOpen,
       setNav,
-      createCollection,
+      createCollection: guardVoidAction('コレクション作成', createCollection, reportOperationError),
       setSearchInput,
       commitSearch,
       removeSearchChip,
@@ -1573,50 +1683,81 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setPaletteOpen,
       selectItem,
       selectRelative,
-      toggleBundleExpand,
-      setBundleExpanded,
+      openIngestedItem,
+      dismissIngestNotice,
+      toggleBundleExpand: guardVoidAction(
+        'バンドル展開切替',
+        toggleBundleExpand,
+        reportOperationError,
+      ),
+      setBundleExpanded: guardVoidAction(
+        'バンドル展開状態変更',
+        setBundleExpanded,
+        reportOperationError,
+      ),
       selectBundleChild,
-      reorderBundleChildren,
+      reorderBundleChildren: guardVoidAction(
+        'バンドル順序変更',
+        reorderBundleChildren,
+        reportOperationError,
+      ),
       toggleCheckItem,
       selectAllChecked,
       clearChecked,
-      bulkCreateBundle,
-      bulkAddTag,
-      bulkMoveCollection,
-      bulkToggleRead,
-      addItemTag,
-      removeItemTag,
-      moveItemCollection,
-      updateItemUrl,
-      addItemLink,
-      removeItemLink,
+      bulkCreateBundle: guardVoidAction('バンドル作成', bulkCreateBundle, reportOperationError),
+      bulkAddTag: guardVoidAction('一括タグ追加', bulkAddTag, reportOperationError),
+      bulkMoveCollection: guardVoidAction(
+        '一括コレクション移動',
+        bulkMoveCollection,
+        reportOperationError,
+      ),
+      bulkToggleRead: guardVoidAction('一括既読切替', bulkToggleRead, reportOperationError),
+      addItemTag: guardVoidAction('タグ追加', addItemTag, reportOperationError),
+      removeItemTag: guardVoidAction('タグ削除', removeItemTag, reportOperationError),
+      moveItemCollection: guardVoidAction(
+        'コレクション変更',
+        moveItemCollection,
+        reportOperationError,
+      ),
+      updateItemUrl: guardVoidAction('URL 更新', updateItemUrl, reportOperationError),
+      addItemLink: guardVoidAction('リンク追加', addItemLink, reportOperationError),
+      removeItemLink: guardVoidAction('リンク解除', removeItemLink, reportOperationError),
       ingestClip,
-      trashItems,
-      restoreItems,
+      trashItems: guardVoidAction('ゴミ箱への移動', trashItems, reportOperationError),
+      restoreItems: guardVoidAction('ゴミ箱からの復元', restoreItems, reportOperationError),
       requestPurgeItems,
       cancelPurge,
-      confirmPurgeItems,
+      confirmPurgeItems: guardVoidAction('完全削除', confirmPurgeItems, reportOperationError),
       setPatchDialogOpen,
-      exportPatch,
+      exportPatch: guardResultAction('差分パッチ書き出し', exportPatch, reportOperationError, null),
       importPatchJson,
-      toggleFav,
-      toggleRead,
-      createMarker,
-      updateMarkerColor,
-      updateMarkerNote,
-      deleteMarker,
-      deleteAllMarkers,
+      toggleFav: guardVoidAction('お気に入り切替', toggleFav, reportOperationError),
+      toggleRead: guardVoidAction('既読切替', toggleRead, reportOperationError),
+      createMarker: guardResultAction('マーカー作成', createMarker, reportOperationError, null),
+      updateMarkerColor: guardVoidAction('引用色変更', updateMarkerColor, reportOperationError),
+      updateMarkerNote: guardVoidAction('引用メモ保存', updateMarkerNote, reportOperationError),
+      deleteMarker: guardVoidAction('引用削除', deleteMarker, reportOperationError),
+      deleteAllMarkers: guardVoidAction('引用の一括削除', deleteAllMarkers, reportOperationError),
       saveNote,
-      checkExternalNoteChange,
-      resolveExternalConflict,
+      checkExternalNoteChange: guardVoidAction(
+        '外部メモ変更確認',
+        checkExternalNoteChange,
+        reportOperationError,
+      ),
+      resolveExternalConflict: guardVoidAction(
+        'メモ競合解決',
+        resolveExternalConflict,
+        reportOperationError,
+      ),
       dismissExternalConflict,
       exportBackup,
       clearCache,
       openExternalEditor,
       revealInFinder,
-      undo,
+      undo: guardVoidAction('操作の取り消し', undo, reportOperationError),
       clearUndoHistory,
       announce,
+      dismissOperationError,
       retry,
     },
   };

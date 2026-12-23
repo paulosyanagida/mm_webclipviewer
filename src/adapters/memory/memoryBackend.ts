@@ -122,6 +122,8 @@ export class MemoryBackend implements BackendPort {
   private readonly markersByItem: Map<string, Marker[]>;
   private readonly notes: Map<string, string>;
   private readonly baseline: SnapshotBaseline;
+  private readonly contentItemIdsSinceBaseline = new Set<string>();
+  private structureChangesSinceBaseline = 0;
   private readonly conflictFiles: Map<string, string> = new Map();
   private settings: AppSettings;
 
@@ -174,7 +176,6 @@ export class MemoryBackend implements BackendPort {
   }
 
   capabilities(): RuntimeCapabilities {
-    const canOpenLocalFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
     return {
       runtime: 'singlehtml-memory',
       canRevealInFileManager: false,
@@ -182,7 +183,7 @@ export class MemoryBackend implements BackendPort {
       canWatchFilesystem: false,
       canSyncRaindrop: false,
       canExportSingleHtml: false,
-      canOpenLocalFolder,
+      canOpenLocalFolder: false,
       canImportSnapshot: true,
     };
   }
@@ -378,7 +379,14 @@ export class MemoryBackend implements BackendPort {
       reordered.push({ ...leftover, sortOrder: order });
       order += 10;
     }
+    const changed =
+      existing.length !== reordered.length ||
+      existing.some(
+        (child, index) =>
+          child.id !== reordered[index]?.id || child.sortOrder !== reordered[index]?.sortOrder,
+      );
     this.bundleChildren.set(bundleId, reordered);
+    if (changed) this.structureChangesSinceBaseline += 1;
     return reordered;
   }
 
@@ -438,6 +446,7 @@ export class MemoryBackend implements BackendPort {
     const removeSet = new Set(sources.map((s) => s.id));
     this.items = [bundleItem, ...this.items.filter((i) => !removeSet.has(i.id))];
     this.bundleChildren.set(bundleId, children);
+    this.structureChangesSinceBaseline += 1;
     return bundleItem;
   }
 
@@ -529,10 +538,15 @@ export class MemoryBackend implements BackendPort {
   }
 
   async upsertMarker(marker: Marker): Promise<Marker> {
-    const normalized: Marker = {
+    const colorNormalized: Marker = {
       ...marker,
       color: normalizeMarkerColor(marker.color),
     };
+    const owner = this.markers.find((m) => m.id === colorNormalized.id);
+    const normalized: Marker =
+      owner && owner.itemId !== colorNormalized.itemId
+        ? { ...colorNormalized, id: this.collisionFreeSingleMarkerId(colorNormalized.id) }
+        : colorNormalized;
     const idx = this.markers.findIndex((m) => m.id === normalized.id);
     if (idx >= 0) this.markers[idx] = normalized;
     else this.markers.push(normalized);
@@ -554,11 +568,7 @@ export class MemoryBackend implements BackendPort {
         this.markers.splice(i, 1);
       }
     }
-    const normalized = markers.map((m) => ({
-      ...m,
-      itemId,
-      color: normalizeMarkerColor(m.color),
-    }));
+    const normalized = this.uniquifyMarkersForItem(itemId, markers);
     this.markers.push(...normalized);
     this.rebuildMarkerBucket(itemId);
     return this.getMarkers(itemId);
@@ -571,6 +581,8 @@ export class MemoryBackend implements BackendPort {
       currentMarkersByItem: this.markersByItem,
       currentNotes: this.notes,
       sourceRuntime: this.capabilities().runtime,
+      contentItemIds: this.contentItemIdsSinceBaseline,
+      structureChanges: this.structureChangesSinceBaseline,
     });
   }
 
@@ -615,6 +627,7 @@ export class MemoryBackend implements BackendPort {
     } else {
       this.collections = [...this.collections, node];
     }
+    this.structureChangesSinceBaseline += 1;
     return node;
   }
 
@@ -652,13 +665,19 @@ export class MemoryBackend implements BackendPort {
 
   async addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
     if (sourceId && targetId && sourceId !== targetId) {
-      this.links.add(`${sourceId}\t${targetId}`);
+      const key = `${sourceId}\t${targetId}`;
+      if (!this.links.has(key)) {
+        this.links.add(key);
+        this.structureChangesSinceBaseline += 1;
+      }
     }
     return this.getItemLinks(sourceId);
   }
 
   async removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
-    this.links.delete(`${sourceId}\t${targetId}`);
+    if (this.links.delete(`${sourceId}\t${targetId}`)) {
+      this.structureChangesSinceBaseline += 1;
+    }
     return this.getItemLinks(sourceId);
   }
 
@@ -675,6 +694,9 @@ export class MemoryBackend implements BackendPort {
       updated: new Date().toISOString().slice(0, 10),
     };
     this.items[idx] = next;
+    if (next.url !== prev.url || next.host !== prev.host) {
+      this.contentItemIdsSinceBaseline.add(itemId);
+    }
     return next;
   }
 
@@ -687,7 +709,9 @@ export class MemoryBackend implements BackendPort {
         ? sanitizeSvgContent(input.originalHtml)
         : input.originalHtml;
     const body = input.body ?? '';
-    const sizeBytes = input.sizeBytes ?? Math.max(body.length, rawHtml?.length ?? 0);
+    const sizeBytes =
+      input.sizeBytes ??
+      Math.max(body.length, rawHtml?.length ?? 0, input.originalFileBytes?.byteLength ?? 0);
 
     let warning = input.failureReason;
     const linkOnly = Boolean(input.linkOnly) || sizeBytes > maxBytes;
@@ -713,17 +737,26 @@ export class MemoryBackend implements BackendPort {
           }
           if (policy === 'update') {
             const mergedTags = [...new Set([...existing.tags, ...(input.tags ?? [])])];
+            const hasPayload = Boolean(body || rawHtml || input.originalFileBytes);
+            const acceptsPayload = hasPayload && !linkOnly;
+            const nextLinkOnly = acceptsPayload ? false : Boolean(existing.linkOnly);
             const updated: ClipItem = {
               ...existing,
               title: input.title.trim() || existing.title,
               tags: mergedTags,
               updated: today,
-              body: body || existing.body,
-              ...(rawHtml !== undefined ? { originalHtml: rawHtml } : {}),
+              path:
+                acceptsPayload && !existing.path
+                  ? `clips/${today.replace(/-/g, '/')}/${existing.id}/`
+                  : existing.path,
+              body: acceptsPayload ? body || existing.body : existing.body,
+              ...(rawHtml !== undefined && acceptsPayload ? { originalHtml: rawHtml } : {}),
               excerpt: input.excerpt?.trim() || (body ? buildExcerpt(body) : existing.excerpt),
               size: sizeBytes > 0 ? formatSizeLabel(sizeBytes) : existing.size,
+              linkOnly: nextLinkOnly,
             };
             this.items[existingIdx] = updated;
+            this.contentItemIdsSinceBaseline.add(existing.id);
             return {
               status: 'updated',
               item: updated,
@@ -883,6 +916,47 @@ export class MemoryBackend implements BackendPort {
   async revealInFileManager(itemId: string): Promise<string> {
     const item = this.items.find((i) => i.id === itemId);
     return item?.path || '';
+  }
+
+  private collisionFreeSingleMarkerId(baseId: string): string {
+    const reserved = new Set(this.markers.map((marker) => marker.id));
+    for (let attempt = 1; ; attempt += 1) {
+      const candidate = `${baseId}-restored-${attempt}`;
+      if (!reserved.has(candidate)) return candidate;
+    }
+  }
+
+  private uniquifyMarkersForItem(itemId: string, markers: readonly Marker[]): Marker[] {
+    const reservedOutsideItem = new Set(
+      this.markers.filter((marker) => marker.itemId !== itemId).map((marker) => marker.id),
+    );
+    const importOriginalIds = new Set(markers.map((marker) => marker.id));
+    const seen = new Set<string>();
+    return markers.map((marker) => {
+      let id = marker.id;
+      const firstInImport = !seen.has(id);
+      seen.add(id);
+      if (!firstInImport || reservedOutsideItem.has(id)) {
+        for (let attempt = 1; ; attempt += 1) {
+          const candidate = `${marker.id}-rescued-${attempt}`;
+          if (
+            !reservedOutsideItem.has(candidate) &&
+            !seen.has(candidate) &&
+            !importOriginalIds.has(candidate)
+          ) {
+            seen.add(candidate);
+            id = candidate;
+            break;
+          }
+        }
+      }
+      return {
+        ...marker,
+        id,
+        itemId,
+        color: normalizeMarkerColor(marker.color),
+      };
+    });
   }
 
   private rebuildMarkerBucket(itemId: string): void {

@@ -68,6 +68,20 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     setViewportWidth(1440);
   });
 
+  it('shows a pre-operation Portable mode persistence boundary notice in singlehtml-memory (REQ-DUAL-03a)', async () => {
+    render(<App backend={new MemoryBackend()} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('note', { name: 'Portable mode の保存範囲' })).toBeInTheDocument();
+    });
+    expect(
+      screen.getByText(/新規取り込み・URL\/本文編集・構造変更はセッション限定/),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/差分パッチに含まれるのは既存アイテムへの注記と状態変更だけ/),
+    ).toBeInTheDocument();
+  });
+
   it('renders Wide 3-pane workspace, cycles left stage (2 -> 1 -> 0 -> 2), and toggles Dark/Light theme', async () => {
     const backend = new MemoryBackend();
     render(<App backend={backend} />);
@@ -751,7 +765,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     });
 
     // Click permanent delete -> native <dialog role="alertdialog" closedby="closerequest">
-    fireEvent.click(screen.getByRole('button', { name: '完全削除' }));
+    fireEvent.click(await screen.findByRole('button', { name: '完全削除' }));
     const alertDialog = screen.getByRole('alertdialog');
     expect(alertDialog.tagName).toBe('DIALOG');
     expect(alertDialog).toHaveAttribute('closedby', 'closerequest');
@@ -1002,6 +1016,136 @@ describe('Phase 3 (v1.0 MVP): 5-Tab Inspector, ADR-09 External Conflict, Manual 
     });
     expect(await backend.getMarkers('wc-20261031-0142')).toHaveLength(2);
     expect((await backend.getItem('wc-20261031-0142'))?.body).toContain('再取得された本文');
+  });
+
+  it('surfaces fire-and-forget mutation failures visibly instead of dropping IPC rejections (REQ-NFR-02)', async () => {
+    const base = new MemoryBackend();
+    const backend = wrapBackend(base, {
+      toggleFav: async () => {
+        throw new Error('simulated sqlite write failure');
+      },
+    });
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    fireEvent.keyDown(window, { key: 'f' });
+
+    await screen.findByText(/お気に入り切替に失敗しました/);
+    expect(screen.getByText(/simulated sqlite write failure/)).toBeInTheDocument();
+  });
+
+  it('surfaces patch export failure when the patch dialog auto-loads the diff (REQ-NFR-02, REQ-DUAL-03a)', async () => {
+    const base = new MemoryBackend();
+    const backend = wrapBackend(base, {
+      exportPatch: async () => {
+        throw new Error('patch read failure');
+      },
+    });
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    fireEvent.click(screen.getByRole('option', { name: /差分パッチを書き出す/ }));
+
+    await screen.findByRole('dialog', { name: '差分パッチ（.webclip-patch.json）' });
+    await screen.findByText(/差分パッチ書き出しに失敗しました/);
+    expect(screen.getByText(/patch read failure/)).toBeInTheDocument();
+  });
+
+  it('keeps manual quote input and surfaces the error when marker persistence fails (REQ-NFR-02)', async () => {
+    const base = new MemoryBackend();
+    const backend = wrapBackend(base, {
+      upsertMarker: async () => {
+        throw new Error('marker write failure');
+      },
+    });
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    fireEvent.click(screen.getByRole('button', { name: '引用タブ' }));
+    const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
+    const inserters = within(insp).getAllByRole('button', { name: 'ここに手動引用を挿入' });
+    fireEvent.click(inserters[0] as HTMLElement);
+    const draftBox = within(insp).getByRole('textbox', { name: '手動引用を入力' });
+    fireEvent.change(draftBox, { target: { value: '失敗時にも残したい引用' } });
+    fireEvent.click(within(insp).getByRole('button', { name: '追加' }));
+
+    await screen.findByText(/マーカー作成に失敗しました/);
+    expect(screen.getByText(/marker write failure/)).toBeInTheDocument();
+    expect(within(insp).getByRole('textbox', { name: '手動引用を入力' })).toHaveValue(
+      '失敗時にも残したい引用',
+    );
+  });
+
+  it('loads selected document detail through getItem even when list rows omit body (REQ-DATA-01/05)', async () => {
+    const base = new MemoryBackend();
+    const getItemSpy = vi.fn((id: string) => base.getItem(id));
+    const backend = wrapBackend(base, {
+      queryItems: async (query) => {
+        const rows = await base.queryItems(query);
+        return rows.map((entry) => ({
+          ...entry,
+          item: { ...entry.item, body: '' },
+        }));
+      },
+      getItem: getItemSpy,
+    });
+
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    });
+    await waitFor(() => {
+      expect(getItemSpy).toHaveBeenCalledWith('wc-20261031-0142');
+    });
+    await screen.findByText(/日本語は語の区切りが空白で表れない/);
+  });
+
+  it('keeps the current selection when ingest falls outside active filters and offers explicit open action (REQ-INGEST-02, REQ-LIST-01a)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    const initialTitle = 'SQLite FTS5 trigram で日本語全文検索を組む';
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(initialTitle);
+    });
+
+    const nav = screen.getByRole('navigation', { name: 'ライブラリ' });
+    fireEvent.click(within(nav).getByRole('button', { name: /お気に入り/ }));
+    await waitFor(() => {
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('3');
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(initialTitle);
+    });
+
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    fireEvent.click(screen.getByRole('option', { name: /クリップを取り込む/ }));
+    const dialog = screen.getByRole('dialog', { name: 'クリップを取り込む' });
+    fireEvent.change(within(dialog).getByLabelText('URL'), {
+      target: { value: 'https://example.dev/outside-favorites' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('タイトル'), {
+      target: { value: 'Filtered Out New Clip' },
+    });
+    fireEvent.change(within(dialog).getByLabelText('本文 Markdown / 抜粋'), {
+      target: { value: 'new filtered body' },
+    });
+    fireEvent.click(within(dialog).getByRole('button', { name: '取り込む' }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: 'クリップを取り込む' })).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(initialTitle);
+    expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('3');
+
+    const openIngested = await screen.findByRole('button', { name: '追加した記事を開く' });
+    fireEvent.click(openIngested);
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Filtered Out New Clip');
+      expect(screen.getByRole('status', { name: '件数' })).toHaveTextContent('7');
+    });
   });
 
   it('opens 5-category SettingsDialog (⌘,), applies 18px Serif + Backup, runs g-chord/1-3 shortcuts, and creates collections (REQ-MGMT-03, REQ-KBD-01)', async () => {

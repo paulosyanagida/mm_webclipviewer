@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { type InvokeArgs, type InvokeOptions, invoke } from '@tauri-apps/api/core';
 import {
   type AppSettings,
   type BackupResult,
@@ -29,7 +29,11 @@ import {
  * - Enforces runtime boundary validation on every IPC payload.
  */
 
-export type IpcInvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+export type IpcInvokeFn = <T>(
+  cmd: string,
+  args?: InvokeArgs,
+  options?: InvokeOptions,
+) => Promise<T>;
 
 export type BundleChildDto = BundleChild;
 
@@ -74,6 +78,7 @@ export interface TauriIpcBindings {
   upsertMarker(marker: Marker): Promise<Marker>;
   deleteMarker(itemId: string, markerId: string): Promise<void>;
   replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]>;
+  exportPatch(): Promise<WebclipPatch>;
   applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
   getAppSettings(): Promise<AppSettings>;
   saveAppSettings(settings: AppSettings): Promise<AppSettings>;
@@ -113,6 +118,29 @@ function assertPatchReport(val: unknown): PatchApplyReport {
     throw new Error('[IPC-CONTRACT] Malformed PatchApplyReport payload');
   }
   return val as PatchApplyReport;
+}
+
+function assertWebclipPatch(val: unknown): WebclipPatch {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected WebclipPatch object');
+  }
+  const obj = val as Record<string, unknown>;
+  const outOfScope = obj.outOfScope as Record<string, unknown> | undefined;
+  if (
+    obj.schema !== 1 ||
+    typeof obj.exportedAt !== 'string' ||
+    typeof obj.baseSnapshotAt !== 'string' ||
+    typeof obj.sourceRuntime !== 'string' ||
+    !Array.isArray(obj.items) ||
+    !outOfScope ||
+    typeof outOfScope.newItems !== 'number' ||
+    typeof outOfScope.contentItems !== 'number' ||
+    typeof outOfScope.removedItems !== 'number' ||
+    typeof outOfScope.structureChanges !== 'number'
+  ) {
+    throw new Error('[IPC-CONTRACT] Malformed WebclipPatch payload');
+  }
+  return val as WebclipPatch;
 }
 
 function assertItemLinks(val: unknown): ItemLinksData {
@@ -247,7 +275,16 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       return res ?? null;
     },
     async ingestClip(input: IngestClipInput) {
-      return assertIngestResult(await invoker<unknown>('ingest_clip', { input }));
+      const { originalFileBytes, ...serializableInput } = input;
+      const wireInput: Record<string, unknown> = { ...serializableInput };
+      if (originalFileBytes !== undefined) {
+        const assetToken = assertString(
+          await invoker<unknown>('stage_ingest_asset', originalFileBytes),
+          'stage_ingest_asset',
+        );
+        wireInput.assetToken = assetToken;
+      }
+      return assertIngestResult(await invoker<unknown>('ingest_clip', { input: wireInput }));
     },
     async getBundleChildren(bundleId: string) {
       return assertArray<BundleChild>(
@@ -348,6 +385,9 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
         await invoker<unknown>('replace_markers', { itemId, markers: normalized }),
         'replace_markers',
       );
+    },
+    async exportPatch() {
+      return assertWebclipPatch(await invoker<unknown>('export_patch'));
     },
     async applyPatch(patch: WebclipPatch) {
       return assertPatchReport(await invoker<unknown>('apply_patch', { patch }));

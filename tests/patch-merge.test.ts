@@ -16,6 +16,9 @@ describe('Phase 2B: .webclip-patch.json deterministic hashing & non-destructive 
     );
     expect(hashTextDeterministic('日本語メモのテスト')).toMatch(/^[0-9a-f]{16}$/);
     expect(hashTextDeterministic('a')).not.toBe(hashTextDeterministic('b'));
+    expect(hashTextDeterministic('wc-target\u001fpatch-shared-marker\u001f0')).toBe(
+      '95b6a10130b7d1ea',
+    );
   });
 
   it('rejects invalid JSON and malformed patch payloads with descriptive errors', () => {
@@ -93,6 +96,32 @@ describe('Phase 2B: .webclip-patch.json deterministic hashing & non-destructive 
     // Conflict backup preserves incoming portable note text
     const conflictName = report.conflicts[0]?.conflictFile ?? '';
     expect(desktop.getConflictFiles().get(conflictName)).toBe('Single-HTML 側の編集メモ');
+  });
+
+  it('reports new items, URL/content edits, and structural operations as out-of-patch scope (REQ-DUAL-03a)', async () => {
+    const backend = new MemoryBackend();
+    const existingId = 'wc-20261031-0142';
+
+    await backend.updateItemUrl(existingId, 'https://example.test/edited-url');
+    const created = await backend.ingestClip({
+      title: 'パッチ対象外の新規資料',
+      url: 'https://example.test/new-out-of-scope',
+      format: 'html',
+      body: '新規本文',
+      duplicatePolicy: 'create_new',
+    });
+    await backend.saveNote(created.item.id, '新規アイテムに書いたメモ');
+    await backend.addItemLink(existingId, created.item.id);
+    await backend.purgeItems(['wc-20261027-2110']);
+
+    const patch = await backend.exportPatch();
+    expect(patch.items).toEqual([]);
+    expect(patch.outOfScope).toEqual({
+      newItems: 1,
+      contentItems: 1,
+      removedItems: 1,
+      structureChanges: 1,
+    });
   });
 
   it('omits unchanged items from buildWebclipPatch output', async () => {

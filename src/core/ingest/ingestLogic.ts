@@ -19,9 +19,10 @@ export function normalizeCanonicalUrl(raw: string): string {
 
   const scheme = withoutFrag.slice(0, schemeSep).toLowerCase();
   const rest = withoutFrag.slice(schemeSep + 3);
-  const slashIdx = rest.indexOf('/');
-  const authorityRaw = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
-  const pathAndQuery = slashIdx >= 0 ? rest.slice(slashIdx) : '';
+  const authorityMatch = rest.match(/[/?]/);
+  const authorityEnd = authorityMatch?.index ?? rest.length;
+  const authorityRaw = rest.slice(0, authorityEnd);
+  const pathAndQuery = rest.slice(authorityEnd);
 
   let authority = authorityRaw.toLowerCase();
   if (

@@ -21,11 +21,13 @@ import type {
   DuplicatePolicy,
   IngestClipInput,
   IngestClipResult,
+  RuntimeCapabilities,
 } from '../core/types/clip';
 import { CloseIcon, UploadIcon } from './icons';
 
 export interface ImportDialogProps {
   readonly open: boolean;
+  readonly runtime?: RuntimeCapabilities['runtime'];
   readonly collections: readonly CollectionNode[];
   readonly maxImportSizeMb: number;
   readonly initialFile: File | null;
@@ -53,6 +55,7 @@ function collectCollectionNames(nodes: readonly CollectionNode[]): string[] {
  */
 export function ImportDialog({
   open,
+  runtime,
   collections,
   maxImportSizeMb,
   initialFile,
@@ -70,6 +73,7 @@ export function ImportDialog({
   const [format, setFormat] = useState<ClipFormat>('html');
   const [fileName, setFileName] = useState('');
   const [fileSizeBytes, setFileSizeBytes] = useState<number>(0);
+  const [sourceFile, setSourceFile] = useState<File | null>(null);
   const [linkOnly, setLinkOnly] = useState(false);
   const [failureReason, setFailureReason] = useState('');
   const [sizeWarning, setSizeWarning] = useState<string | null>(null);
@@ -91,6 +95,7 @@ export function ImportDialog({
     setFormat('html');
     setFileName('');
     setFileSizeBytes(0);
+    setSourceFile(null);
     setLinkOnly(false);
     setFailureReason('');
     setSizeWarning(null);
@@ -105,6 +110,7 @@ export function ImportDialog({
       setMode('file');
       setFileName(file.name);
       setFileSizeBytes(file.size);
+      setSourceFile(file);
       const detected = detectFormatFromFileName(file.name, file.type);
       setFormat(detected);
       const stem = file.name.replace(/\.[^.]+$/, '');
@@ -170,7 +176,14 @@ export function ImportDialog({
       .map((t) => t.trim().replace(/^#/, ''))
       .filter(Boolean);
 
-  const buildInput = (duplicatePolicy: DuplicatePolicy): IngestClipInput => {
+  const exceedsImportSizeLimit =
+    mode === 'file' && checkImportSizeWarning(fileSizeBytes, maxImportSizeMb).exceedsLimit;
+  const effectiveLinkOnly = linkOnly || exceedsImportSizeLimit;
+
+  const buildInput = (
+    duplicatePolicy: DuplicatePolicy,
+    originalFileBytes?: Uint8Array,
+  ): IngestClipInput => {
     const trimmedUrl = url.trim();
     const resolvedFormat = mode === 'url' ? detectFormatFromUrl(trimmedUrl) : format;
     const resolvedTitle = title.trim() || fileName || trimmedUrl || '無題のクリップ';
@@ -181,12 +194,13 @@ export function ImportDialog({
       collection,
       tags: parseTags(),
       body: body.trim(),
-      ...(originalHtml && !linkOnly ? { originalHtml } : {}),
+      ...(originalHtml && !effectiveLinkOnly ? { originalHtml } : {}),
+      ...(originalFileBytes ? { originalFileBytes } : {}),
       excerpt: buildExcerpt(body.trim() || resolvedTitle),
       ...(fileSizeBytes > 0 ? { sizeBytes: fileSizeBytes } : {}),
       ...(fileName ? { fileName } : {}),
-      linkOnly,
-      ...(linkOnly && failureReason.trim() ? { failureReason: failureReason.trim() } : {}),
+      linkOnly: effectiveLinkOnly,
+      ...(effectiveLinkOnly && failureReason.trim() ? { failureReason: failureReason.trim() } : {}),
       duplicatePolicy,
     };
   };
@@ -203,7 +217,11 @@ export function ImportDialog({
     setBusy(true);
     setErrorMsg(null);
     try {
-      const result = await onIngestClip(buildInput(policy));
+      const originalFileBytes =
+        mode === 'file' && sourceFile && !effectiveLinkOnly && runtime !== 'singlehtml-memory'
+          ? new Uint8Array(await sourceFile.arrayBuffer())
+          : undefined;
+      const result = await onIngestClip(buildInput(policy, originalFileBytes));
       if (!result) return;
       if (result.status === 'duplicate_found') {
         setDuplicateHit(result);
@@ -266,6 +284,18 @@ export function ImportDialog({
         </div>
 
         <div className="vw-patch-body">
+          {runtime === 'singlehtml-memory' && (
+            <div className="vw-patch-scope" role="note">
+              <div>
+                Portable mode の取り込みはセッション限定の下書きです。Single-HTML
+                ファイルや差分パッチへ自動保存されません。
+              </div>
+              <div>
+                原本バイナリは差分パッチに含まれません。永続化する場合は Desktop 版、または将来の
+                Workspace mode 接続を使用してください。
+              </div>
+            </div>
+          )}
           <div className="vw-seg-group" role="tablist" aria-label="取り込み方法">
             <button
               type="button"
@@ -278,7 +308,7 @@ export function ImportDialog({
                 setErrorMsg(null);
               }}
             >
-              URL を追加
+              <span className="vw-control-label">URL を追加</span>
             </button>
             <button
               type="button"
@@ -291,7 +321,7 @@ export function ImportDialog({
                 setErrorMsg(null);
               }}
             >
-              ローカルファイル
+              <span className="vw-control-label">ローカルファイル</span>
             </button>
           </div>
 
@@ -418,13 +448,14 @@ export function ImportDialog({
             <label className="vw-check-row">
               <input
                 type="checkbox"
-                checked={linkOnly}
+                checked={effectiveLinkOnly}
+                disabled={exceedsImportSizeLimit}
                 onChange={(e) => setLinkOnly(e.target.checked)}
               />
               <span>リンクのみ保存（認証壁・403・サイズ超過時の安全退避）</span>
             </label>
 
-            {linkOnly && (
+            {effectiveLinkOnly && (
               <div className="vw-form-field">
                 <label className="vw-info-field-label" htmlFor="vw-import-reason">
                   退避理由（任意）
@@ -466,7 +497,7 @@ export function ImportDialog({
                     onOpenExistingItem(targetId);
                   }}
                 >
-                  既存を開く
+                  <span className="vw-control-label">既存を開く</span>
                 </button>
                 <button
                   type="button"
@@ -474,7 +505,7 @@ export function ImportDialog({
                   disabled={busy}
                   onClick={() => void submitIngest('update')}
                 >
-                  本文を再取得・更新（引用・メモ保持）
+                  <span className="vw-control-label">本文を再取得・更新（引用・メモ保持）</span>
                 </button>
                 <button
                   type="button"
@@ -482,7 +513,7 @@ export function ImportDialog({
                   disabled={busy}
                   onClick={() => void submitIngest('create_new')}
                 >
-                  別アイテムとして新規保存
+                  <span className="vw-control-label">別アイテムとして新規保存</span>
                 </button>
               </div>
             </div>
@@ -490,7 +521,7 @@ export function ImportDialog({
 
           <div className="vw-alert-actions">
             <button type="button" className="vw-btn" onClick={onClose}>
-              キャンセル
+              <span className="vw-control-label">キャンセル</span>
             </button>
             <button
               type="button"
@@ -498,7 +529,7 @@ export function ImportDialog({
               disabled={busy}
               onClick={() => void submitIngest('detect')}
             >
-              取り込む
+              <span className="vw-control-label">取り込む</span>
             </button>
           </div>
         </div>

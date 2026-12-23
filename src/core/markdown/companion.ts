@@ -50,6 +50,250 @@ function parseMetaComment(line: string): Record<string, string> | null {
   return result;
 }
 
+function quoteLineContent(line: string): string | null {
+  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  if (leadingSpaces > 3) return null;
+  const rest = line.slice(leadingSpaces);
+  if (rest === '>') return '';
+  return rest.startsWith('> ') ? rest.slice(2) : null;
+}
+
+function isQuoteLine(line: string): boolean {
+  return quoteLineContent(line) !== null;
+}
+
+function isThematicBreak(line: string): boolean {
+  const leadingSpaces = line.match(/^ */)?.[0].length ?? 0;
+  if (leadingSpaces > 3) return false;
+  return line.slice(leadingSpaces).replace(/[ \t]+$/g, '') === '---';
+}
+
+function thematicBreakIntroducesQuote(lines: readonly string[], breakIndex: number): boolean {
+  let cursor = breakIndex + 1;
+  while (cursor < lines.length && (lines[cursor] ?? '').trim().length === 0) cursor++;
+  if (cursor >= lines.length || !isQuoteLine(lines[cursor] ?? '')) return false;
+  while (cursor < lines.length && isQuoteLine(lines[cursor] ?? '')) cursor++;
+  if (cursor < lines.length && parseMetaComment(lines[cursor] ?? '')) return true;
+
+  // Metadata-free legacy quotes are accepted only when the candidate is a pure quote block.
+  // Plain text after the quote makes the block indistinguishable from an inline-note thematic
+  // break, so conservative migration keeps it inside the original note instead of splitting it.
+  while (cursor < lines.length) {
+    const line = lines[cursor] ?? '';
+    if (isThematicBreak(line)) return true;
+    if (line.trim().length > 0) return false;
+    cursor++;
+  }
+  return true;
+}
+
+interface Indentation {
+  readonly index: number;
+  readonly column: number;
+}
+
+interface ListContentLevel {
+  readonly markerColumn: number;
+  readonly contentColumn: number;
+}
+
+interface ListContentPosition {
+  readonly position: number;
+  readonly column: number;
+  readonly contentIndent: number;
+  readonly levels: readonly ListContentLevel[];
+}
+
+function advanceWhitespaceColumn(column: number, char: string): number {
+  return char === '\t' ? column + (4 - (column % 4)) : column + 1;
+}
+
+function measureLeadingWhitespace(line: string): Indentation {
+  let index = 0;
+  let column = 0;
+  while (line[index] === ' ' || line[index] === '\t') {
+    column = advanceWhitespaceColumn(column, line[index] ?? ' ');
+    index += 1;
+  }
+  return { index, column };
+}
+
+function isMarkdownThematicBreak(content: string): boolean {
+  let marker: '-' | '_' | '*' | null = null;
+  let count = 0;
+  for (const char of content) {
+    if (char === ' ' || char === '\t') continue;
+    if (char !== '-' && char !== '_' && char !== '*') return false;
+    if (marker === null) marker = char;
+    if (char !== marker) return false;
+    count += 1;
+  }
+  return count >= 3;
+}
+
+function listMarkerContentPosition(line: string, leading: Indentation): ListContentPosition | null {
+  let pos = leading.index;
+  let column = leading.column;
+  const levels: ListContentLevel[] = [];
+  let contentPosition: ListContentPosition | null = null;
+  for (;;) {
+    if (isMarkdownThematicBreak(line.slice(pos))) break;
+    let markerLength = 0;
+    const marker = line[pos];
+    if ((marker === '-' || marker === '+' || marker === '*') && /[ \t]/.test(line[pos + 1] ?? '')) {
+      markerLength = 1;
+    } else {
+      let digitLength = 0;
+      while (/^\d$/.test(line[pos + digitLength] ?? '')) digitLength += 1;
+      const delimiter = line[pos + digitLength];
+      if (
+        digitLength >= 1 &&
+        digitLength <= 9 &&
+        (delimiter === '.' || delimiter === ')') &&
+        /[ \t]/.test(line[pos + digitLength + 1] ?? '')
+      ) {
+        markerLength = digitLength + 1;
+      }
+    }
+    if (markerLength === 0) break;
+    const markerColumn = column;
+    pos += markerLength;
+    column += markerLength;
+    const markerEndColumn = column;
+    const paddingStartColumn = column;
+    while (line[pos] === ' ' || line[pos] === '\t') {
+      column = advanceWhitespaceColumn(column, line[pos] ?? ' ');
+      pos += 1;
+    }
+    const padding = column - paddingStartColumn;
+    if (padding === 0) break;
+    if (padding > 4) {
+      const contentColumn = markerEndColumn + 1;
+      levels.push({ markerColumn, contentColumn });
+      contentPosition = {
+        position: pos,
+        column: contentColumn,
+        contentIndent: column - contentColumn,
+        levels,
+      };
+      break;
+    }
+    levels.push({ markerColumn, contentColumn: column });
+    contentPosition = { position: pos, column, contentIndent: 0, levels };
+  }
+  return contentPosition;
+}
+
+function fenceCandidate(
+  content: string,
+): { marker: '`' | '~'; length: number; trailing: string } | null {
+  const marker = content[0];
+  if (marker !== '`' && marker !== '~') return null;
+  let length = 0;
+  while (content[length] === marker) length += 1;
+  if (length < 3) return null;
+  return { marker, length, trailing: content.slice(length) };
+}
+
+/**
+ * Tracks enough Markdown container state to keep `---` examples inside fenced code blocks
+ * from becoming quotation boundaries. Backtick fence info strings may not contain backticks,
+ * closing fences may only be followed by whitespace, and fences opened in a list measure
+ * indentation from that item's content column. Nested list content columns are kept as a stack
+ * so returning to a parent item restores the parent's column. Indentation is compared in
+ * tab-stop-expanded visual columns while string slices keep their original offsets.
+ */
+function updateCodeFenceState(
+  line: string,
+  state: { marker: '`' | '~'; length: number; containerIndent: number } | null,
+  listContentColumns: number[],
+): {
+  codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null;
+  listContentColumns: number[];
+} {
+  const leading = measureLeadingWhitespace(line);
+  if (line.trim().length === 0) return { codeFence: state, listContentColumns };
+
+  const topListColumn = () => listContentColumns[listContentColumns.length - 1];
+  for (;;) {
+    if (state) {
+      if (state.containerIndent > 0 && leading.column < state.containerIndent) {
+        state = null;
+        continue;
+      }
+      const effectiveIndent = Math.max(0, leading.column - state.containerIndent);
+      if (effectiveIndent <= 3) {
+        const candidate = fenceCandidate(line.slice(leading.index));
+        if (
+          candidate &&
+          candidate.marker === state.marker &&
+          candidate.length >= state.length &&
+          /^[ \t]*$/.test(candidate.trailing)
+        ) {
+          state = null;
+        }
+      }
+      return { codeFence: state, listContentColumns };
+    }
+
+    while ((topListColumn() ?? -1) > leading.column) listContentColumns.pop();
+    const parentColumn = topListColumn();
+    let containerIndent = 0;
+    let effectiveIndent = leading.column;
+    let content = line.slice(leading.index);
+    const listContentPosition = listMarkerContentPosition(line, leading);
+    const firstLevel = listContentPosition?.levels[0];
+    const canStartListItem =
+      firstLevel !== undefined &&
+      (parentColumn === undefined
+        ? firstLevel.markerColumn <= 3
+        : firstLevel.markerColumn - parentColumn <= 3);
+    if (listContentPosition !== null && canStartListItem) {
+      for (const level of listContentPosition.levels) {
+        while ((topListColumn() ?? -1) > level.markerColumn) listContentColumns.pop();
+        listContentColumns.push(level.contentColumn);
+      }
+      containerIndent = listContentPosition.column;
+      effectiveIndent = listContentPosition.contentIndent;
+      content = line.slice(listContentPosition.position);
+    } else if (parentColumn !== undefined) {
+      containerIndent = parentColumn;
+      effectiveIndent = leading.column - parentColumn;
+    }
+
+    if (effectiveIndent <= 3) {
+      const candidate = fenceCandidate(content);
+      if (candidate && !(candidate.marker === '`' && candidate.trailing.includes('`'))) {
+        state = { marker: candidate.marker, length: candidate.length, containerIndent };
+      }
+    }
+    return { codeFence: state, listContentColumns };
+  }
+}
+
+function splitQuotationBlocks(body: string): string[] {
+  const lines = body.split('\n');
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let codeFence: { marker: '`' | '~'; length: number; containerIndent: number } | null = null;
+  let listContentColumns: number[] = [];
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index] ?? '';
+    const updated = updateCodeFenceState(line, codeFence, listContentColumns);
+    codeFence = updated.codeFence;
+    listContentColumns = updated.listContentColumns;
+    if (!codeFence && isThematicBreak(line) && thematicBreakIntroducesQuote(lines, index)) {
+      blocks.push(current.join('\n'));
+      current = [];
+      listContentColumns = [];
+    } else {
+      current.push(line);
+    }
+  }
+  blocks.push(current.join('\n'));
+  return blocks;
+}
+
 /**
  * Serializes markers into `<file_stem>_quotation.md` (02-data-schema.md §6).
  * Preserves 12-color names, order, anchor, manual flag, and inline quote notes (ADR-02).
@@ -104,7 +348,7 @@ export function parseQuotationMarkdown(itemId: string, markdown: string): Marker
   normalized = normalized.replace(/^#\s+[^\n]+_quotation\s*(?:\n+|$)/, '').trim();
   if (!normalized) return [];
 
-  const rawBlocks = normalized.split(/\n[ \t]*---[ \t]*\n/);
+  const rawBlocks = splitQuotationBlocks(normalized);
   const markers: Marker[] = [];
 
   for (let idx = 0; idx < rawBlocks.length; idx++) {
@@ -116,15 +360,10 @@ export function parseQuotationMarkdown(itemId: string, markdown: string): Marker
     let cursor = 0;
     while (cursor < lines.length) {
       const line = lines[cursor] ?? '';
-      if (line.startsWith('> ')) {
-        quoteLines.push(line.slice(2));
-        cursor++;
-      } else if (line === '>') {
-        quoteLines.push('');
-        cursor++;
-      } else {
-        break;
-      }
+      const quoteContent = quoteLineContent(line);
+      if (quoteContent === null) break;
+      quoteLines.push(quoteContent);
+      cursor++;
     }
 
     let meta: Record<string, string> | null = null;

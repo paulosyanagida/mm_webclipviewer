@@ -93,7 +93,11 @@ export interface InspectorPaneProps {
   readonly onUpdateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
   readonly onDeleteMarker: (itemId: string, markerId: string) => Promise<void>;
   readonly onDeleteAllMarkers: (itemId: string) => Promise<void>;
-  readonly onSaveNote: (itemId: string, markdown: string, options?: SaveNoteOptions) => void;
+  readonly onSaveNote: (
+    itemId: string,
+    markdown: string,
+    options?: SaveNoteOptions,
+  ) => Promise<boolean>;
   readonly onMoveCollection: (itemId: string, collectionName: string) => Promise<void>;
   readonly onAddTag: (itemId: string, tag: string) => Promise<void>;
   readonly onRemoveTag: (itemId: string, tag: string) => Promise<void>;
@@ -219,7 +223,7 @@ function QuoteCard({
             title={showAllColors ? '主要色に戻す' : '全12色を表示'}
             onClick={() => setShowAllColors((v) => !v)}
           >
-            {showAllColors ? '−' : '+12'}
+            <span className="vw-control-label">{showAllColors ? '−' : '+12'}</span>
           </button>
         </fieldset>
 
@@ -230,7 +234,7 @@ function QuoteCard({
               className="vw-qcard-mini-btn"
               onClick={() => setEditingNote(true)}
             >
-              {marker.note ? 'メモ編集' : 'メモを追加'}
+              <span className="vw-control-label">{marker.note ? 'メモ編集' : 'メモを追加'}</span>
             </button>
           )}
           <button
@@ -458,16 +462,22 @@ export function InspectorPane({
   const commitManualQuote = async () => {
     const trimmed = draftQuote.trim();
     const targetIdx = insertAt;
-    setInsertAt(null);
-    setDraftQuote('');
-    if (!trimmed || targetIdx === null) return;
-    await onCreateMarker({
+    if (!trimmed || targetIdx === null) {
+      setInsertAt(null);
+      setDraftQuote('');
+      return;
+    }
+    const saved = await onCreateMarker({
       itemId: item.id,
       quote: trimmed,
       color: draftColor,
       order: computeInsertOrder(targetIdx),
       manual: true,
     });
+    if (saved) {
+      setInsertAt(null);
+      setDraftQuote('');
+    }
   };
 
   const commitTag = async (raw: string) => {
@@ -582,7 +592,7 @@ export function InspectorPane({
                   aria-label="新規引用で全12色を表示"
                   onClick={() => setDraftShowAllColors(true)}
                 >
-                  +12
+                  <span className="vw-control-label">+12</span>
                 </button>
               )}
             </div>
@@ -595,10 +605,10 @@ export function InspectorPane({
                   setDraftQuote('');
                 }}
               >
-                キャンセル
+                <span className="vw-control-label">キャンセル</span>
               </button>
               <button type="button" className="vw-btn" onClick={() => void commitManualQuote()}>
-                追加
+                <span className="vw-control-label">追加</span>
               </button>
             </div>
           </div>
@@ -669,7 +679,7 @@ export function InspectorPane({
                     setMenuOpen(false);
                   }}
                 >
-                  <span>手動引用を追加</span>
+                  <span className="vw-control-label">手動引用を追加</span>
                 </button>
                 {capabilities?.canOpenExternalEditor && (
                   <button
@@ -681,7 +691,7 @@ export function InspectorPane({
                       setMenuOpen(false);
                     }}
                   >
-                    <span>エディターで開く</span>
+                    <span className="vw-control-label">エディターで開く</span>
                   </button>
                 )}
                 <button
@@ -696,7 +706,7 @@ export function InspectorPane({
                     setMenuOpen(false);
                   }}
                 >
-                  <span>Markdown をコピー</span>
+                  <span className="vw-control-label">Markdown をコピー</span>
                 </button>
                 {capabilities?.canRevealInFileManager && item.path && (
                   <button
@@ -708,7 +718,7 @@ export function InspectorPane({
                       setMenuOpen(false);
                     }}
                   >
-                    <span>Finder で表示</span>
+                    <span className="vw-control-label">Finder で表示</span>
                   </button>
                 )}
                 {markers.length > 0 && (
@@ -723,7 +733,7 @@ export function InspectorPane({
                         setMenuOpen(false);
                       }}
                     >
-                      <span>すべて削除</span>
+                      <span className="vw-control-label">すべて削除</span>
                     </button>
                   </>
                 )}
@@ -741,7 +751,7 @@ export function InspectorPane({
                       setMenuOpen(false);
                     }}
                   >
-                    <span>エディターで開く</span>
+                    <span className="vw-control-label">エディターで開く</span>
                   </button>
                 )}
                 <button
@@ -753,7 +763,7 @@ export function InspectorPane({
                     setMenuOpen(false);
                   }}
                 >
-                  <span>Markdown をコピー</span>
+                  <span className="vw-control-label">Markdown をコピー</span>
                 </button>
                 {capabilities?.canRevealInFileManager && item.path && (
                   <button
@@ -765,7 +775,7 @@ export function InspectorPane({
                       setMenuOpen(false);
                     }}
                   >
-                    <span>Finder で表示</span>
+                    <span className="vw-control-label">Finder で表示</span>
                   </button>
                 )}
                 <button
@@ -781,7 +791,7 @@ export function InspectorPane({
                     setMenuOpen(false);
                   }}
                 >
-                  <span>外部変更を確認</span>
+                  <span className="vw-control-label">外部変更を確認</span>
                 </button>
                 {note.trim().length > 0 && (
                   <>
@@ -791,11 +801,11 @@ export function InspectorPane({
                       role="menuitem"
                       className="vw-menu-row is-danger"
                       onClick={() => {
-                        onSaveNote(item.id, '', { recordUndo: true, previousNote: note });
+                        void onSaveNote(item.id, '', { recordUndo: true, previousNote: note });
                         setMenuOpen(false);
                       }}
                     >
-                      <span>メモをクリア</span>
+                      <span className="vw-control-label">メモをクリア</span>
                     </button>
                   </>
                 )}
@@ -850,14 +860,14 @@ export function InspectorPane({
                   className="vw-btn"
                   onClick={() => void onResolveExternalConflict('keep_external')}
                 >
-                  外部再読込（Viewer 側を退避）
+                  <span className="vw-control-label">外部再読込（Viewer 側を退避）</span>
                 </button>
                 <button
                   type="button"
                   className="vw-btn"
                   onClick={() => void onResolveExternalConflict('keep_viewer')}
                 >
-                  Viewer で上書き（外部側を退避）
+                  <span className="vw-control-label">Viewer で上書き（外部側を退避）</span>
                 </button>
               </div>
             </div>
@@ -1028,7 +1038,7 @@ export function InspectorPane({
                         setEditingUrl(true);
                       }}
                     >
-                      編集
+                      <span className="vw-control-label">編集</span>
                     </button>
                   </div>
                 )}
@@ -1076,7 +1086,7 @@ export function InspectorPane({
                       className="vw-qcard-mini-btn"
                       onClick={() => void onRevealInFinder(item.id)}
                     >
-                      Finder で表示
+                      <span className="vw-control-label">Finder で表示</span>
                     </button>
                   )}
                 </dd>
