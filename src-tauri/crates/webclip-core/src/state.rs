@@ -2,6 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::model::{
@@ -10,7 +13,36 @@ use crate::model::{
 };
 use crate::{CoreError, CoreResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 1;
+/// Diagnostic SQL statement counters (Slice 1C). Counting is disabled by default so the
+/// trace hook costs one atomic load per statement in production; benchmarks and regression
+/// tests enable it explicitly. The counters are process-global because `sqlite3_trace_v2`
+/// accepts only plain function pointers, so tests that assert exact counts must serialize.
+static SQL_STATEMENT_COUNT: AtomicU64 = AtomicU64::new(0);
+static SQL_COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+fn trace_statement_counter(event: TraceEvent<'_>) {
+    if matches!(event, TraceEvent::Stmt(..)) && SQL_COUNTING_ENABLED.load(Ordering::Relaxed) {
+        SQL_STATEMENT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Enables or disables process-global SQL statement counting (diagnostics, Slice 1C).
+pub fn set_sql_statement_counting_enabled(enabled: bool) {
+    SQL_COUNTING_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns the number of SQLite statements executed since the last reset while counting
+/// was enabled.
+pub fn sql_statement_count() -> u64 {
+    SQL_STATEMENT_COUNT.load(Ordering::Relaxed)
+}
+
+/// Resets the process-global SQL statement counter to zero.
+pub fn reset_sql_statement_count() {
+    SQL_STATEMENT_COUNT.store(0, Ordering::Relaxed);
+}
+
+pub const LATEST_SCHEMA_VERSION: i32 = 2;
 pub const UNSORTED_COLLECTION_ID: &str = "unsorted";
 
 const MIGRATION_V1_SQL: &str = "
@@ -222,6 +254,10 @@ impl StateStore {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_statement_counter),
+        );
         let mut store = Self {
             conn,
             db_path: Some(path.to_path_buf()),
@@ -232,6 +268,10 @@ impl StateStore {
 
     pub fn open_in_memory() -> CoreResult<Self> {
         let conn = Connection::open_in_memory()?;
+        conn.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(trace_statement_counter),
+        );
         let mut store = Self {
             conn,
             db_path: None,
@@ -312,6 +352,14 @@ impl StateStore {
                     params!["Schema v1.1 initial DDL (collections/unsorted, items, bundle_children, 12-color markers, links, sync_outbox)"],
                 )?;
                 tx.pragma_update(None, "user_version", 1)?;
+            }
+            if current_ver < 2 {
+                tx.execute_batch("ALTER TABLE items ADD COLUMN note_hash TEXT;")?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) VALUES (2, datetime('now'), ?1)",
+                    params!["Schema v2: items.note_hash persisted app-written note baseline hash (Slice 1C, REQ-DUAL-03a)"],
+                )?;
+                tx.pragma_update(None, "user_version", 2)?;
             }
             tx.commit()?;
         }
@@ -687,6 +735,60 @@ impl StateStore {
         Ok(())
     }
 
+    /// Persists the deterministic hash of the app-written `_note.md` content (Slice 1C).
+    /// This is the best available session-start baseline when an external edit obscures
+    /// the file before any in-app mutation; `NULL` means the app has never written the
+    /// note with hash recording and the baseline is unknown (conflict-safe).
+    pub fn set_item_note_hash(&self, item_id: &str, note_hash: &str) -> CoreResult<()> {
+        self.conn.execute(
+            "UPDATE items SET note_hash = ?2 WHERE id = ?1",
+            params![item_id, note_hash],
+        )?;
+        Ok(())
+    }
+
+    /// Reads one item's `has_note` flag without loading full rows (Slice 1C lazy capture).
+    pub fn get_item_has_note(&self, item_id: &str) -> CoreResult<bool> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT has_note FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some_and(|value| value == 1))
+    }
+
+    /// Reads one item's persisted app-written note hash, if any (Slice 1C lazy capture).
+    pub fn get_item_note_hash(&self, item_id: &str) -> CoreResult<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT note_hash FROM items WHERE id = ?1",
+                params![item_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()
+            .map(|value| value.flatten())
+            .map_err(Into::into)
+    }
+
+    /// Bulk-loads persisted note hashes keyed by item id (Slice 1C export path).
+    pub fn load_item_note_hashes(&self) -> CoreResult<HashMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, note_hash FROM items WHERE note_hash IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (id, hash) = row?;
+            out.insert(id, hash);
+        }
+        Ok(out)
+    }
+
     pub fn soft_delete_item(
         &mut self,
         item_id: &str,
@@ -916,11 +1018,33 @@ impl StateStore {
             ",
         )?;
         let rows = stmt.query_map([], row_to_stored_item_row)?;
+        let mut trashed_ids = Vec::new();
         let mut out = Vec::new();
         for row_res in rows {
-            let mut row = row_res?;
-            row.item.tags = self.get_item_tags(&row.item.id)?;
+            let row = row_res?;
+            trashed_ids.push(row.item.id.clone());
             out.push(row);
+        }
+        if trashed_ids.is_empty() {
+            return Ok(out);
+        }
+        // Bulk tag load keyed by item id — avoids the per-row N+1 loop (Slice 1C).
+        let mut tag_map: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut tag_stmt = self.conn.prepare_cached(
+                "SELECT item_id, tag_name FROM item_tags ORDER BY tag_name COLLATE NOCASE ASC",
+            )?;
+            let tag_rows =
+                tag_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for tag_row in tag_rows {
+                let (item_id, tag) = tag_row?;
+                tag_map.entry(item_id).or_default().push(tag);
+            }
+        }
+        for row in &mut out {
+            if let Some(tags) = tag_map.remove(&row.item.id) {
+                row.item.tags = tags;
+            }
         }
         Ok(out)
     }

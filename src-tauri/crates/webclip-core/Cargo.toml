@@ -5,7 +5,7 @@ edition = "2024"
 description = "Pure Rust domain core for mm_webclipviewer (catalog.jsonl, SQLite WAL + FTS5 trigram, companion Markdown)"
 
 [dependencies]
-rusqlite = { version = "0.37", features = ["bundled"] }
+rusqlite = { version = "0.37", features = ["bundled", "trace"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

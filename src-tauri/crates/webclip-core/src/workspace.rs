@@ -26,6 +26,17 @@ use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
 use crate::state::{StateStore, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
 
+/// Baseline for one item's note content as of workspace-session start (Slice 1C).
+/// `Known` carries the deterministic hash of the session-start content — either read from
+/// the untouched file at first mutation or approximated by the persisted app-written hash
+/// when a mid-session external edit obscured the file first. `Unknown` means no trustworthy
+/// baseline exists; exports must stay conflict-safe instead of fabricating one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NoteBaseline {
+    Known(String),
+    Unknown,
+}
+
 #[derive(Debug, Clone)]
 struct PatchBaselineItem {
     fav: bool,
@@ -33,8 +44,13 @@ struct PatchBaselineItem {
     collection: String,
     tags: Vec<String>,
     trashed_at: Option<String>,
-    markers: Vec<Marker>,
-    note_hash: String,
+    /// `None` = never captured because the item's markers were not mutated through this
+    /// session (SQLite marker state cannot change outside workspace methods). Captured
+    /// lazily once, right before the first in-session marker mutation.
+    markers: Option<Vec<Marker>>,
+    /// `None` = never captured because the item's note was not mutated through this
+    /// session. Captured lazily once, right before the first in-session note write.
+    note: Option<NoteBaseline>,
 }
 
 #[derive(Debug, Clone)]
@@ -190,6 +206,8 @@ pub struct LibraryWorkspace {
     ingest_staging_ttl_seconds: u64,
     content_item_ids_since_baseline: HashSet<String>,
     structure_changes_since_baseline: usize,
+    note_file_reads: std::cell::Cell<u64>,
+    session_opened_at: SystemTime,
 }
 
 /// Directory inside the workspace root where ingest assets are spooled to disk instead of
@@ -289,6 +307,8 @@ impl LibraryWorkspace {
             ingest_staging_ttl_seconds: DEFAULT_INGEST_STAGING_TTL_SECONDS,
             content_item_ids_since_baseline: HashSet::new(),
             structure_changes_since_baseline: 0,
+            note_file_reads: std::cell::Cell::new(0),
+            session_opened_at: SystemTime::now(),
         };
         let has_active_items = workspace.state.get_nav_counts()?.all > 0;
         let rebuild_missing_index = has_active_items && workspace.index.document_count()? == 0;
@@ -298,6 +318,7 @@ impl LibraryWorkspace {
             workspace.rebuild_index()?;
         }
         workspace.patch_baseline = workspace.capture_patch_baseline()?;
+        workspace.session_opened_at = SystemTime::now();
         Ok(workspace)
     }
 
@@ -360,11 +381,23 @@ impl LibraryWorkspace {
         if !self.is_safe_workspace_regular_file(&note_path) {
             return Ok(String::new());
         }
+        self.note_file_reads.set(self.note_file_reads.get() + 1);
         let bytes = fs::read(&note_path)?;
         let Ok(raw) = String::from_utf8(bytes) else {
             return Ok(String::new());
         };
         Ok(strip_note_disk_header(&raw))
+    }
+
+    /// Number of `_note.md` file reads performed through `get_note` since the last reset
+    /// (Slice 1C diagnostics; zero at workspace open after the lazy-baseline redesign).
+    pub fn note_file_read_count(&self) -> u64 {
+        self.note_file_reads.get()
+    }
+
+    /// Resets the diagnostic `_note.md` read counter.
+    pub fn reset_note_file_read_count(&self) {
+        self.note_file_reads.set(0);
     }
 
     /// Rebuilds the fully derivative `index.db` from projected catalog metadata, clip files,
@@ -946,13 +979,16 @@ impl LibraryWorkspace {
         Ok(())
     }
 
+    /// Captures the session-start baseline in bulk (Slice 1C): scalar state comes from two
+    /// set-based row loads, and the item ID set doubles as the new-vs-existing discriminator.
+    /// Markers and note hashes are deliberately NOT captured here — markers cost one SQL
+    /// query per item and notes one file read per item, so they are captured lazily right
+    /// before the first in-session mutation of each item instead (REQ-NFR-01).
     fn capture_patch_baseline(&self) -> CoreResult<WorkspacePatchBaseline> {
         let mut rows = self.state.load_active_rows(None)?;
         rows.extend(self.state.load_trashed_rows()?);
         let mut items = HashMap::with_capacity(rows.len());
         for row in rows {
-            let markers = self.state.get_markers(&row.item.id)?;
-            let note = self.get_note(&row.item.id)?;
             items.insert(
                 row.item.id.clone(),
                 PatchBaselineItem {
@@ -961,8 +997,8 @@ impl LibraryWorkspace {
                     collection: row.item.collection.clone(),
                     tags: row.item.tags.clone(),
                     trashed_at: row.item.trashed_at.clone(),
-                    markers,
-                    note_hash: hash_text_deterministic(&note),
+                    markers: None,
+                    note: None,
                 },
             );
         }
@@ -970,6 +1006,85 @@ impl LibraryWorkspace {
             exported_at: current_iso_timestamp(),
             items,
         })
+    }
+
+    /// Captures the item's pre-mutation marker baseline once, right before the first
+    /// in-session marker mutation. Later mutations never overwrite the first baseline.
+    fn capture_marker_baseline_before_mutation(&mut self, item_id: &str) -> CoreResult<()> {
+        let needs_capture = self
+            .patch_baseline
+            .items
+            .get(item_id)
+            .is_some_and(|base| base.markers.is_none());
+        if !needs_capture {
+            return Ok(());
+        }
+        let markers = self.state.get_markers(item_id)?;
+        if let Some(base) = self.patch_baseline.items.get_mut(item_id) {
+            base.markers = Some(markers);
+        }
+        Ok(())
+    }
+
+    /// Captures the item's session-start note baseline once, right before the first
+    /// in-session note write (Slice 1C). The file is only read when its mtime proves it
+    /// untouched since before this session; otherwise the persisted app-written hash is
+    /// the best available baseline, and without one the baseline stays `Unknown`
+    /// (conflict-safe) rather than fabricating the post-change content as the baseline.
+    fn capture_note_baseline_before_mutation(
+        &mut self,
+        item: &crate::model::ClipItem,
+        has_note: bool,
+    ) -> CoreResult<()> {
+        let needs_capture = self
+            .patch_baseline
+            .items
+            .get(&item.id)
+            .is_some_and(|base| base.note.is_none());
+        if !needs_capture {
+            return Ok(());
+        }
+        let stored_hash = self.state.get_item_note_hash(&item.id)?;
+        let empty_hash = hash_text_deterministic("");
+        let baseline = match self.resolve_note_path(item)? {
+            Some(note_path) => {
+                let metadata = fs::symlink_metadata(&note_path).ok();
+                match metadata.filter(|meta| meta.is_file()) {
+                    Some(meta) => {
+                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        if modified > self.session_opened_at {
+                            // Written during this session before the first in-app write:
+                            // an external editor obscured the session-start content.
+                            stored_hash.map_or(NoteBaseline::Unknown, NoteBaseline::Known)
+                        } else {
+                            // Untouched since before this session: the current content IS
+                            // the session-start baseline. Reading once per mutated item is
+                            // the intended lazy cost.
+                            let content = self.get_note(&item.id)?;
+                            let hash = hash_text_deterministic(&content);
+                            // Opportunistically persist the verified hash so future
+                            // external-edit detection has a stored baseline.
+                            let _ = self.state.set_item_note_hash(&item.id, &hash);
+                            NoteBaseline::Known(hash)
+                        }
+                    }
+                    None => {
+                        if let Some(hash) = stored_hash {
+                            NoteBaseline::Known(hash)
+                        } else if has_note {
+                            NoteBaseline::Unknown
+                        } else {
+                            NoteBaseline::Known(empty_hash)
+                        }
+                    }
+                }
+            }
+            None => stored_hash.map_or(NoteBaseline::Unknown, NoteBaseline::Known),
+        };
+        if let Some(base) = self.patch_baseline.items.get_mut(&item.id) {
+            base.note = Some(baseline);
+        }
+        Ok(())
     }
 
     /// Exports annotation/state changes made since this Desktop workspace session was opened.
@@ -983,7 +1098,10 @@ impl LibraryWorkspace {
         let mut new_items = 0usize;
         let mut content_items = 0usize;
 
+        let stored_note_hashes = self.state.load_item_note_hashes()?;
+        let empty_note_hash = hash_text_deterministic("");
         for row in rows {
+            let row_has_note = row.has_note;
             let cur = row.item;
             current_ids.insert(cur.id.clone());
             let Some(base) = self.patch_baseline.items.get(&cur.id) else {
@@ -993,9 +1111,6 @@ impl LibraryWorkspace {
             if self.content_item_ids_since_baseline.contains(&cur.id) {
                 content_items += 1;
             }
-            let markers = self.state.get_markers(&cur.id)?;
-            let note = self.get_note(&cur.id)?;
-            let note_hash = hash_text_deterministic(&note);
 
             let fav_changed = cur.fav != base.fav;
             let unread_changed = cur.unread != base.unread;
@@ -1013,9 +1128,88 @@ impl LibraryWorkspace {
                 .filter(|tag| !cur.tags.contains(*tag))
                 .cloned()
                 .collect();
-            let markers_changed = markers != base.markers;
-            let note_changed = note_hash != base.note_hash;
 
+            // Markers: SQL state cannot change outside workspace methods, so items whose
+            // baseline was never captured are definitionally unchanged — no query needed.
+            let mut markers_diff: Option<Vec<Marker>> = None;
+            if let Some(base_markers) = &base.markers {
+                let markers = self.state.get_markers(&cur.id)?;
+                if markers != *base_markers {
+                    markers_diff = Some(markers);
+                }
+            }
+
+            // Notes: items mutated in-session are compared against their lazily captured
+            // baseline. Untouched items are only investigated when the note file's mtime
+            // proves a write happened during this session (or the file vanished while the
+            // database still believes a note exists) — everything else is skipped with no
+            // file read and no SQL (Slice 1C).
+            let mut note_diff: Option<(String, Option<String>)> = None;
+            if let Some(note_base) = &base.note {
+                let note = self.get_note(&cur.id)?;
+                let note_hash = hash_text_deterministic(&note);
+                match note_base {
+                    NoteBaseline::Known(base_hash) => {
+                        if note_hash != *base_hash {
+                            note_diff = Some((note, Some(base_hash.clone())));
+                        }
+                    }
+                    NoteBaseline::Unknown => {
+                        // No trustworthy baseline: stay conflict-safe and report the
+                        // current content without a fabricated base hash.
+                        note_diff = Some((note, None));
+                    }
+                }
+            } else if let Some(note_path) = self.resolve_note_path(&cur)? {
+                let file_meta = fs::symlink_metadata(&note_path).ok();
+                match file_meta.filter(|meta| meta.is_file()) {
+                    Some(meta) => {
+                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        if modified > self.session_opened_at {
+                            let note = self.get_note(&cur.id)?;
+                            let note_hash = hash_text_deterministic(&note);
+                            let stored = stored_note_hashes.get(&cur.id);
+                            match stored {
+                                Some(stored_hash) => {
+                                    if note_hash != *stored_hash {
+                                        note_diff = Some((note, Some(stored_hash.clone())));
+                                    }
+                                }
+                                None => {
+                                    // Unknown baseline: report only when the file carries
+                                    // real content — an empty file is indistinguishable
+                                    // from a companion the app itself ensured exists.
+                                    if !note.trim().is_empty() {
+                                        note_diff = Some((note, None));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        // The file is gone although the database still records a note:
+                        // externally deleted during (or before) this session. Reporting
+                        // the empty state converges both sides; a stored hash — when one
+                        // exists — anchors the base without fabrication.
+                        if row_has_note {
+                            match stored_note_hashes.get(&cur.id) {
+                                Some(stored_hash) => {
+                                    if *stored_hash != empty_note_hash {
+                                        note_diff =
+                                            Some((String::new(), Some(stored_hash.clone())));
+                                    }
+                                }
+                                None => {
+                                    note_diff = Some((String::new(), None));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let markers_changed = markers_diff.is_some();
+            let note_changed = note_diff.is_some();
             if !fav_changed
                 && !unread_changed
                 && !collection_changed
@@ -1028,6 +1222,10 @@ impl LibraryWorkspace {
                 continue;
             }
 
+            let (note, base_note_hash) = match note_diff {
+                Some((content, base_hash)) => (Some(content), base_hash),
+                None => (None, None),
+            };
             changes.push(crate::patch::WebclipPatchItemChange {
                 item_id: cur.id.clone(),
                 updated_at: now_iso.to_string(),
@@ -1037,9 +1235,9 @@ impl LibraryWorkspace {
                 tags_add: (!tags_add.is_empty()).then_some(tags_add),
                 tags_remove: (!tags_remove.is_empty()).then_some(tags_remove),
                 trashed_at: trash_changed.then(|| cur.trashed_at.clone()),
-                markers: markers_changed.then_some(markers),
-                note: note_changed.then_some(note),
-                base_note_hash: note_changed.then(|| base.note_hash.clone()),
+                markers: markers_diff,
+                note,
+                base_note_hash,
             });
         }
 
@@ -3282,6 +3480,13 @@ impl LibraryWorkspace {
                 format_note_for_disk(&item.title, "")
             };
             write_text_atomic(&path, &initial)?;
+            if kind != "quotation" {
+                // The app itself created this empty companion during the session: persist
+                // the empty-content hash so lazy baseline capture recognizes the file as
+                // app-written instead of mistaking it for external interference (Slice 1C).
+                let empty_hash = hash_text_deterministic("");
+                let _ = self.state.set_item_note_hash(item_id, &empty_hash);
+            }
         }
         Ok(path)
     }
@@ -3306,6 +3511,10 @@ impl LibraryWorkspace {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(());
         };
+        let has_note = self.state.get_item_has_note(item_id)?;
+        // Lazy baseline capture must happen BEFORE the write, while the pre-mutation
+        // content is still on disk (Slice 1C).
+        self.capture_note_baseline_before_mutation(&item, has_note)?;
         let cleaned = strip_note_disk_header(body_markdown);
         if let Some(note_path) = self.resolve_note_path(&item)? {
             if cleaned.is_empty() {
@@ -3318,6 +3527,10 @@ impl LibraryWorkspace {
             }
         }
         self.state.set_item_has_note(item_id, !cleaned.is_empty())?;
+        // Persist the written content hash as the best available session-start baseline
+        // for future external-edit detection (Slice 1C).
+        let written_hash = hash_text_deterministic(&cleaned);
+        self.state.set_item_note_hash(item_id, &written_hash)?;
         self.sync_item_index(item_id)?;
         Ok(())
     }
@@ -3332,6 +3545,7 @@ impl LibraryWorkspace {
         {
             normalized.id = self.collision_free_single_marker_id(&marker.id)?;
         }
+        self.capture_marker_baseline_before_mutation(&normalized.item_id)?;
         self.state.upsert_marker(&normalized)?;
         self.persist_quotation_file(&normalized.item_id)?;
         self.sync_item_index(&normalized.item_id)?;
@@ -3340,6 +3554,7 @@ impl LibraryWorkspace {
 
     /// Deletes a single marker from `state.db`, atomically rewrites `<file_stem>_quotation.md`, and refreshes `index.db`.
     pub fn delete_marker(&mut self, item_id: &str, marker_id: &str) -> CoreResult<()> {
+        self.capture_marker_baseline_before_mutation(item_id)?;
         self.state.delete_marker(item_id, marker_id)?;
         self.persist_quotation_file(item_id)?;
         self.sync_item_index(item_id)?;
@@ -3353,6 +3568,7 @@ impl LibraryWorkspace {
         markers: &[Marker],
     ) -> CoreResult<Vec<Marker>> {
         let mut normalized = markers.to_vec();
+        self.capture_marker_baseline_before_mutation(item_id)?;
         self.uniquify_adopted_marker_ids(item_id, &mut normalized)?;
         let updated = self.state.replace_markers(item_id, &normalized)?;
         self.persist_quotation_file(item_id)?;
