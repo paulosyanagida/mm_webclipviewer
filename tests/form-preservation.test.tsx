@@ -72,7 +72,7 @@ describe('Slice 1D: form input preservation on save failure (REQ-KBD-03)', () =>
     renderInspector({ onUpdateUrl });
 
     fireEvent.click(screen.getAllByLabelText('URL を編集').at(-1) as HTMLElement);
-    const input = document.querySelector('input.vw-inline-input') as HTMLInputElement;
+    const input = screen.getByRole('textbox', { name: 'URL を編集' }) as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'https://example.test/new-url' } });
     fireEvent.keyDown(input, { key: 'Enter' });
 
@@ -80,7 +80,9 @@ describe('Slice 1D: form input preservation on save failure (REQ-KBD-03)', () =>
       expect(onUpdateUrl).toHaveBeenCalledWith('item-1', 'https://example.test/new-url');
     });
     await waitFor(() => {
-      const stillEditing = document.querySelector('input.vw-inline-input') as HTMLInputElement;
+      const stillEditing = screen.getByRole('textbox', {
+        name: 'URL を編集',
+      }) as HTMLInputElement;
       expect(stillEditing.value).toBe('https://example.test/new-url');
     });
   });
@@ -90,12 +92,12 @@ describe('Slice 1D: form input preservation on save failure (REQ-KBD-03)', () =>
     renderInspector({ onUpdateUrl });
 
     fireEvent.click(screen.getAllByLabelText('URL を編集').at(-1) as HTMLElement);
-    const input = document.querySelector('input.vw-inline-input') as HTMLInputElement;
+    const input = screen.getByRole('textbox', { name: 'URL を編集' }) as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'https://example.test/new-url' } });
     fireEvent.keyDown(input, { key: 'Enter' });
 
     await waitFor(() => {
-      expect(document.querySelector('input.vw-inline-input')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: 'URL を編集' })).toBeNull();
     });
   });
 
@@ -257,11 +259,10 @@ describe('Slice 1D: quote memo editor retention (REQ-KBD-03)', () => {
       expect(onUpdateMarkerNote).toHaveBeenCalledWith('item-1', 'm-1', 'rewritten memo');
     });
     await waitFor(() => {
-      const stillEditing = document.querySelector(
-        'textarea.vw-qcard-note-input',
-      ) as HTMLTextAreaElement | null;
-      expect(stillEditing).not.toBeNull();
-      expect(stillEditing?.value).toBe('rewritten memo');
+      const stillEditing = screen.getByRole('textbox', {
+        name: '引用メモを編集',
+      }) as HTMLTextAreaElement;
+      expect(stillEditing.value).toBe('rewritten memo');
     });
   });
 
@@ -275,7 +276,7 @@ describe('Slice 1D: quote memo editor retention (REQ-KBD-03)', () => {
     fireEvent.blur(input);
 
     await waitFor(() => {
-      expect(document.querySelector('textarea.vw-qcard-note-input')).toBeNull();
+      expect(screen.queryByRole('textbox', { name: '引用メモを編集' })).toBeNull();
     });
   });
 });
