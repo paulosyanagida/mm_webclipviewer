@@ -1092,11 +1092,12 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         if trashed_ids.is_empty() {
             return Ok(out);
         }
-        // Bulk tag load keyed by item id — avoids the per-row N+1 loop (Slice 1C).
+        // Bulk tag load keyed by item id — avoids the per-row N+1 loop and scans only
+        // trashed rows' tags instead of the whole table (Slice 1C).
         let mut tag_map: HashMap<String, Vec<String>> = HashMap::new();
         {
             let mut tag_stmt = self.conn.prepare_cached(
-                "SELECT item_id, tag_name FROM item_tags ORDER BY tag_name COLLATE NOCASE ASC",
+                "SELECT item_id, tag_name FROM item_tags WHERE item_id IN (SELECT id FROM items WHERE trashed_at IS NOT NULL) ORDER BY tag_name COLLATE NOCASE ASC",
             )?;
             let tag_rows =
                 tag_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;

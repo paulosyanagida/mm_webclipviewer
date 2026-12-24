@@ -512,3 +512,336 @@ fn externally_modified_legacy_note_without_stored_triple_is_conflict_safe() {
         "no stored hash exists for legacy notes: conflict-safe base"
     );
 }
+
+#[test]
+fn pre_session_external_edit_of_managed_note_becomes_session_baseline() {
+    // Item 1: an external edit that happened BEFORE the session started is the true
+    // session-start baseline — the in-app edit must diff against the disk content, not
+    // the stale stored hash.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Iota", "https://example.test/iota");
+        ws.save_note(&id, "app written original")
+            .expect("save note");
+        id
+    };
+    // External editor rewrites the note between sessions (pre-session from the next
+    // session's perspective).
+    {
+        let ws = LibraryWorkspace::open(dir.path()).expect("probe open for path");
+        external_write_note(
+            dir.path(),
+            &ws,
+            &item_id,
+            "externally rewritten before session",
+        );
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    ws.save_note(&item_id, "in-app edit after pre-session external rewrite")
+        .expect("in-app save");
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let change = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("in-app edit must produce a diff");
+    assert_eq!(
+        change.base_note_hash.as_deref(),
+        Some(hash_text_deterministic("externally rewritten before session").as_str()),
+        "pre-session external content is the true session-start baseline"
+    );
+}
+
+#[test]
+fn external_deletion_survives_check_external_note_change_rewrite() {
+    // Item 2: after the UI-side re-read rewrites `has_note` to false, the externally
+    // deleted legacy note must still surface as a deletion diff.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Kappa", "https://example.test/kappa");
+        ws.save_note(&id, "legacy note content").expect("save note");
+        strip_note_meta_to_legacy(&ws, &id);
+        id
+    };
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    // External editor deletes the file; the UI-side re-read observes it.
+    let note_path = note_disk_path(dir.path(), &ws, &item_id);
+    std::fs::remove_file(&note_path).expect("external delete");
+    let last_hash = hash_text_deterministic("legacy note content");
+    let change = ws
+        .check_external_note_change(&item_id, &last_hash)
+        .expect("external re-read");
+    assert!(change.changed, "deletion must be observed as a change");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let diff = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("external deletion must survive the has_note rewrite");
+    assert_eq!(diff.note.as_deref(), Some(""));
+    assert_eq!(
+        diff.base_note_hash, None,
+        "legacy note has no stored hash: conflict-safe deletion"
+    );
+}
+
+#[test]
+fn v2_origin_managed_note_external_deletion_is_detected() {
+    // Item 5: v2-era rows carry a note hash but NULL size/mtime. Externally deleting the
+    // file must still converge both sides, using the startup has_note as the anchor.
+    let dir = tempdir().expect("tempdir");
+    let (item_id, original_hash) = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Lambda", "https://example.test/lambda");
+        ws.save_note(&id, "v2 era note content").expect("save note");
+        let hash = hash_text_deterministic("v2 era note content");
+        // Simulate a v2-upgraded row: hash present, size/mtime unknown.
+        ws.state()
+            .connection()
+            .execute(
+                "UPDATE items SET note_file_size = NULL, note_file_mtime_ns = NULL WHERE id = ?1",
+                rusqlite::params![id],
+            )
+            .expect("simulate v2 row");
+        (id, hash)
+    };
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    let note_path = note_disk_path(dir.path(), &ws, &item_id);
+    std::fs::remove_file(&note_path).expect("external delete");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let diff = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("v2-origin external deletion must be detected");
+    assert_eq!(diff.note.as_deref(), Some(""));
+    assert_eq!(diff.base_note_hash.as_deref(), Some(original_hash.as_str()));
+}
+
+#[test]
+fn ensure_companion_recreation_preserves_original_baseline_hash() {
+    // Item 6: recreating an empty companion after an external deletion must not rebase
+    // the original content onto an empty baseline hash.
+    let dir = tempdir().expect("tempdir");
+    let (item_id, original_hash) = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Mu", "https://example.test/mu");
+        ws.save_note(&id, "original note before deletion")
+            .expect("save note");
+        (id, hash_text_deterministic("original note before deletion"))
+    };
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    let note_path = note_disk_path(dir.path(), &ws, &item_id);
+    std::fs::remove_file(&note_path).expect("external delete");
+    ws.ensure_companion_file(&item_id, "note")
+        .expect("recreate empty companion");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let diff = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("deletion+recreation must still diff against the original baseline");
+    assert_eq!(
+        diff.base_note_hash.as_deref(),
+        Some(original_hash.as_str()),
+        "the original stored hash is the conflict anchor, not the empty hash"
+    );
+}
+
+#[test]
+fn state_mut_marker_writes_still_produce_exact_diffs() {
+    // Item 8: direct SQL marker writes through `state_mut` bypass workspace hooks, so
+    // state_mut itself must baseline markers before exposing raw access.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        seed_item(&mut ws, "Nu", "https://example.test/nu")
+    };
+
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    ws.state_mut()
+        .connection()
+        .execute(
+            "INSERT INTO markers (id, item_id, child_id, sort_order, color, quote, note, anchor_kind, anchor_json, manual, created_at, updated_at)
+             VALUES ('m-direct', ?1, NULL, 10.0, 'blue', 'direct sql quote', '', 'manual', '{}', 1, '2026-12-15T10:00:00Z', '2026-12-15T10:00:00Z')",
+            rusqlite::params![item_id],
+        )
+        .expect("direct marker insert");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let diff = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("direct SQL marker write must surface as a diff");
+    let markers = diff.markers.as_ref().expect("markers diff present");
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0].quote, "direct sql quote");
+}
+
+#[test]
+fn pre_session_unmanaged_note_file_is_not_reemitted() {
+    // Item 9: a note file that has been sitting unmanaged since before the session (the
+    // database never recorded it) is baseline reality, not a session change.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        seed_item(&mut ws, "Xi", "https://example.test/xi")
+    };
+    // External editor created the note BEFORE this session starts.
+    {
+        let ws = LibraryWorkspace::open(dir.path()).expect("probe open for path");
+        external_write_note(dir.path(), &ws, &item_id, "pre-session unmanaged note");
+    }
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    assert!(
+        patch.items.iter().all(|change| change.item_id != item_id),
+        "pre-session unmanaged file must not be emitted: {:?}",
+        patch.items
+    );
+}
+
+fn ingest_link_only(ws: &mut LibraryWorkspace, title: &str, url: &str, link_only: bool) -> String {
+    let mut input = html_input(title, url);
+    input.link_only = Some(link_only);
+    input.duplicate_policy = if link_only {
+        input.body = None;
+        input.original_html = None;
+        DuplicatePolicy::Detect
+    } else {
+        DuplicatePolicy::Update
+    };
+    ws.ingest_clip(&input, "2026-12-15T09:00:00Z")
+        .expect("ingest")
+        .item
+        .id
+}
+
+fn find_files_with_suffix(root: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    fn walk(dir: &std::path::Path, suffix: &str, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, suffix, out);
+            } else if path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(suffix))
+            {
+                out.push(path);
+            }
+        }
+    }
+    walk(root, suffix, &mut out);
+    out
+}
+
+#[test]
+fn promotion_move_of_unchanged_note_produces_no_note_diff() {
+    // Item 4 verification: a note merely MOVED by promotion is byte-identical content —
+    // the exact file-state triple persisted at the projection sync must keep it diff-free.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = ingest_link_only(&mut ws, "Omicron", "https://example.test/omicron", true);
+        ws.save_note(&id, "note that will be moved by promotion")
+            .expect("save note");
+        id
+    };
+
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    // Mid-session promotion: re-ingesting the same URL as a full clip promotes the
+    // link-only item and moves its annotations into the clip directory.
+    let promoted = ingest_link_only(&mut ws, "Omicron", "https://example.test/omicron", false);
+    assert_eq!(promoted, item_id, "re-ingest promotes the same item");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    if let Some(change) = patch.items.iter().find(|change| change.item_id == item_id) {
+        assert!(
+            change.note.is_none(),
+            "moved-but-unchanged note must not phantom as a diff: {:?}",
+            change.note
+        );
+    }
+    let note = ws.get_note(&item_id).expect("note still readable");
+    assert_eq!(note, "note that will be moved by promotion");
+}
+
+#[test]
+fn promotion_adoption_of_divergent_quotation_produces_marker_diff() {
+    // Item 3: runtime promotion replaces marker SQL state through the adoption path —
+    // the pre-adoption baseline must be captured or export would silently drop it.
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = ingest_link_only(&mut ws, "Pi", "https://example.test/pi", true);
+        ws.upsert_marker(&Marker {
+            id: "q1".into(),
+            item_id: id.clone(),
+            child_id: None,
+            order: 10.0,
+            color: MarkerColor::Blue,
+            quote: "quote-alpha-original".into(),
+            note: None,
+            anchor: String::new(),
+            created: "2026-12-15T09:00:00Z".into(),
+            manual: Some(true),
+        })
+        .expect("seed marker");
+        id
+    };
+
+    let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    // Mid-session external divergence: rewrite the legacy quotation file's quote text.
+    let quotation_files = find_files_with_suffix(dir.path(), "_quotation.md");
+    assert_eq!(quotation_files.len(), 1, "one legacy quotation file");
+    let legacy = &quotation_files[0];
+    let content = std::fs::read_to_string(legacy).expect("read quotation file");
+    assert!(content.contains("quote-alpha-original"));
+    std::fs::write(
+        legacy,
+        content.replace("quote-alpha-original", "quote-bravo-external"),
+    )
+    .expect("diverge quotation file");
+
+    // Promote mid-session: adoption must replace SQL marker state with the file content.
+    let promoted = ingest_link_only(&mut ws, "Pi", "https://example.test/pi", false);
+    assert_eq!(promoted, item_id);
+    assert!(
+        ws.get_markers(&item_id)
+            .expect("markers")
+            .iter()
+            .any(|marker| marker.quote.contains("quote-bravo-external")),
+        "adoption must import the divergent quotation"
+    );
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let change = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("promotion-time marker replacement must surface as a diff");
+    let markers = change.markers.as_ref().expect("markers diff present");
+    assert!(
+        markers
+            .iter()
+            .any(|marker| marker.quote.contains("quote-bravo-external")),
+        "diff must carry the adopted marker state: {:?}",
+        markers
+    );
+}
