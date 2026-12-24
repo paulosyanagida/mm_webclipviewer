@@ -256,6 +256,16 @@ fn hex_encode_utf8(input: &str) -> String {
     out
 }
 
+/// Converts a filesystem mtime to nanoseconds since the Unix epoch for the exact
+/// `(size, mtime_ns)` comparison against the persisted note file-state triple (Slice 1C).
+fn mtime_ns(meta: &fs::Metadata) -> i64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map(|d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
 fn patch_rescue_marker_prefix(item_id: &str, base_id: &str, created: &str) -> String {
     format!(
         "patch-rescue-{}-{}-{}-",
@@ -1027,10 +1037,13 @@ impl LibraryWorkspace {
     }
 
     /// Captures the item's session-start note baseline once, right before the first
-    /// in-session note write (Slice 1C). The file is only read when its mtime proves it
-    /// untouched since before this session; otherwise the persisted app-written hash is
-    /// the best available baseline, and without one the baseline stays `Unknown`
-    /// (conflict-safe) rather than fabricating the post-change content as the baseline.
+    /// in-session note write (Slice 1C). App-managed notes (persisted file-state triple)
+    /// use the stored hash directly — it is the exact content the app last wrote, and any
+    /// deviation since is external interference that obscures the true baseline, making
+    /// the stored hash the best non-fabricated approximation. Unmanaged legacy files are
+    /// read only when their mtime proves they are untouched since before this session
+    /// (with a coarse-tick safety margin); anything newer is untrustworthy as a baseline
+    /// and stays `Unknown` (conflict-safe).
     fn capture_note_baseline_before_mutation(
         &mut self,
         item: &crate::model::ClipItem,
@@ -1044,42 +1057,50 @@ impl LibraryWorkspace {
         if !needs_capture {
             return Ok(());
         }
-        let stored_hash = self.state.get_item_note_hash(&item.id)?;
-        let empty_hash = hash_text_deterministic("");
-        let baseline = match self.resolve_note_path(item)? {
-            Some(note_path) => {
-                let metadata = fs::symlink_metadata(&note_path).ok();
-                match metadata.filter(|meta| meta.is_file()) {
-                    Some(meta) => {
-                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        if modified > self.session_opened_at {
-                            // Written during this session before the first in-app write:
-                            // an external editor obscured the session-start content.
-                            stored_hash.map_or(NoteBaseline::Unknown, NoteBaseline::Known)
-                        } else {
-                            // Untouched since before this session: the current content IS
-                            // the session-start baseline. Reading once per mutated item is
-                            // the intended lazy cost.
-                            let content = self.get_note(&item.id)?;
-                            let hash = hash_text_deterministic(&content);
-                            // Opportunistically persist the verified hash so future
-                            // external-edit detection has a stored baseline.
-                            let _ = self.state.set_item_note_hash(&item.id, &hash);
-                            NoteBaseline::Known(hash)
+        const MTIME_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
+        let stored = self.state.get_item_note_meta(&item.id)?;
+        let baseline = if let Some(meta) = stored {
+            NoteBaseline::Known(meta.hash)
+        } else {
+            match self.resolve_note_path(item)? {
+                Some(note_path) => {
+                    let metadata = fs::symlink_metadata(&note_path).ok();
+                    match metadata.filter(|meta| meta.is_file()) {
+                        Some(meta) => {
+                            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            let clearly_before_session = modified
+                                .checked_add(MTIME_MARGIN)
+                                .is_some_and(|bound| bound < self.session_opened_at);
+                            if clearly_before_session {
+                                // Untouched since before this session even under coarse
+                                // timestamp granularity: the content IS the session-start
+                                // baseline. Reading once per mutated item is the intended
+                                // lazy cost, and the verified triple is persisted so the
+                                // note becomes app-managed from here on.
+                                let content = self.get_note(&item.id)?;
+                                let hash = hash_text_deterministic(&content);
+                                let _ = self.state.set_item_note_meta(
+                                    &item.id,
+                                    &hash,
+                                    Some(meta.len()),
+                                    Some(mtime_ns(&meta)),
+                                );
+                                NoteBaseline::Known(hash)
+                            } else {
+                                NoteBaseline::Unknown
+                            }
                         }
-                    }
-                    None => {
-                        if let Some(hash) = stored_hash {
-                            NoteBaseline::Known(hash)
-                        } else if has_note {
-                            NoteBaseline::Unknown
-                        } else {
-                            NoteBaseline::Known(empty_hash)
+                        None => {
+                            if has_note {
+                                NoteBaseline::Unknown
+                            } else {
+                                NoteBaseline::Known(hash_text_deterministic(""))
+                            }
                         }
                     }
                 }
+                None => NoteBaseline::Unknown,
             }
-            None => stored_hash.map_or(NoteBaseline::Unknown, NoteBaseline::Known),
         };
         if let Some(base) = self.patch_baseline.items.get_mut(&item.id) {
             base.note = Some(baseline);
@@ -1098,7 +1119,7 @@ impl LibraryWorkspace {
         let mut new_items = 0usize;
         let mut content_items = 0usize;
 
-        let stored_note_hashes = self.state.load_item_note_hashes()?;
+        let stored_note_metas = self.state.load_item_note_metas()?;
         let empty_note_hash = hash_text_deterministic("");
         for row in rows {
             let row_has_note = row.has_note;
@@ -1161,48 +1182,63 @@ impl LibraryWorkspace {
                     }
                 }
             } else if let Some(note_path) = self.resolve_note_path(&cur)? {
+                const MTIME_MARGIN: std::time::Duration = std::time::Duration::from_millis(20);
+                let stored = stored_note_metas.get(&cur.id);
                 let file_meta = fs::symlink_metadata(&note_path).ok();
-                match file_meta.filter(|meta| meta.is_file()) {
-                    Some(meta) => {
-                        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                        if modified > self.session_opened_at {
+                match (stored, file_meta.filter(|meta| meta.is_file())) {
+                    // App-managed note: exact file-state comparison — no wall-clock
+                    // session boundary involved, so coarse filesystem timestamp
+                    // granularity cannot hide external edits (Slice 1C).
+                    (Some(meta), Some(stat)) => {
+                        let unchanged = meta.file_size == Some(stat.len())
+                            && meta.file_mtime_ns == Some(mtime_ns(&stat));
+                        if !unchanged {
                             let note = self.get_note(&cur.id)?;
-                            let note_hash = hash_text_deterministic(&note);
-                            let stored = stored_note_hashes.get(&cur.id);
-                            match stored {
-                                Some(stored_hash) => {
-                                    if note_hash != *stored_hash {
-                                        note_diff = Some((note, Some(stored_hash.clone())));
-                                    }
-                                }
-                                None => {
-                                    // Unknown baseline: report only when the file carries
-                                    // real content — an empty file is indistinguishable
-                                    // from a companion the app itself ensured exists.
-                                    if !note.trim().is_empty() {
-                                        note_diff = Some((note, None));
-                                    }
-                                }
+                            if hash_text_deterministic(&note) != meta.hash {
+                                note_diff = Some((note, Some(meta.hash.clone())));
                             }
                         }
                     }
-                    None => {
-                        // The file is gone although the database still records a note:
-                        // externally deleted during (or before) this session. Reporting
-                        // the empty state converges both sides; a stored hash — when one
-                        // exists — anchors the base without fabrication.
+                    // App-managed empty note: no file is expected. A present file is a
+                    // mismatch by definition and is read for content comparison.
+                    (Some(meta), None) => {
+                        if meta.file_size.is_some() && meta.hash != empty_note_hash {
+                            // Externally deleted: converge both sides to the empty state,
+                            // anchored by the stored hash.
+                            note_diff = Some((String::new(), Some(meta.hash.clone())));
+                        }
+                    }
+                    // Unmanaged file with no recorded note state: an external editor
+                    // created or keeps it. Read regardless of mtime — an empty file is
+                    // indistinguishable from an ensured companion, real content is a
+                    // conflict-safe diff.
+                    (None, Some(stat)) => {
                         if row_has_note {
-                            match stored_note_hashes.get(&cur.id) {
-                                Some(stored_hash) => {
-                                    if *stored_hash != empty_note_hash {
-                                        note_diff =
-                                            Some((String::new(), Some(stored_hash.clone())));
-                                    }
-                                }
-                                None => {
-                                    note_diff = Some((String::new(), None));
+                            // Legacy pre-feature note: only files written during this
+                            // session (within a coarse-tick safety margin) are suspect;
+                            // anything clearly older is definitionally unchanged.
+                            let modified = stat.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                            let clearly_before_session = modified
+                                .checked_add(MTIME_MARGIN)
+                                .is_some_and(|bound| bound < self.session_opened_at);
+                            if !clearly_before_session {
+                                let note = self.get_note(&cur.id)?;
+                                if !note.trim().is_empty() {
+                                    note_diff = Some((note, None));
                                 }
                             }
+                        } else {
+                            let note = self.get_note(&cur.id)?;
+                            if !note.trim().is_empty() {
+                                note_diff = Some((note, None));
+                            }
+                        }
+                    }
+                    // Legacy note vanished from disk: externally deleted during (or
+                    // before) this session — converge both sides, conflict-safe.
+                    (None, None) => {
+                        if row_has_note {
+                            note_diff = Some((String::new(), None));
                         }
                     }
                 }
@@ -2396,6 +2432,22 @@ impl LibraryWorkspace {
         let note = self.get_note(item_id)?;
         self.state
             .set_item_has_note(item_id, !note.trim().is_empty())?;
+        // Notes placed or adopted by a promotion/migration become app-managed at this
+        // point: persist the exact file-state triple so post-migration mtimes near the
+        // session boundary can never phantom as external edits on coarse-tick
+        // filesystems (Slice 1C).
+        if let Some(item) = self.state.get_item_including_trashed(item_id)? {
+            let hash = hash_text_deterministic(&note);
+            let (size, mtime) = match self
+                .resolve_note_path(&item)?
+                .and_then(|path| fs::symlink_metadata(&path).ok())
+                .filter(|meta| meta.is_file())
+            {
+                Some(meta) => (Some(meta.len()), Some(mtime_ns(&meta))),
+                None => (None, None),
+            };
+            let _ = self.state.set_item_note_meta(item_id, &hash, size, mtime);
+        }
         self.sync_item_index(item_id)
     }
 
@@ -3482,10 +3534,16 @@ impl LibraryWorkspace {
             write_text_atomic(&path, &initial)?;
             if kind != "quotation" {
                 // The app itself created this empty companion during the session: persist
-                // the empty-content hash so lazy baseline capture recognizes the file as
-                // app-written instead of mistaking it for external interference (Slice 1C).
+                // the exact file-state triple so the file is recognized as app-managed
+                // instead of being mistaken for external interference (Slice 1C).
                 let empty_hash = hash_text_deterministic("");
-                let _ = self.state.set_item_note_hash(item_id, &empty_hash);
+                let (size, mtime) = match fs::symlink_metadata(&path).ok() {
+                    Some(meta) => (Some(meta.len()), Some(mtime_ns(&meta))),
+                    None => (None, None),
+                };
+                let _ = self
+                    .state
+                    .set_item_note_meta(item_id, &empty_hash, size, mtime);
             }
         }
         Ok(path)
@@ -3527,10 +3585,23 @@ impl LibraryWorkspace {
             }
         }
         self.state.set_item_has_note(item_id, !cleaned.is_empty())?;
-        // Persist the written content hash as the best available session-start baseline
-        // for future external-edit detection (Slice 1C).
+        // Persist the exact file-state triple so external edits are detectable by stat
+        // comparison regardless of filesystem timestamp granularity (Slice 1C). An empty
+        // note means no file is expected on disk (`None` size/mtime).
         let written_hash = hash_text_deterministic(&cleaned);
-        self.state.set_item_note_hash(item_id, &written_hash)?;
+        let (file_size, file_mtime) = if cleaned.is_empty() {
+            (None, None)
+        } else {
+            match self
+                .resolve_note_path(&item)?
+                .and_then(|path| fs::symlink_metadata(&path).ok())
+            {
+                Some(meta) => (Some(meta.len()), Some(mtime_ns(&meta))),
+                None => (None, None),
+            }
+        };
+        self.state
+            .set_item_note_meta(item_id, &written_hash, file_size, file_mtime)?;
         self.sync_item_index(item_id)?;
         Ok(())
     }

@@ -42,8 +42,17 @@ pub fn reset_sql_statement_count() {
     SQL_STATEMENT_COUNT.store(0, Ordering::Relaxed);
 }
 
-pub const LATEST_SCHEMA_VERSION: i32 = 2;
+pub const LATEST_SCHEMA_VERSION: i32 = 3;
 pub const UNSORTED_COLLECTION_ID: &str = "unsorted";
+
+/// Persisted file-state triple of an app-written `_note.md` (Slice 1C). `file_size` /
+/// `file_mtime_ns` are `None` when the logical note is empty and no file is expected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemNoteMeta {
+    pub hash: String,
+    pub file_size: Option<u64>,
+    pub file_mtime_ns: Option<i64>,
+}
 
 const MIGRATION_V1_SQL: &str = "
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -360,6 +369,17 @@ impl StateStore {
                     params!["Schema v2: items.note_hash persisted app-written note baseline hash (Slice 1C, REQ-DUAL-03a)"],
                 )?;
                 tx.pragma_update(None, "user_version", 2)?;
+            }
+            if current_ver < 3 {
+                tx.execute_batch(
+                    "ALTER TABLE items ADD COLUMN note_file_size INTEGER;
+ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
+                )?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO schema_migrations (version, applied_at, description) VALUES (3, datetime('now'), ?1)",
+                    params!["Schema v3: items.note_file_size/note_file_mtime_ns exact file-state triple for granularity-independent external note edit detection (Slice 1C)"],
+                )?;
+                tx.pragma_update(None, "user_version", 3)?;
             }
             tx.commit()?;
         }
@@ -739,10 +759,27 @@ impl StateStore {
     /// This is the best available session-start baseline when an external edit obscures
     /// the file before any in-app mutation; `NULL` means the app has never written the
     /// note with hash recording and the baseline is unknown (conflict-safe).
-    pub fn set_item_note_hash(&self, item_id: &str, note_hash: &str) -> CoreResult<()> {
+    /// Persists the exact file-state triple of the app-written `_note.md` (Slice 1C):
+    /// the deterministic content hash plus the file size and mtime in nanoseconds as
+    /// reported by `stat` right after the write. Comparing the stored `(size, mtime_ns)`
+    /// against the current stat detects external edits without relying on wall-clock
+    /// session boundaries, so coarse filesystem timestamp granularity cannot hide them.
+    /// `None` size/mtime means the logical note is empty and no file is expected on disk.
+    pub fn set_item_note_meta(
+        &self,
+        item_id: &str,
+        note_hash: &str,
+        file_size: Option<u64>,
+        file_mtime_ns: Option<i64>,
+    ) -> CoreResult<()> {
         self.conn.execute(
-            "UPDATE items SET note_hash = ?2 WHERE id = ?1",
-            params![item_id, note_hash],
+            "UPDATE items SET note_hash = ?2, note_file_size = ?3, note_file_mtime_ns = ?4 WHERE id = ?1",
+            params![
+                item_id,
+                note_hash,
+                file_size.map(|v| v as i64),
+                file_mtime_ns
+            ],
         )?;
         Ok(())
     }
@@ -760,31 +797,58 @@ impl StateStore {
             .is_some_and(|value| value == 1))
     }
 
-    /// Reads one item's persisted app-written note hash, if any (Slice 1C lazy capture).
-    pub fn get_item_note_hash(&self, item_id: &str) -> CoreResult<Option<String>> {
+    /// Reads one item's persisted app-written note file-state triple, if the app has
+    /// ever written the note with hash recording (Slice 1C lazy capture).
+    pub fn get_item_note_meta(&self, item_id: &str) -> CoreResult<Option<ItemNoteMeta>> {
         self.conn
             .query_row(
-                "SELECT note_hash FROM items WHERE id = ?1",
+                "SELECT note_hash, note_file_size, note_file_mtime_ns FROM items WHERE id = ?1",
                 params![item_id],
-                |row| row.get::<_, Option<String>>(0),
+                |row| {
+                    Ok((
+                        row.get::<_, Option<String>>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
+                },
             )
             .optional()
-            .map(|value| value.flatten())
+            .map(|value| {
+                value.and_then(|(hash, size, mtime)| {
+                    hash.map(|hash| ItemNoteMeta {
+                        hash,
+                        file_size: size.map(|v| v as u64),
+                        file_mtime_ns: mtime,
+                    })
+                })
+            })
             .map_err(Into::into)
     }
 
-    /// Bulk-loads persisted note hashes keyed by item id (Slice 1C export path).
-    pub fn load_item_note_hashes(&self) -> CoreResult<HashMap<String, String>> {
-        let mut stmt = self
-            .conn
-            .prepare_cached("SELECT id, note_hash FROM items WHERE note_hash IS NOT NULL")?;
+    /// Bulk-loads persisted note file-state triples keyed by item id (Slice 1C export).
+    pub fn load_item_note_metas(&self) -> CoreResult<HashMap<String, ItemNoteMeta>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, note_hash, note_file_size, note_file_mtime_ns FROM items WHERE note_hash IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<i64>>(3)?,
+            ))
         })?;
         let mut out = HashMap::new();
         for row in rows {
-            let (id, hash) = row?;
-            out.insert(id, hash);
+            let (id, hash, size, mtime) = row?;
+            out.insert(
+                id,
+                ItemNoteMeta {
+                    hash,
+                    file_size: size.map(|v| v as u64),
+                    file_mtime_ns: mtime,
+                },
+            );
         }
         Ok(out)
     }

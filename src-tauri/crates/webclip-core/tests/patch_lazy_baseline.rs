@@ -426,17 +426,89 @@ fn v1_database_upgrades_to_v2_and_preserves_items() {
         let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
         ws.state()
             .connection()
-            .execute_batch("ALTER TABLE items DROP COLUMN note_hash; PRAGMA user_version = 1;")
+            .execute_batch("ALTER TABLE items DROP COLUMN note_hash;\nALTER TABLE items DROP COLUMN note_file_size;\nALTER TABLE items DROP COLUMN note_file_mtime_ns;\nPRAGMA user_version = 1;")
             .expect("simulate v1 database");
     }
 
     // Reopening must re-apply the v2 migration without losing rows, and the workspace
     // must stay fully functional for the lazy-baseline machinery.
     let mut ws = LibraryWorkspace::open(dir.path()).expect("open after simulated v1");
-    assert_eq!(ws.state().schema_version().expect("version"), 2);
+    assert_eq!(ws.state().schema_version().expect("version"), 3);
     ws.save_note(&item_id, "post-upgrade note")
         .expect("save after upgrade");
     let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
     assert_eq!(patch.items.len(), 1);
     assert_eq!(patch.items[0].note.as_deref(), Some("post-upgrade note"));
+}
+
+/// Strips the persisted file-state triple so the item looks exactly like a pre-feature
+/// (v1) library note: `has_note` is set in the DB but the app never recorded a hash.
+fn strip_note_meta_to_legacy(ws: &LibraryWorkspace, item_id: &str) {
+    ws.state()
+        .connection()
+        .execute(
+            "UPDATE items SET note_hash = NULL, note_file_size = NULL, note_file_mtime_ns = NULL WHERE id = ?1",
+            rusqlite::params![item_id],
+        )
+        .expect("strip note meta");
+}
+
+#[test]
+fn unchanged_legacy_note_without_stored_triple_produces_no_diff() {
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Zeta", "https://example.test/zeta");
+        ws.save_note(&id, "legacy note written before the feature")
+            .expect("save legacy note");
+        strip_note_meta_to_legacy(&ws, &id);
+        id
+    };
+    // Backdate-style separation: the legacy file predates the next session by far more
+    // than the coarse-tick safety margin, so it is definitionally unchanged.
+    std::thread::sleep(std::time::Duration::from_millis(60));
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    assert!(
+        patch.items.iter().all(|change| change.item_id != item_id),
+        "unchanged legacy note must not phantom as a diff: {:?}",
+        patch.items
+    );
+    assert_eq!(
+        ws.note_file_read_count(),
+        0,
+        "unchanged legacy note must be skipped by mtime margin, not read"
+    );
+}
+
+#[test]
+fn externally_modified_legacy_note_without_stored_triple_is_conflict_safe() {
+    let dir = tempdir().expect("tempdir");
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open seed session");
+        let id = seed_item(&mut ws, "Theta", "https://example.test/theta");
+        ws.save_note(&id, "legacy note original content")
+            .expect("save legacy note");
+        strip_note_meta_to_legacy(&ws, &id);
+        id
+    };
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    external_write_note(dir.path(), &ws, &item_id, "legacy note edited externally");
+
+    let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
+    let change = patch
+        .items
+        .iter()
+        .find(|change| change.item_id == item_id)
+        .expect("legacy external edit must surface even on coarse-tick filesystems");
+    assert_eq!(
+        change.note.as_deref(),
+        Some("legacy note edited externally")
+    );
+    assert_eq!(
+        change.base_note_hash, None,
+        "no stored hash exists for legacy notes: conflict-safe base"
+    );
 }
