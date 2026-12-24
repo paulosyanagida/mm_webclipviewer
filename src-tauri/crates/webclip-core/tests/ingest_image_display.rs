@@ -29,6 +29,27 @@ fn stage(ws: &mut LibraryWorkspace, bytes: &[u8]) -> String {
     token
 }
 
+/// Simulates a genuine pre-1F library row: `state.db` is only a rebuildable projection of
+/// `catalog.jsonl` (re-projected at every open), so the cover_path must be stripped from the
+/// catalog record itself — nulling the state row alone is silently restored on reopen.
+fn strip_cover_path_from_catalog(root: &std::path::Path) {
+    let catalog_path = root.join("catalog.jsonl");
+    let raw = std::fs::read_to_string(&catalog_path).expect("read catalog.jsonl");
+    let mut rewritten = String::new();
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut value: serde_json::Value = serde_json::from_str(line).expect("parse catalog line");
+        if let Some(object) = value.as_object_mut() {
+            object.remove("cover_path");
+        }
+        rewritten.push_str(&serde_json::to_string(&value).expect("serialize catalog line"));
+        rewritten.push('\n');
+    }
+    std::fs::write(&catalog_path, rewritten).expect("rewrite catalog.jsonl");
+}
+
 fn stage_into_input(ws: &mut LibraryWorkspace, input: &mut IngestClipInput, bytes: &[u8]) {
     let token = stage(ws, bytes);
     input.asset_token = Some(token);
@@ -122,17 +143,11 @@ fn legacy_image_item_without_cover_path_is_completed_from_existing_original() {
         let created = ws
             .ingest_clip(&input, "2026-12-15T10:00:00Z")
             .expect("ingest legacy image");
-        // Simulate a pre-1F library row: the original file exists on disk but no
-        // cover_path was ever registered.
-        ws.state_mut()
-            .connection()
-            .execute(
-                "UPDATE items SET cover_path = NULL WHERE id = ?1",
-                [created.item.id.as_str()],
-            )
-            .expect("clear cover_path for legacy simulation");
         created.item.id.clone()
     };
+    // Simulate a pre-1F library row: the original file exists on disk but the catalog
+    // record never carried a cover_path.
+    strip_cover_path_from_catalog(dir.path());
 
     let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
     let item = ws
@@ -220,5 +235,108 @@ fn web_url_duplicate_detection_is_preserved() {
     assert_eq!(
         second.status, "duplicate_found",
         "real http(s) URLs must keep ADR-07 duplicate detection"
+    );
+}
+
+#[test]
+fn same_second_same_name_images_get_distinct_ids_and_originals() {
+    // Regression (Devin 5048773202): the id derives only from now_iso+url+title, so two
+    // same-name local imports in the same second collide — overwriting one original.
+    let dir = tempdir().expect("tempdir");
+    let bytes_a: &[u8] = b"\x89PNG\r\n\x1a\nsame-second-first";
+    let bytes_b: &[u8] = b"\x89PNG\r\n\x1a\nsame-second-second-different";
+    let (id_a, id_b) = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        let mut input_a = image_input(
+            "file:///local/photo.png",
+            "photo.png",
+            DuplicatePolicy::Detect,
+        );
+        stage_into_input(&mut ws, &mut input_a, bytes_a);
+        let first = ws
+            .ingest_clip(&input_a, "2026-12-15T10:00:00Z")
+            .expect("first same-second photo.png");
+        assert_eq!(first.status, "created");
+
+        let mut input_b = image_input(
+            "file:///local/photo.png",
+            "photo.png",
+            DuplicatePolicy::Detect,
+        );
+        stage_into_input(&mut ws, &mut input_b, bytes_b);
+        let second = ws
+            .ingest_clip(&input_b, "2026-12-15T10:00:00Z")
+            .expect("second same-second photo.png");
+        assert_eq!(second.status, "created");
+        assert_ne!(
+            first.item.id, second.item.id,
+            "same-second same-name imports must never collide on the clip id"
+        );
+        assert_ne!(
+            first.item.path, second.item.path,
+            "same-second same-name imports must never share a clip directory"
+        );
+        (first.item.id.clone(), second.item.id.clone())
+    };
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    for (id, expected) in [(id_a, bytes_a), (id_b, bytes_b)] {
+        let (served, _) = ws
+            .read_clip_asset(&id, "original.png")
+            .expect("read asset")
+            .expect("asset exists");
+        assert_eq!(
+            served.as_slice(),
+            expected,
+            "neither original may overwrite the other"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn legacy_image_cover_completion_ignores_symlinked_originals() {
+    // Regression (Devin SEC 5048774127): legacy completion must not treat a symlinked
+    // original.<ext> as an existing asset — it could point outside the workspace.
+    let dir = tempdir().expect("tempdir");
+    let outside = tempdir().expect("outside");
+    let outside_file = outside.path().join("secret.png");
+    std::fs::write(&outside_file, b"\x89PNG\r\n\x1a\nsecret").expect("write outside");
+
+    let item_id = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        let bytes: &[u8] = b"\x89PNG\r\n\x1a\nreal";
+        let mut input = image_input(
+            "file:///local/symlinked.png",
+            "symlinked.png",
+            DuplicatePolicy::Detect,
+        );
+        stage_into_input(&mut ws, &mut input, bytes);
+        let created = ws
+            .ingest_clip(&input, "2026-12-15T10:00:00Z")
+            .expect("ingest image");
+        created.item.id.clone()
+    };
+    strip_cover_path_from_catalog(dir.path());
+
+    // Replace the real original with a symlink pointing outside the workspace.
+    let ws_probe = LibraryWorkspace::open(dir.path()).expect("reopen for probe");
+    let item = ws_probe
+        .get_item(&item_id)
+        .expect("get")
+        .expect("item exists");
+    let original_path = dir.path().join(&item.path).join("original.png");
+    drop(ws_probe);
+    std::fs::remove_file(&original_path).expect("remove real original");
+    std::os::unix::fs::symlink(&outside_file, &original_path).expect("symlink original");
+
+    let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+    let item = ws
+        .get_item(&item_id)
+        .expect("get_item")
+        .expect("item exists");
+    assert_eq!(
+        item.cover_path, None,
+        "a symlinked original must never be adopted as the displayable cover"
     );
 }

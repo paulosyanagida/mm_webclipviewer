@@ -5,38 +5,143 @@
       "input": "HTTPS://SQLITE.ORG:443/fts5.html/#trigram",
       "output": "https://sqlite.org/fts5.html"
     },
-    { "input": "http://Example.COM:80/docs/?q=1#top", "output": "http://example.com/docs?q=1" },
-    { "input": "https://example.com/", "output": "https://example.com/" },
-    { "input": "https://example.com", "output": "https://example.com/" },
-    { "input": "HTTPS://Example.COM?id=AbC#frag", "output": "https://example.com/?id=AbC" },
-    { "input": "https://example.com/?id=AbC", "output": "https://example.com/?id=AbC" },
-    { "input": "https://example.com?x=A/bC", "output": "https://example.com/?x=A/bC" },
-    { "input": "https://Example.COM:443#sec", "output": "https://example.com/" },
-    { "input": "https://example.com/#sec", "output": "https://example.com/" },
-    { "input": "https://Example.COM:443/", "output": "https://example.com/" },
-    { "input": "http://Example.COM:80", "output": "http://example.com/" },
-    { "input": "https://Example.COM?id=AbC#top", "output": "https://example.com/?id=AbC" },
-    { "input": "https://example.com//", "output": "https://example.com/" },
-    { "input": "https://example.com/a/b/", "output": "https://example.com/a/b" },
-    { "input": "https://example.com/a/b/##double", "output": "https://example.com/a/b" },
-    { "input": "https://example.com/?", "output": "https://example.com/" },
-    { "input": "https://example.com?", "output": "https://example.com/" },
-    { "input": "  https://example.com/spaced/  ", "output": "https://example.com/spaced" },
-    { "input": "https://example.com:4430/keep", "output": "https://example.com:4430/keep" },
-    { "input": "http://example.com:8080/keep", "output": "http://example.com:8080/keep" },
-    { "input": "ftp://Example.COM/resource", "output": "ftp://example.com/resource" },
-    { "input": "file:///local/photo.png", "output": "file:///local/photo.png" },
-    { "input": "not-a-url", "output": "not-a-url" },
-    { "input": "", "output": "" },
-    { "input": "   ", "output": "" }
+    {
+      "input": "http://Example.COM:80/docs/?q=1#top",
+      "output": "http://example.com/docs?q=1"
+    },
+    {
+      "input": "https://example.com/",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "https://example.com",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "HTTPS://Example.COM?id=AbC#frag",
+      "output": "https://example.com/?id=AbC"
+    },
+    {
+      "input": "https://example.com/?id=AbC",
+      "output": "https://example.com/?id=AbC"
+    },
+    {
+      "input": "https://example.com?x=A/bC",
+      "output": "https://example.com/?x=A/bC"
+    },
+    {
+      "input": "https://Example.COM:443#sec",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "https://example.com/#sec",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "https://Example.COM:443/",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "http://Example.COM:80",
+      "output": "http://example.com/"
+    },
+    {
+      "input": "https://Example.COM?id=AbC#top",
+      "output": "https://example.com/?id=AbC"
+    },
+    {
+      "input": "https://example.com//",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "https://example.com/a/b/",
+      "output": "https://example.com/a/b"
+    },
+    {
+      "input": "https://example.com/a/b/##double",
+      "output": "https://example.com/a/b"
+    },
+    {
+      "input": "https://example.com/?",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "https://example.com?",
+      "output": "https://example.com/"
+    },
+    {
+      "input": "  https://example.com/spaced/  ",
+      "output": "https://example.com/spaced"
+    },
+    {
+      "input": "https://example.com:4430/keep",
+      "output": "https://example.com:4430/keep"
+    },
+    {
+      "input": "http://example.com:8080/keep",
+      "output": "http://example.com:8080/keep"
+    },
+    {
+      "input": "ftp://Example.COM/resource",
+      "output": "ftp://example.com/resource"
+    },
+    {
+      "input": "file:///local/photo.png",
+      "output": "file:///local/photo.png"
+    },
+    {
+      "input": "not-a-url",
+      "output": "not-a-url"
+    },
+    {
+      "input": "",
+      "output": ""
+    },
+    {
+      "input": "   ",
+      "output": ""
+    },
+    {
+      "input": "https://BÜCHER.de",
+      "output": "https://bücher.de/"
+    },
+    {
+      "input": "https://bücher.de/",
+      "output": "https://bücher.de/"
+    },
+    {
+      "input": "HTTPS://BÜCHER.DE:443#frag",
+      "output": "https://bücher.de/"
+    }
   ],
   "host": [
-    { "input": "https://Example.COM:8443/path?q=1#frag", "output": "example.com" },
-    { "input": "https://Example.COM#sec", "output": "example.com" },
-    { "input": "https://Example.COM", "output": "example.com" },
-    { "input": "http://example.com:80/x", "output": "example.com" },
-    { "input": "https://example.com?id=1#top", "output": "example.com" },
-    { "input": "not-a-url", "output": "" },
-    { "input": "", "output": "" }
+    {
+      "input": "https://Example.COM:8443/path?q=1#frag",
+      "output": "example.com"
+    },
+    {
+      "input": "https://Example.COM#sec",
+      "output": "example.com"
+    },
+    {
+      "input": "https://Example.COM",
+      "output": "example.com"
+    },
+    {
+      "input": "http://example.com:80/x",
+      "output": "example.com"
+    },
+    {
+      "input": "https://example.com?id=1#top",
+      "output": "example.com"
+    },
+    {
+      "input": "not-a-url",
+      "output": ""
+    },
+    {
+      "input": "",
+      "output": ""
+    }
   ]
 }

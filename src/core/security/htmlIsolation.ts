@@ -164,12 +164,28 @@ export function buildDesktopClipProtocolUrl(itemId: string, relPath = 'original.
  * runtime there is no binary backing store, so the caller falls back to the placeholder.
  */
 export function resolveImageDisplaySrc(
-  item: { readonly coverUrl?: string; readonly coverPath?: string; readonly id: string },
+  item: {
+    readonly coverUrl?: string;
+    readonly coverPath?: string;
+    readonly path?: string;
+    readonly id: string;
+  },
   runtime: 'tauri' | 'singlehtml-fs' | 'singlehtml-memory' | null | undefined,
 ): string | null {
   if (item.coverUrl) return item.coverUrl;
   if (runtime === 'tauri' && item.coverPath) {
-    return buildDesktopClipProtocolUrl(item.id, item.coverPath);
+    // Rows can carry either the clip-relative asset name (`original.png`) or a
+    // workspace-relative path (`clips/.../<id>-slug/original.png`). Normalize the
+    // latter through the item's own clip directory prefix; anything else cannot be
+    // trusted to resolve inside the clip, so fall back to the placeholder.
+    let rel = item.coverPath;
+    if (item.path && rel.startsWith(item.path)) {
+      rel = rel.slice(item.path.length);
+    }
+    if (rel.includes('/') || rel.includes('..') || rel.length === 0) {
+      return null;
+    }
+    return buildDesktopClipProtocolUrl(item.id, rel);
   }
   return null;
 }

@@ -103,4 +103,69 @@ describe('Slice 1F-1: image display URL resolution (REQ-DOC-03c)', () => {
   it('returns null when neither coverUrl nor coverPath exists (placeholder)', () => {
     expect(resolveImageDisplaySrc(baseItem, 'tauri')).toBeNull();
   });
+
+  it('normalizes workspace-relative coverPath to the clip-relative asset path', () => {
+    // Regression (Devin 5048773869 / Codex 5048792157): rows may carry a workspace-relative
+    // coverPath — it must resolve to the same clip asset URL as the clip-relative form.
+    const item: ClipItem = {
+      ...baseItem,
+      coverPath: 'clips/2026/12/15/wc-img-1-photo/original.png',
+    };
+    expect(resolveImageDisplaySrc(item, 'tauri')).toBe(
+      'webclip-clip://localhost/wc-img-1/original.png',
+    );
+  });
+
+  it('keeps clip-relative coverPath as-is', () => {
+    const item: ClipItem = { ...baseItem, coverPath: 'original.png' };
+    expect(resolveImageDisplaySrc(item, 'tauri')).toBe(
+      'webclip-clip://localhost/wc-img-1/original.png',
+    );
+  });
+
+  it('falls back safely when coverPath escapes the item clip directory', () => {
+    const foreign: ClipItem = {
+      ...baseItem,
+      coverPath: 'clips/2026/12/15/wc-other-item/original.png',
+    };
+    expect(resolveImageDisplaySrc(foreign, 'tauri')).toBeNull();
+    const traversal: ClipItem = { ...baseItem, coverPath: '../outside.png' };
+    expect(resolveImageDisplaySrc(traversal, 'tauri')).toBeNull();
+  });
+});
+
+describe('Slice 1F final round: Desktop CSP allows the clip asset protocol', () => {
+  it('tauri.conf.json CSP permits webclip-clip for images and frames without opening external origins', async () => {
+    const { readFileSync } = await import('node:fs');
+    const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8')) as {
+      app?: { security?: { csp?: string } };
+    };
+    const csp = config.app?.security?.csp ?? '';
+    expect(csp).not.toBe('');
+    const directives = Object.fromEntries(
+      csp
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const [name, ...values] = part.split(/\s+/);
+          return [name, values];
+        }),
+    ) as Record<string, string[]>;
+    for (const directive of ['img-src', 'frame-src'] as const) {
+      const values = directives[directive] ?? [];
+      expect(
+        values.some(
+          (v) =>
+            v === 'webclip-clip:' ||
+            v === 'http://webclip-clip.localhost' ||
+            v === 'https://webclip-clip.localhost',
+        ),
+        `${directive} must allow the webclip-clip protocol`,
+      ).toBe(true);
+      expect(values).not.toContain('https:');
+      expect(values).not.toContain('http:');
+      expect(values).not.toContain('*');
+    }
+  });
 });

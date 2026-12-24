@@ -234,7 +234,9 @@ pub fn normalize_canonical_url(raw: &str) -> String {
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let path_and_query = &rest[authority_end..];
-    let mut auth_l = authority.to_ascii_lowercase();
+    // Unicode-aware lowercase — byte-identical to the TypeScript `authorityRaw.toLowerCase()`
+    // for non-ASCII hosts (e.g. BÜCHER.de → bücher.de); ASCII-only lowercasing diverges.
+    let mut auth_l = authority.to_lowercase();
     let has_default_port = (scheme_l == "https" && auth_l.ends_with(":443"))
         || (scheme_l == "http" && auth_l.ends_with(":80"));
     if has_default_port && let Some((host, _)) = auth_l.rsplit_once(':') {

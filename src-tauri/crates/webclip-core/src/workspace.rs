@@ -408,7 +408,9 @@ impl LibraryWorkspace {
         };
         for ext in ["png", "jpg", "jpeg", "webp", "gif", "svg"] {
             let candidate = format!("original.{ext}");
-            if item_dir.join(&candidate).is_file() {
+            // Symlinked originals must never be adopted: they can point outside the
+            // workspace (Devin SEC 5048774127).
+            if self.is_safe_workspace_regular_file(&item_dir.join(&candidate)) {
                 item.cover_path = Some(candidate);
                 return;
             }
@@ -3376,13 +3378,32 @@ impl LibraryWorkspace {
         );
         let hhmm = now_iso.get(11..16).unwrap_or("00:00").replace(':', "");
         let entropy = hash_text_deterministic(&format!("{now_iso}|{}|{}", input.url, input.title));
-        let suffix = &entropy[..4];
-        let id = format!("wc-{yyyy}{mm}{dd}-{hhmm}-{suffix}");
+        // Same-second same-name local imports hash to the same suffix, so allocation must
+        // re-hash until the id collides with neither an existing item row (trashed included)
+        // nor an existing clip directory (Devin 5048773202).
         let slug = sanitize_slug(if input.title.trim().is_empty() {
             "clip"
         } else {
             input.title.trim()
         });
+        let mut attempt = 0_u32;
+        let id = loop {
+            let entropy = if attempt == 0 {
+                entropy.clone()
+            } else {
+                hash_text_deterministic(&format!("{entropy}|{attempt}"))
+            };
+            let suffix = &entropy[..4];
+            let candidate = format!("wc-{yyyy}{mm}{dd}-{hhmm}-{suffix}");
+            let dir_taken = self
+                .safe_join(&format!("clips/{yyyy}/{mm}/{dd}/{candidate}-{slug}"))
+                .map(|p| p.exists())
+                .unwrap_or(true);
+            if !dir_taken && self.state.get_item_including_trashed(&candidate)?.is_none() {
+                break candidate;
+            }
+            attempt += 1;
+        };
         let rel_path = if link_only {
             String::new()
         } else {
