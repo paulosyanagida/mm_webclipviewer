@@ -512,7 +512,12 @@ export function App({ backend }: AppProps) {
           <div className={`vw-doc-cluster${showInspector && !isNarrow ? ' has-inspector' : ''}`}>
             {state.detailErrorMessage && (
               <div className="vw-detail-error" role="alert">
-                詳細の読み込みに失敗しました: {state.detailErrorMessage}
+                <span className="vw-detail-error-text">
+                  詳細の読み込みに失敗しました: {state.detailErrorMessage}
+                </span>
+                <button type="button" className="vw-btn" onClick={() => void actions.retryDetail()}>
+                  <span className="vw-control-label">再試行</span>
+                </button>
               </div>
             )}
             <DocViewerPane

@@ -3122,20 +3122,34 @@ dialog.vw-alert-dialog::backdrop {
   border-color: var(--border-danger, var(--border-focus));
 }
 
+/* REQ-KBD-03: long notifications must wrap within the viewport instead of being
+   clipped — the full text stays readable at any width. */
 .vw-toast-text {
   min-width: 0;
-  overflow: hidden;
   font-size: var(--typescale-ui-body-dense-size, 12px);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
+/* REQ-SHELL-05a: inside the two-column .has-inspector grid the band must span both
+   columns, otherwise auto-placement pushes the document pane into the narrow
+   inspector column. */
 .vw-detail-error {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-raised);
   color: var(--text-danger);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-detail-error-text {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 /* Compact & Touch Responsive Rules (REQ-SHELL-05b) */

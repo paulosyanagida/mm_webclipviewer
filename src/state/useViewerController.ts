@@ -289,6 +289,7 @@ export interface ViewerActions {
   readonly announce: (message: string) => void;
   readonly dismissOperationError: () => void;
   readonly retry: () => void;
+  readonly retryDetail: () => Promise<void>;
 }
 
 function toggleInList<T>(prev: readonly T[], value: T): readonly T[] {
@@ -388,6 +389,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [undoCount, setUndoCount] = useState(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
+  const detailRequestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const undoInFlightRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
@@ -549,6 +551,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
       if (!backend) return;
+      // REQ-DOC-01: every detail request is sequenced. On A -> B -> A navigations the
+      // first (stale) load for A must never overwrite or error over the second load's
+      // fresh result, so responses and failures are committed only when they are both
+      // for the still-selected item AND the latest request issued.
+      const requestSeq = ++detailRequestSeqRef.current;
+      const isCurrentRequest = () =>
+        selectedIdRef.current === itemId && detailRequestSeqRef.current === requestSeq;
       try {
         const [item, mks, note, html, children, links] = await Promise.all([
           backend.getItem(itemId),
@@ -558,7 +567,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
           backend.getBundleChildren(itemId),
           backend.getItemLinks(itemId),
         ]);
-        if (selectedIdRef.current !== itemId) return;
+        if (!isCurrentRequest()) return;
         if (!item) {
           throw new Error('選択されたアイテムが見つかりません');
         }
@@ -581,7 +590,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
           setActiveBundleChildId(null);
         }
       } catch (err) {
-        if (selectedIdRef.current !== itemId) return;
+        if (!isCurrentRequest()) return;
         if (loadedDetailItemIdRef.current !== itemId) {
           const emptyHash = hashTextDeterministic('');
           selectedNoteBaseHashRef.current = emptyHash;
@@ -617,11 +626,23 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setFocusedMarkerId(null);
       return;
     }
+    // REQ-DOC-01: drop the previous item's annotations immediately — the fallback
+    // `selectedListEntry.item` renders the newly selected item's body right away, so
+    // leaving the old markers/note/links/html in place would display them against the
+    // wrong article while the new detail is loading.
     loadedDetailItemIdRef.current = null;
+    const staleHash = hashTextDeterministic('');
+    selectedNoteBaseHashRef.current = staleHash;
     setSelectedItem(null);
     setDetailErrorMessage(null);
-    setFocusedMarkerId(null);
+    setSelectedMarkers([]);
+    setSelectedNote('');
+    setSelectedNoteBaseHash(staleHash);
     setExternalNoteConflict(null);
+    setSelectedLinks({ outgoing: [], backlinks: [] });
+    setSelectedOriginalHtml(null);
+    setActiveBundleChildId(null);
+    setFocusedMarkerId(null);
     setImageZoom(100);
     void reloadSelectedDetail(selectedId);
   }, [backend, reloadSelectedDetail, selectedId]);
@@ -1651,6 +1672,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
     void refreshList();
   }, [refreshList]);
 
+  const retryDetail = useCallback(async () => {
+    // REQ-DOC-01: the detail error band's retry re-issues the detail load for the
+    // current selection only — it never revives a previously selected item.
+    const itemId = selectedIdRef.current;
+    if (!itemId) return;
+    await reloadSelectedDetail(itemId);
+  }, [reloadSelectedDetail]);
+
   const capabilities = useMemo(() => backend?.capabilities() ?? null, [backend]);
 
   return {
@@ -1825,6 +1854,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       announce,
       dismissOperationError,
       retry,
+      retryDetail,
     },
   };
 }
