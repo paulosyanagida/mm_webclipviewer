@@ -84,6 +84,24 @@ for (const target of TARGETS) {
           expect(Math.abs(geometry.band.width - geometry.cluster.width)).toBeLessThanOrEqual(2);
           expect(Math.abs(geometry.band.x - geometry.cluster.x)).toBeLessThanOrEqual(2);
 
+          // Simulate an empty/short article: with little body content the grid has free
+          // vertical space, which implicit auto rows would distribute into the band.
+          await page.evaluate(() => {
+            const pane = document.querySelector('.vw-doc-pane');
+            if (!pane) return;
+            for (const child of [...pane.children]) {
+              if (!child.classList.contains('vw-doc-topbar')) child.remove();
+            }
+          });
+          const vertical = await page.evaluate(() => {
+            const band = document.querySelector('.vw-detail-error')?.getBoundingClientRect();
+            const text = document.querySelector('.vw-detail-error-text')?.getBoundingClientRect();
+            return { bandHeight: band?.height ?? 0, textHeight: text?.height ?? 0 };
+          });
+          // The band must stay at its content height: text + padding (16) + border (1)
+          // plus slack — never stretched by the free space of the tall cluster.
+          expect(vertical.bandHeight - vertical.textHeight).toBeLessThan(40);
+
           // ...and sits ABOVE the inspector column rather than displacing the body pane into it.
           expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.aside.top + 2);
 
@@ -148,6 +166,22 @@ for (const target of TARGETS) {
       expect(Math.abs(m.bandWidth - m.clusterWidth)).toBeLessThanOrEqual(2);
       expect(m.textScrollWidth).toBeLessThanOrEqual(m.textClientWidth + 1);
       expect(m.docScrollWidth).toBeLessThanOrEqual(m.viewport + 1);
+
+      // Simulate an empty/short article and verify the band stays at content height
+      // instead of stretching into the free vertical space (single-column layout).
+      await page.evaluate(() => {
+        const pane = document.querySelector('.vw-doc-pane');
+        if (!pane) return;
+        for (const child of [...pane.children]) {
+          if (!child.classList.contains('vw-doc-topbar')) child.remove();
+        }
+      });
+      const vertical = await page.evaluate(() => {
+        const band = document.querySelector('.vw-detail-error')?.getBoundingClientRect();
+        const text = document.querySelector('.vw-detail-error-text')?.getBoundingClientRect();
+        return { bandHeight: band?.height ?? 0, textHeight: text?.height ?? 0 };
+      });
+      expect(vertical.bandHeight - vertical.textHeight).toBeLessThan(40);
     });
 
     test('long toast text wraps within the viewport in Dark and Light (REQ-KBD-03)', async ({

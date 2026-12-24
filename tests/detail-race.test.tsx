@@ -2,6 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { describe, expect, it } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
 import type { BackendPort } from '../src/core/ports/backend';
+import type { Marker } from '../src/core/types/clip';
 import { useViewerController } from '../src/state/useViewerController';
 
 function backendWithOverrides(base: MemoryBackend, overrides: Partial<BackendPort>): BackendPort {
@@ -272,5 +273,96 @@ describe('Slice 1E: drafts stay bound to their original item (REQ-KBD-03)', () =
     expect(result.current.state.selectedNote).toBe(noteOfB);
     expect(result.current.state.selectedNoteBaseHash).toBe(hashOfB);
     expect(await base.getNote(ITEM_A)).toBe('late draft of A');
+  });
+});
+
+describe('PR #7 final round: bundle child selection and stale reload invalidation', () => {
+  it('keeps the directly clicked child page when selecting a child row of another bundle', async () => {
+    window.localStorage.clear();
+    const base = new MemoryBackend();
+    const { result } = renderHook(() => useViewerController(base));
+    await waitFor(() => {
+      expect(result.current.state.selectedItem?.id).toBe(ITEM_A);
+    });
+
+    // Directly click the SECOND child row of a bundle that is not currently selected.
+    act(() => {
+      result.current.actions.selectBundleChild('wc-20261029-1530', 'wc-20261029-1530-p2');
+    });
+
+    await waitFor(() => {
+      expect(result.current.state.selectedItem?.id).toBe('wc-20261029-1530');
+    });
+    await flushMicrotasks();
+    // The clicked child must survive the parent switch — not reset to the first child.
+    expect(result.current.state.activeBundleChildId).toBe('wc-20261029-1530-p2');
+  });
+
+  it('does not invalidate the in-flight detail load when a stale reload fires for a non-selected item', async () => {
+    window.localStorage.clear();
+    const base = new MemoryBackend();
+    const pendingUpserts: Array<{
+      resolve: (value: Marker) => void;
+      marker: Marker;
+    }> = [];
+    const { backend, pending } = deferredNoteBackend(
+      backendWithOverrides(base, {
+        upsertMarker: (marker: Marker) =>
+          new Promise<Marker>((resolve) => {
+            pendingUpserts.push({ resolve, marker });
+          }),
+      }) as MemoryBackend,
+    );
+    const { result } = renderHook(() => useViewerController(backend));
+
+    // A finishes its initial load (note + markers available).
+    await waitFor(() => {
+      expect(pending.some((c) => c.itemId === ITEM_A)).toBe(true);
+    });
+    const initialA = pending.find((c) => c.itemId === ITEM_A);
+    await act(async () => {
+      initialA?.resolve('note-A');
+      await flushMicrotasks();
+    });
+    await waitFor(() => {
+      expect(result.current.state.selectedItem?.id).toBe(ITEM_A);
+    });
+
+    // Start a marker edit on A — it pauses inside the deferred upsertMarker.
+    let editPromise: Promise<boolean> | undefined;
+    act(() => {
+      editPromise = result.current.actions.updateMarkerNote(ITEM_A, 'mk-0912', 'edited note');
+    });
+    await waitFor(() => {
+      expect(pendingUpserts.length).toBe(1);
+    });
+
+    // The user navigates to B before the edit completes; B's detail load is issued.
+    act(() => {
+      result.current.actions.selectItem(ITEM_B);
+    });
+    await waitFor(() => {
+      expect(pending.some((c) => c.itemId === ITEM_B)).toBe(true);
+    });
+
+    // NOW the edit of A completes — its completion fires a delayed reloadSelectedDetail(A).
+    await act(async () => {
+      const pendingUpsert = pendingUpserts[0];
+      if (pendingUpsert) pendingUpsert.resolve(pendingUpsert.marker);
+      await flushMicrotasks();
+      await editPromise;
+    });
+
+    // B's response must still commit — the stale reload for A must not invalidate it.
+    const bCall = pending.find((c) => c.itemId === ITEM_B);
+    await act(async () => {
+      bCall?.resolve('note-B');
+      await flushMicrotasks();
+    });
+    await waitFor(() => {
+      expect(result.current.state.selectedItem?.id).toBe(ITEM_B);
+    });
+    expect(result.current.state.selectedNote).toBe('note-B');
+    expect(result.current.state.detailErrorMessage).toBeNull();
   });
 });
