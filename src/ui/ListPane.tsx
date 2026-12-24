@@ -139,7 +139,7 @@ export interface ListPaneProps {
   readonly onSelectAllChecked: () => void;
   readonly onClearChecked: () => void;
   readonly onBulkCreateBundle: () => void;
-  readonly onBulkAddTag: (tag: string) => void;
+  readonly onBulkAddTag: (tag: string) => Promise<boolean>;
   readonly onBulkMoveCollection: (collectionNameOrId: string) => void;
   readonly onBulkToggleRead: () => void;
   readonly onTrashItems: (ids: readonly string[]) => void;
@@ -427,9 +427,17 @@ export function ListPane({
     e.preventDefault();
     const cleaned = newTagInput.trim().replace(/^#/, '');
     if (!cleaned) return;
-    onBulkAddTag(cleaned);
-    setNewTagInput('');
-    setBulkMenu(null);
+    // REQ-KBD-03: keep the typed tag and the form open when the save fails.
+    void Promise.resolve(onBulkAddTag(cleaned))
+      .then((saved) => {
+        if (saved) {
+          setNewTagInput('');
+          setBulkMenu(null);
+        }
+      })
+      .catch(() => {
+        // Guarded actions never reject — keep the draft without an unhandled rejection.
+      });
   };
 
   const renderEntryCard = (entry: ListEntry) => {
