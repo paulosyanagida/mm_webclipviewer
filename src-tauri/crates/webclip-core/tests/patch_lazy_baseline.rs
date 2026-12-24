@@ -426,9 +426,7 @@ fn v1_database_upgrades_to_v2_and_preserves_items() {
         let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
         ws.state()
             .connection()
-            .execute_batch(
-                "ALTER TABLE items DROP COLUMN note_hash; PRAGMA user_version = 1;",
-            )
+            .execute_batch("ALTER TABLE items DROP COLUMN note_hash; PRAGMA user_version = 1;")
             .expect("simulate v1 database");
     }
 
@@ -436,7 +434,8 @@ fn v1_database_upgrades_to_v2_and_preserves_items() {
     // must stay fully functional for the lazy-baseline machinery.
     let mut ws = LibraryWorkspace::open(dir.path()).expect("open after simulated v1");
     assert_eq!(ws.state().schema_version().expect("version"), 2);
-    ws.save_note(&item_id, "post-upgrade note").expect("save after upgrade");
+    ws.save_note(&item_id, "post-upgrade note")
+        .expect("save after upgrade");
     let patch = ws.export_patch("2026-12-15T12:00:00Z").expect("export");
     assert_eq!(patch.items.len(), 1);
     assert_eq!(patch.items[0].note.as_deref(), Some("post-upgrade note"));
