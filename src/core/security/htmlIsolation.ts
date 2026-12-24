@@ -156,3 +156,20 @@ export function buildDesktopClipProtocolUrl(itemId: string, relPath = 'original.
     .join('/');
   return `${DESKTOP_PROTOCOL_ORIGIN}/${safeId}/${safeRel || 'original.html'}`;
 }
+
+/**
+ * Resolves the displayable image source for an image item (REQ-DOC-03c, Slice 1F-1):
+ * a remote `coverUrl` always wins, while a locally persisted original (`coverPath`)
+ * is only reachable through the Desktop `webclip-clip://` protocol — outside the tauri
+ * runtime there is no binary backing store, so the caller falls back to the placeholder.
+ */
+export function resolveImageDisplaySrc(
+  item: { readonly coverUrl?: string; readonly coverPath?: string; readonly id: string },
+  runtime: 'tauri' | 'singlehtml-fs' | 'singlehtml-memory' | null | undefined,
+): string | null {
+  if (item.coverUrl) return item.coverUrl;
+  if (runtime === 'tauri' && item.coverPath) {
+    return buildDesktopClipProtocolUrl(item.id, item.coverPath);
+  }
+  return null;
+}

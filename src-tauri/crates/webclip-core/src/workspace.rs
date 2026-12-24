@@ -392,7 +392,27 @@ impl LibraryWorkspace {
             return Ok(None);
         };
         item.body = self.read_item_body(&item).unwrap_or_default();
+        self.complete_legacy_image_cover_path(&mut item);
         Ok(Some(item))
+    }
+
+    /// Pre-1F image items have no registered `cover_path` even though their
+    /// `clips/.../original.<ext>` exists. Completing it lazily at read time lets the
+    /// Desktop image stage display them without a migration scan (Slice 1F-1).
+    fn complete_legacy_image_cover_path(&self, item: &mut ClipItem) {
+        if item.format != ClipFormat::Image || item.cover_path.is_some() || item.path.is_empty() {
+            return;
+        }
+        let Ok(item_dir) = self.safe_join(&item.path) else {
+            return;
+        };
+        for ext in ["png", "jpg", "jpeg", "webp", "gif", "svg"] {
+            let candidate = format!("original.{ext}");
+            if item_dir.join(&candidate).is_file() {
+                item.cover_path = Some(candidate);
+                return;
+            }
+        }
     }
 
     pub fn get_markers(&self, item_id: &str) -> CoreResult<Vec<Marker>> {
@@ -3082,10 +3102,12 @@ impl LibraryWorkspace {
     }
 
     /// Metadata-only duplicate lookup used by the ingest probe so duplicate checks do not
-    /// require transferring original bytes (ADR-07, Slice 1B).
+    /// require transferring original bytes (ADR-07, Slice 1B). Only real web URLs dedup:
+    /// the synthetic `file:///local/<name>` key of local imports is name-only, so two
+    /// different files sharing a name must never collapse into one (Slice 1F-1).
     pub fn check_clip_duplicate(&self, url: &str) -> CoreResult<Option<(String, ClipItem)>> {
         let canonical = normalize_canonical_url(url);
-        if canonical.is_empty() {
+        if canonical.is_empty() || !is_web_canonical_url(&canonical) {
             return Ok(None);
         }
         Ok(self
@@ -3171,6 +3193,7 @@ impl LibraryWorkspace {
         }
 
         if !canonical.is_empty()
+            && is_web_canonical_url(&canonical)
             && let Some(existing) = self.state.find_active_by_canonical_url(&canonical)?
         {
             match input.duplicate_policy {
@@ -3299,6 +3322,9 @@ impl LibraryWorkspace {
                     rec.updated_at = now_iso.to_string();
                     rec.path = next_path;
                     rec.link_only = next_link_only;
+                    if input.format == ClipFormat::Image && asset_persisted {
+                        rec.cover_path = Some(original_file_name(input));
+                    }
                     if let Some(ref journal) = promotion_journal {
                         self.refresh_link_only_promotion_staging(&existing, journal, now_iso)?;
                     }
@@ -3409,6 +3435,14 @@ impl LibraryWorkspace {
             input.title.trim().to_string()
         };
         let host = extract_host(&input.url);
+        // REQ-DOC-03c (Slice 1F-1): a persisted image original is the displayable cover
+        // asset — register its clip-relative file name so the Desktop image stage can
+        // resolve it through the `webclip-clip://` protocol.
+        let cover_path = if input.format == ClipFormat::Image && asset_persisted {
+            Some(original_file_name(input))
+        } else {
+            None
+        };
         let rec = CatalogRecord {
             schema: 1,
             id: id.clone(),
@@ -3423,7 +3457,7 @@ impl LibraryWorkspace {
             size_bytes,
             excerpt,
             cover_url: None,
-            cover_path: None,
+            cover_path,
             link_only,
             pages: None,
             duration_sec: None,
@@ -4011,6 +4045,13 @@ fn current_iso_timestamp() -> String {
     format!("{year:04}-{m:02}-{d:02}T{h:02}:{min:02}:{sec:02}Z")
 }
 
+/// ADR-07 duplicate detection applies to real web URLs only. The synthetic
+/// `file:///local/<name>` key of local imports encodes nothing but the file name, so
+/// treating it as a duplicate key would merge unrelated same-name files (Slice 1F-1).
+fn is_web_canonical_url(canonical: &str) -> bool {
+    canonical.starts_with("https://") || canonical.starts_with("http://")
+}
+
 fn original_file_name(input: &IngestClipInput) -> String {
     let ext_from_name = input.file_name.as_deref().and_then(|name| {
         let (_, ext) = name.rsplit_once('.')?;
@@ -4061,12 +4102,15 @@ fn mime_type_for_path(path: &Path) -> &'static str {
     }
 }
 
+/// Host extraction matching the TypeScript `extractHostFromUrl` byte-for-byte on the
+/// shared vectors. `#` terminates the authority exactly like `/` and `?` — otherwise a
+/// fragment directly after the host (`https://example.com#sec`) would leak into it.
 fn extract_host(raw_url: &str) -> String {
     let trimmed = raw_url.trim();
     let Some((_, rest)) = trimmed.split_once("://") else {
         return String::new();
     };
-    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     authority
         .split(':')
@@ -4115,6 +4159,36 @@ fn build_excerpt(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // ADR-07 / Slice 1F-2: host extraction must match the TypeScript `extractHostFromUrl`
+    // byte-for-byte on the shared vectors, including a `#` directly after the host.
+    #[test]
+    fn extract_host_matches_shared_parity_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            input: String,
+            output: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            host: Vec<Vector>,
+        }
+        let raw = include_str!("../../../../tests/fixtures/url-normalization-vectors.json");
+        let fixture: Fixture =
+            serde_json::from_str(raw).expect("parse url-normalization-vectors.json");
+        assert!(
+            fixture.host.len() >= 5,
+            "host fixture coverage must not shrink"
+        );
+        for vector in &fixture.host {
+            let actual = extract_host(&vector.input);
+            assert_eq!(
+                actual, vector.output,
+                "host vector {:?} diverged",
+                vector.input
+            );
+        }
+    }
     use serde::Deserialize;
     use tempfile::tempdir;
 
@@ -8732,6 +8806,13 @@ mod tests {
 
     #[test]
     fn final_index_sync_failure_retains_promotion_journal_for_tag_repair() {
+        // Deterministic failure injection (Slice 1F): lock-based choreography made this test
+        // flaky because the workspace state connection has no busy timeout, so any state lock
+        // held by the test killed the promotion ingest instantly instead of pausing it. The two
+        // index syncs are indistinguishable to a lock but differ in content: only the final sync
+        // writes the post-promotion tags. BEFORE triggers keyed on that content fail exactly the
+        // final sync, every time, with no timing assumptions; dropping them afterwards models the
+        // transient contention clearing before recovery.
         let dir = tempdir().expect("tempdir");
         let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
         let created = ws
@@ -8749,27 +8830,28 @@ mod tests {
         let item_id = created.item.id.clone();
         ws.save_note(&item_id, "promotion note")
             .expect("seed note for promotion");
-        ws.state_mut()
-            .set_item_has_note(&item_id, false)
-            .expect("reset note projection marker for deterministic finish observation");
+        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
+
         ws.index()
             .connection()
-            .busy_timeout(std::time::Duration::from_secs(2))
-            .expect("shorten workspace index busy timeout");
-        let journal_path = ws.promotion_journal_path(&item_id).expect("journal path");
-        let index_lock = rusqlite::Connection::open(dir.path().join("index.db"))
-            .expect("open index lock connection");
-        index_lock
-            .busy_timeout(std::time::Duration::from_secs(2))
-            .expect("set index lock timeout");
-        index_lock
-            .execute_batch("BEGIN IMMEDIATE")
-            .expect("hold initial index write lock");
-        let state_lock = rusqlite::Connection::open(dir.path().join("state.db"))
-            .expect("open state lock connection");
-        state_lock
-            .busy_timeout(std::time::Duration::from_secs(2))
-            .expect("set state lock timeout");
+            .execute_batch(
+                "
+                CREATE TRIGGER force_final_sync_failure_insert
+                BEFORE INSERT ON doc_meta
+                WHEN NEW.tags LIKE '%promotiontag%'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced final sync failure');
+                END;
+                CREATE TRIGGER force_final_sync_failure_update
+                BEFORE UPDATE ON doc_meta
+                WHEN NEW.tags LIKE '%promotiontag%'
+                BEGIN
+                    SELECT RAISE(ABORT, 'forced final sync failure');
+                END;
+                ",
+            )
+            .expect("install final-sync failure injection triggers");
+
         let mut update = ingest_html_input(
             "Tagged Promotion",
             "https://example.test/tagged-promotion",
@@ -8778,81 +8860,14 @@ mod tests {
             DuplicatePolicy::Update,
         );
         update.tags = Some(vec!["promotiontag".into()]);
-
-        let ingest_result = std::thread::scope(|scope| {
-            let handle = scope.spawn(|| ws.ingest_clip(&update, "2026-12-15T10:02:00Z"));
-
-            let wait_started = std::time::Instant::now();
-            loop {
-                if journal_path.exists()
-                    && fs::read_to_string(&journal_path)
-                        .unwrap_or_default()
-                        .contains("catalog-state-projected")
-                {
-                    break;
-                }
-                assert!(
-                    wait_started.elapsed() < std::time::Duration::from_secs(2),
-                    "promotion did not reach the projected journal boundary"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let wait_started = std::time::Instant::now();
-            loop {
-                let has_note: i64 = state_lock
-                    .query_row(
-                        "SELECT has_note FROM items WHERE id = ?1",
-                        [item_id.as_str()],
-                        |row| row.get(0),
-                    )
-                    .expect("read note projection marker");
-                if has_note == 1 {
-                    break;
-                }
-                assert!(
-                    wait_started.elapsed() < std::time::Duration::from_secs(2),
-                    "promotion did not pass the pre-index state projection boundary"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            state_lock
-                .execute_batch("BEGIN IMMEDIATE")
-                .expect("hold state write lock before tag application");
-            index_lock
-                .execute_batch("ROLLBACK")
-                .expect("release initial index write lock");
-
-            let wait_started = std::time::Instant::now();
-            loop {
-                let completed = journal_path.exists()
-                    && fs::read_to_string(&journal_path)
-                        .unwrap_or_default()
-                        .contains("\"status\": \"completed\"");
-                if completed || !journal_path.exists() {
-                    break;
-                }
-                assert!(
-                    wait_started.elapsed() < std::time::Duration::from_secs(2),
-                    "promotion cleanup did not reach the completed journal boundary"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            index_lock
-                .execute_batch("BEGIN IMMEDIATE")
-                .expect("reacquire index write lock before final sync");
-            state_lock
-                .execute_batch("ROLLBACK")
-                .expect("release state write lock for tag application");
-            handle.join().expect("join promotion ingest")
-        });
-        let _ = index_lock.execute_batch("ROLLBACK");
-
-        let error = ingest_result.expect_err(
-            "the forced final index write failure must surface instead of being hidden by this test",
-        );
+        let error = ws
+            .ingest_clip(&update, "2026-12-15T10:02:00Z")
+            .expect_err(
+                "the forced final index write failure must surface instead of being hidden by this test",
+            );
         assert!(
-            error.to_string().contains("locked") || error.to_string().contains("transaction"),
-            "unexpected forced sync error: {error}"
+            error.to_string().contains("forced final sync failure"),
+            "the failure must come from the injected final sync boundary, not an unrelated regression: {error}"
         );
         assert!(
             journal_path.exists(),
@@ -8881,6 +8896,15 @@ mod tests {
             "test setup must reproduce the stale pre-tag index projection; got {indexed_tags_before_repair:?}"
         );
 
+        ws.index()
+            .connection()
+            .execute_batch(
+                "
+                DROP TRIGGER force_final_sync_failure_insert;
+                DROP TRIGGER force_final_sync_failure_update;
+                ",
+            )
+            .expect("clear the transient injection before recovery");
         ws.resume_link_only_promotion_journals()
             .expect("resume retained promotion journal");
         assert!(
@@ -9174,7 +9198,7 @@ mod tests {
 
         let mut link_only_input = ingest_html_input(
             "Paper PDF",
-            "file:///local/paper.pdf",
+            "https://example.test/paper-binary.pdf",
             None,
             true,
             DuplicatePolicy::Detect,
@@ -9197,7 +9221,7 @@ mod tests {
         };
         let mut update_input = ingest_html_input(
             "Paper PDF",
-            "file:///local/paper.pdf",
+            "https://example.test/paper-binary.pdf",
             Some("PDF の抽出本文"),
             false,
             DuplicatePolicy::Update,

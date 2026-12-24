@@ -21,9 +21,9 @@ describe('Phase 3: Ingest logic, SVG sanitization, Outline tree, ADR-07 duplicat
     );
     expect(normalizeCanonicalUrl('https://example.com/')).toBe('https://example.com/');
     expect(normalizeCanonicalUrl('HTTPS://Example.COM?id=AbC#frag')).toBe(
-      'https://example.com?id=AbC',
+      'https://example.com/?id=AbC',
     );
-    expect(normalizeCanonicalUrl('https://example.com?x=A/bC')).toBe('https://example.com?x=A/bC');
+    expect(normalizeCanonicalUrl('https://example.com?x=A/bC')).toBe('https://example.com/?x=A/bC');
   });
 
   it('detects ClipFormat from file names and URLs and warns above 100 MB threshold (REQ-INGEST-01/03)', () => {

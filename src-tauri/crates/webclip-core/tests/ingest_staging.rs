@@ -46,7 +46,7 @@ fn duplicate_detect_does_not_consume_staged_asset() {
     let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
     let first = ws
         .ingest_clip(
-            &pdf_input("file:///local/paper.pdf", DuplicatePolicy::Detect),
+            &pdf_input("https://example.test/paper.pdf", DuplicatePolicy::Detect),
             "2026-12-15T09:00:00Z",
         )
         .expect("seed existing item");
@@ -54,7 +54,7 @@ fn duplicate_detect_does_not_consume_staged_asset() {
 
     let pdf_bytes = b"%PDF-1.7\nbinary\n".to_vec();
     let token = stage(&mut ws, &pdf_bytes);
-    let mut probe = pdf_input("file:///local/paper.pdf", DuplicatePolicy::Detect);
+    let mut probe = pdf_input("https://example.test/paper.pdf", DuplicatePolicy::Detect);
     probe.asset_token = Some(token.clone());
     probe.size_bytes = Some(pdf_bytes.len() as u64);
     let dup = ws
@@ -63,7 +63,7 @@ fn duplicate_detect_does_not_consume_staged_asset() {
     assert_eq!(dup.status, "duplicate_found");
 
     // Token must survive: retry as create_new with the same token, no re-transfer.
-    let mut create = pdf_input("file:///local/paper.pdf", DuplicatePolicy::CreateNew);
+    let mut create = pdf_input("https://example.test/paper.pdf", DuplicatePolicy::CreateNew);
     create.asset_token = Some(token);
     create.size_bytes = Some(pdf_bytes.len() as u64);
     let created = ws
@@ -83,7 +83,10 @@ fn link_only_save_does_not_consume_staged_asset() {
     let pdf_bytes = b"%PDF-1.7\nbinary\n".to_vec();
     let token = stage(&mut ws, &pdf_bytes);
 
-    let mut link_only = pdf_input("file:///local/paper.pdf", DuplicatePolicy::Detect);
+    let mut link_only = pdf_input(
+        "https://example.test/paper-linkonly.pdf",
+        DuplicatePolicy::Detect,
+    );
     link_only.asset_token = Some(token.clone());
     link_only.link_only = Some(true);
     link_only.size_bytes = Some(pdf_bytes.len() as u64);
@@ -97,7 +100,10 @@ fn link_only_save_does_not_consume_staged_asset() {
         "spool retained when payload not written"
     );
 
-    let mut full = pdf_input("file:///local/paper.pdf", DuplicatePolicy::Update);
+    let mut full = pdf_input(
+        "https://example.test/paper-linkonly.pdf",
+        DuplicatePolicy::Update,
+    );
     full.asset_token = Some(token);
     full.size_bytes = Some(pdf_bytes.len() as u64);
     let updated = ws
@@ -334,7 +340,7 @@ fn update_replaces_existing_original_with_new_bytes() {
         .expect("append v1");
     let input_v1 = IngestClipInput {
         title: "report".into(),
-        url: "file:///local/report.pdf".into(),
+        url: "https://example.test/report.pdf".into(),
         format: ClipFormat::Pdf,
         collection: None,
         tags: None,
@@ -390,7 +396,7 @@ fn failed_update_restores_previous_original_and_metadata() {
         .expect("append v1");
     let input_v1 = IngestClipInput {
         title: "report".into(),
-        url: "file:///local/report.pdf".into(),
+        url: "https://example.test/report-fail.pdf".into(),
         format: ClipFormat::Pdf,
         collection: None,
         tags: None,
@@ -469,7 +475,7 @@ fn successful_update_leaves_no_backup_residue() {
         .expect("append v1");
     let input_v1 = IngestClipInput {
         title: "report".into(),
-        url: "file:///local/report2.pdf".into(),
+        url: "https://example.test/report2.pdf".into(),
         format: ClipFormat::Pdf,
         collection: None,
         tags: None,

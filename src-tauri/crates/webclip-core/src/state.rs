@@ -215,8 +215,12 @@ CREATE TABLE IF NOT EXISTS app_settings (
 );
 ";
 
-/// Normalizes a URL for duplicate detection (ADR-07):
-/// lowercases scheme+host, strips fragment, trims trailing slash on non-root paths.
+/// Normalizes a URL for duplicate detection (ADR-07), byte-identical to the TypeScript
+/// `normalizeCanonicalUrl` (shared vectors: tests/fixtures/url-normalization-vectors.json):
+/// lowercases scheme+authority, strips default ports, strips the fragment before parsing
+/// (so pathless fragments and their root-path forms converge), trims trailing slashes on
+/// non-root paths, and canonicalizes an empty path to `/` — presence or absence of the
+/// root slash never splits a duplicate pair, including query-only URLs.
 pub fn normalize_canonical_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -240,10 +244,15 @@ pub fn normalize_canonical_url(raw: &str) -> String {
         Some((p, q)) => (p, Some(q)),
         None => (path_and_query, None),
     };
-    let norm_path = if path.len() > 1 {
+    let trimmed_path = if path.len() > 1 {
         path.trim_end_matches('/')
     } else {
         path
+    };
+    let norm_path = if trimmed_path.is_empty() {
+        "/"
+    } else {
+        trimmed_path
     };
     match query {
         Some(q) if !q.is_empty() => format!("{scheme_l}://{auth_l}{norm_path}?{q}"),
@@ -2019,14 +2028,38 @@ mod tests {
             normalize_canonical_url("http://example.com:80/a?b=1"),
             "http://example.com/a?b=1"
         );
-        assert_eq!(
-            normalize_canonical_url("HTTPS://Example.COM?id=AbC#frag"),
-            "https://example.com?id=AbC"
+    }
+
+    // ADR-07 / Slice 1F-2: every shared vector in tests/fixtures/url-normalization-vectors.json
+    // must normalize byte-identically to the TypeScript implementation in
+    // src/core/ingest/ingestLogic.ts, including host-trailing `#`, pathless fragments,
+    // pathless query+fragment, query case preservation, and default ports.
+    #[test]
+    fn canonical_normalization_matches_shared_parity_fixture() {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            input: String,
+            output: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Fixture {
+            canonical: Vec<Vector>,
+        }
+        let raw = include_str!("../../../../tests/fixtures/url-normalization-vectors.json");
+        let fixture: Fixture =
+            serde_json::from_str(raw).expect("parse url-normalization-vectors.json");
+        assert!(
+            fixture.canonical.len() >= 20,
+            "canonical fixture coverage must not shrink"
         );
-        assert_eq!(
-            normalize_canonical_url("https://example.com?x=A/bC"),
-            "https://example.com?x=A/bC"
-        );
+        for vector in &fixture.canonical {
+            let actual = normalize_canonical_url(&vector.input);
+            assert_eq!(
+                actual, vector.output,
+                "canonical vector {:?} diverged",
+                vector.input
+            );
+        }
     }
 
     #[test]

@@ -208,3 +208,10 @@ jobs:
       - name: Check Tauri desktop shell (clippy -D warnings)
         working-directory: src-tauri
         run: cargo clippy --all-targets -- -D warnings
+
+      # REQ-NFR-02 / Slice 1F-3: the desktop shell tests include platform-sensitive binary
+      # asset IPC round trips (e.g. raw_binary_stage_asset_ipc_round_trips_into_original_file)
+      # that the Linux-only core job cannot cover on macOS.
+      - name: Test Tauri desktop shell (cargo test)
+        working-directory: src-tauri
+        run: cargo test

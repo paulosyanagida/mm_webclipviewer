@@ -108,6 +108,15 @@ function cloneCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
 }
 
 /**
+ * ADR-07 duplicate detection applies to real web URLs only. The synthetic
+ * `file:///local/<name>` key of local imports encodes nothing but the file name, so two
+ * different files sharing a name must never merge (Slice 1F-1, mirrors webclip-core).
+ */
+function isWebCanonicalUrl(canonicalUrl: string): boolean {
+  return canonicalUrl.startsWith('https://') || canonicalUrl.startsWith('http://');
+}
+
+/**
  * Self-contained in-memory / snapshot adapter used by Single-HTML builds and tests.
  * Supports pre-embedded `window.__WEBCLIP_SNAPSHOT__`, normalized bundles, logical soft-delete/purge,
  * deterministic `.webclip-patch.json` merge (ADR-05), item links, duplicate-safe ingest (ADR-07),
@@ -702,7 +711,7 @@ export class MemoryBackend implements BackendPort {
 
   async checkDuplicateClip(url: string): Promise<ClipItem | null> {
     const canonicalUrl = normalizeCanonicalUrl(url);
-    if (!canonicalUrl) return null;
+    if (!canonicalUrl || !isWebCanonicalUrl(canonicalUrl)) return null;
     return (
       this.items.find((it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl) ??
       null
@@ -738,7 +747,7 @@ export class MemoryBackend implements BackendPort {
     }
 
     const policy = input.duplicatePolicy ?? 'detect';
-    if (canonicalUrl) {
+    if (canonicalUrl && isWebCanonicalUrl(canonicalUrl)) {
       const existingIdx = this.items.findIndex(
         (it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl,
       );
