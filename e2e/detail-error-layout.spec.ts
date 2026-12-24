@@ -19,72 +19,92 @@ for (const target of TARGETS) {
     test('error band spans both columns with inspector open, body column intact and operable', async ({
       page,
     }) => {
-      for (const width of [1440, 1024] as const) {
-        await page.setViewportSize({ width, height: 900 });
-        await page.goto(target.url, { waitUntil: 'domcontentloaded' });
-        await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
-
-        // Open the inspector (note tab) so the doc cluster becomes a 2-column grid.
-        await page.keyboard.press('m');
-        const inspector = page.getByRole('complementary', { name: /インスペクター/ });
-        await expect(inspector).toBeVisible();
-
-        // Reproduce the exact DOM the app renders when the detail load fails.
-        await page.evaluate((message) => {
-          const cluster = document.querySelector('.vw-doc-cluster');
-          if (!cluster || cluster.querySelector('.vw-detail-error')) return;
-          const band = document.createElement('div');
-          band.className = 'vw-detail-error';
-          band.setAttribute('role', 'alert');
-          const text = document.createElement('span');
-          text.className = 'vw-detail-error-text';
-          text.textContent = `詳細の読み込みに失敗しました: ${message}`;
-          const retry = document.createElement('button');
-          retry.type = 'button';
-          retry.className = 'vw-btn';
-          retry.textContent = '再試行';
-          band.append(text, retry);
-          cluster.prepend(band);
-        }, LONG_DETAIL_ERROR);
-
-        const geometry = await page.evaluate(() => {
-          const cluster = document.querySelector('.vw-doc-cluster')?.getBoundingClientRect();
-          const band = document.querySelector('.vw-detail-error')?.getBoundingClientRect();
-          const docPane = document
-            .querySelector('.vw-doc-cluster > section, .vw-doc-cluster > .vw-doc-pane')
-            ?.getBoundingClientRect();
-          const aside = document.querySelector('.vw-doc-cluster > aside')?.getBoundingClientRect();
-          return { cluster, band, docPane, aside };
-        });
-        expect(geometry.cluster, 'doc cluster must exist').toBeTruthy();
-        expect(geometry.band, 'error band must exist').toBeTruthy();
-        expect(geometry.aside, 'inspector aside must exist').toBeTruthy();
-        if (!geometry.cluster || !geometry.band || !geometry.aside) return;
-
-        // The band spans the FULL cluster width (both grid columns)...
-        expect(Math.abs(geometry.band.width - geometry.cluster.width)).toBeLessThanOrEqual(2);
-        expect(Math.abs(geometry.band.x - geometry.cluster.x)).toBeLessThanOrEqual(2);
-
-        // ...and sits ABOVE the inspector column rather than displacing the body pane into it.
-        expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.aside.top + 2);
-
-        // The inspector keeps its 320px column and stays to the RIGHT of the document pane.
-        expect(Math.round(geometry.aside.width)).toBe(320);
-        if (geometry.docPane) {
-          expect(geometry.docPane.x).toBeLessThan(geometry.aside.x);
-          expect(geometry.docPane.width).toBeGreaterThan(geometry.aside.width);
-          // Body and inspector share the row below the band.
-          expect(Math.abs(geometry.docPane.top - geometry.aside.top)).toBeLessThanOrEqual(2);
-        }
-
-        // Operability: the inspector still reacts — switch to the links tab and back.
-        const linksTab = inspector.getByRole('tab', { name: 'リンク' });
-        if (await linksTab.count()) {
-          await linksTab.first().click();
-          await expect(inspector.getByRole('tab', { name: 'リンク' })).toHaveAttribute(
-            'aria-selected',
-            'true',
+      for (const theme of ['Dark', 'Light'] as const) {
+        for (const width of [1440, 1024] as const) {
+          await page.setViewportSize({ width, height: 900 });
+          await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+          await expect(page.getByRole('heading', { level: 1 })).toContainText(
+            'SQLite FTS5 trigram',
           );
+          if (theme === 'Light') {
+            // Seed the persisted theme directly — the toggle button is hidden below 600px.
+            await page.evaluate(() => {
+              const key = 'mm-webclipviewer:settings:v1';
+              const raw = window.localStorage.getItem(key);
+              const settings = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+              settings.theme = 'Light';
+              window.localStorage.setItem(key, JSON.stringify(settings));
+            });
+            await page.reload({ waitUntil: 'domcontentloaded' });
+            await expect(page.getByRole('heading', { level: 1 })).toContainText(
+              'SQLite FTS5 trigram',
+            );
+          }
+
+          // Open the inspector (note tab) so the doc cluster becomes a 2-column grid.
+          await page.keyboard.press('m');
+          const inspector = page.getByRole('complementary', { name: /インスペクター/ });
+          await expect(inspector).toBeVisible();
+
+          // Reproduce the exact DOM the app renders when the detail load fails.
+          await page.evaluate((message) => {
+            const cluster = document.querySelector('.vw-doc-cluster');
+            if (!cluster || cluster.querySelector('.vw-detail-error')) return;
+            const band = document.createElement('div');
+            band.className = 'vw-detail-error';
+            band.setAttribute('role', 'alert');
+            const text = document.createElement('span');
+            text.className = 'vw-detail-error-text';
+            text.textContent = `詳細の読み込みに失敗しました: ${message}`;
+            const retry = document.createElement('button');
+            retry.type = 'button';
+            retry.className = 'vw-btn';
+            retry.textContent = '再試行';
+            band.append(text, retry);
+            cluster.prepend(band);
+          }, LONG_DETAIL_ERROR);
+
+          const geometry = await page.evaluate(() => {
+            const cluster = document.querySelector('.vw-doc-cluster')?.getBoundingClientRect();
+            const band = document.querySelector('.vw-detail-error')?.getBoundingClientRect();
+            const docPane = document
+              .querySelector('.vw-doc-cluster > section, .vw-doc-cluster > .vw-doc-pane')
+              ?.getBoundingClientRect();
+            const aside = document
+              .querySelector('.vw-doc-cluster > aside')
+              ?.getBoundingClientRect();
+            return { cluster, band, docPane, aside };
+          });
+          expect(geometry.cluster, 'doc cluster must exist').toBeTruthy();
+          expect(geometry.band, 'error band must exist').toBeTruthy();
+          expect(geometry.aside, 'inspector aside must exist').toBeTruthy();
+          if (!geometry.cluster || !geometry.band || !geometry.aside) return;
+
+          // The band spans the FULL cluster width (both grid columns)...
+          expect(Math.abs(geometry.band.width - geometry.cluster.width)).toBeLessThanOrEqual(2);
+          expect(Math.abs(geometry.band.x - geometry.cluster.x)).toBeLessThanOrEqual(2);
+
+          // ...and sits ABOVE the inspector column rather than displacing the body pane into it.
+          expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.aside.top + 2);
+
+          // The inspector keeps its 320px column and stays to the RIGHT of the document pane.
+          expect(Math.round(geometry.aside.width)).toBe(320);
+          if (geometry.docPane) {
+            expect(geometry.docPane.x).toBeLessThan(geometry.aside.x);
+            expect(geometry.docPane.width).toBeGreaterThan(geometry.aside.width);
+            // Body and inspector share the row below the band.
+            expect(Math.abs(geometry.docPane.top - geometry.aside.top)).toBeLessThanOrEqual(2);
+          }
+
+          // Operability: the inspector still reacts — switch to the links tab and back.
+          const linksTab = inspector.getByRole('tab', { name: 'リンク' });
+          if (await linksTab.count()) {
+            await linksTab.first().click();
+            await expect(inspector.getByRole('tab', { name: 'リンク' })).toHaveAttribute(
+              'aria-selected',
+              'true',
+            );
+          }
         }
       }
     });
