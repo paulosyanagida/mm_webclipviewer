@@ -289,6 +289,7 @@ export interface ViewerActions {
   readonly announce: (message: string) => void;
   readonly dismissOperationError: () => void;
   readonly retry: () => void;
+  readonly retryDetail: () => Promise<void>;
 }
 
 function toggleInList<T>(prev: readonly T[], value: T): readonly T[] {
@@ -375,7 +376,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [bundleChildrenById, setBundleChildrenById] = useState<
     Readonly<Record<string, readonly BundleChild[]>>
   >({});
-  const [activeBundleChildId, setActiveBundleChildId] = useState<string | null>(null);
+  // The child selection is stored as a { bundleId, childId } pair so the selection-change
+  // effect can tell apart "the child belongs to the newly selected bundle" (keep it —
+  // selectBundleChild sets it in the same batch as the parent switch) from "the child
+  // belongs to the previously viewed bundle" (clear it).
+  const [activeBundleChild, setActiveBundleChild] = useState<{
+    bundleId: string;
+    childId: string;
+  } | null>(null);
   const [checkedIds, setCheckedIds] = useState<readonly string[]>([]);
   const [purgeDialogItems, setPurgeDialogItems] = useState<readonly ClipItem[] | null>(null);
   const [patchDialogOpen, setPatchDialogOpen] = useState(false);
@@ -388,6 +396,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [undoCount, setUndoCount] = useState(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
+  const detailRequestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const undoInFlightRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
@@ -548,7 +557,17 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
-      if (!backend) return;
+      // A delayed reload fired for a non-selected item (e.g. a mutation of A completing
+      // after the user moved on to B) must be a complete no-op: even incrementing the
+      // sequence here would invalidate the current selection's in-flight request.
+      if (!backend || selectedIdRef.current !== itemId) return;
+      // REQ-DOC-01: every detail request is sequenced. On A -> B -> A navigations the
+      // first (stale) load for A must never overwrite or error over the second load's
+      // fresh result, so responses and failures are committed only when they are both
+      // for the still-selected item AND the latest request issued.
+      const requestSeq = ++detailRequestSeqRef.current;
+      const isCurrentRequest = () =>
+        selectedIdRef.current === itemId && detailRequestSeqRef.current === requestSeq;
       try {
         const [item, mks, note, html, children, links] = await Promise.all([
           backend.getItem(itemId),
@@ -558,7 +577,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
           backend.getBundleChildren(itemId),
           backend.getItemLinks(itemId),
         ]);
-        if (selectedIdRef.current !== itemId) return;
+        if (!isCurrentRequest()) return;
         if (!item) {
           throw new Error('選択されたアイテムが見つかりません');
         }
@@ -574,14 +593,19 @@ export function useViewerController(injectedBackend?: BackendPort): {
         setSelectedOriginalHtml(html);
         if (children.length > 0) {
           setBundleChildrenById((prev) => ({ ...prev, [itemId]: children }));
-          setActiveBundleChildId((prev) =>
-            prev && children.some((c) => c.id === prev) ? prev : (children[0]?.id ?? null),
+          const firstChild = children[0];
+          setActiveBundleChild((prev) =>
+            prev && prev.bundleId === itemId && children.some((c) => c.id === prev.childId)
+              ? prev
+              : firstChild
+                ? { bundleId: itemId, childId: firstChild.id }
+                : null,
           );
         } else {
-          setActiveBundleChildId(null);
+          setActiveBundleChild(null);
         }
       } catch (err) {
-        if (selectedIdRef.current !== itemId) return;
+        if (!isCurrentRequest()) return;
         if (loadedDetailItemIdRef.current !== itemId) {
           const emptyHash = hashTextDeterministic('');
           selectedNoteBaseHashRef.current = emptyHash;
@@ -592,7 +616,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
           setExternalNoteConflict(null);
           setSelectedLinks({ outgoing: [], backlinks: [] });
           setSelectedOriginalHtml(null);
-          setActiveBundleChildId(null);
+          setActiveBundleChild(null);
         }
         setDetailErrorMessage(err instanceof Error ? err.message : String(err));
       }
@@ -613,15 +637,31 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setExternalNoteConflict(null);
       setSelectedLinks({ outgoing: [], backlinks: [] });
       setSelectedOriginalHtml(null);
-      setActiveBundleChildId(null);
+      setActiveBundleChild(null);
       setFocusedMarkerId(null);
       return;
     }
+    // REQ-DOC-01: drop the previous item's annotations immediately — the fallback
+    // `selectedListEntry.item` renders the newly selected item's body right away, so
+    // leaving the old markers/note/links/html in place would display them against the
+    // wrong article while the new detail is loading.
     loadedDetailItemIdRef.current = null;
+    const staleHash = hashTextDeterministic('');
+    selectedNoteBaseHashRef.current = staleHash;
     setSelectedItem(null);
     setDetailErrorMessage(null);
-    setFocusedMarkerId(null);
+    setSelectedMarkers([]);
+    setSelectedNote('');
+    setSelectedNoteBaseHash(staleHash);
     setExternalNoteConflict(null);
+    setSelectedLinks({ outgoing: [], backlinks: [] });
+    setSelectedOriginalHtml(null);
+    // Only drop the child selection of the PREVIOUS bundle. selectBundleChild() sets the
+    // pair for the newly selected bundle in the same batch as the parent switch, and it
+    // must survive this effect — otherwise a direct click on another bundle's child row
+    // silently resets to the first child once the detail load completes.
+    setActiveBundleChild((prev) => (prev && prev.bundleId === selectedId ? prev : null));
+    setFocusedMarkerId(null);
     setImageZoom(100);
     void reloadSelectedDetail(selectedId);
   }, [backend, reloadSelectedDetail, selectedId]);
@@ -1088,7 +1128,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const selectBundleChild = useCallback(
     (bundleId: string, childId: string, openMobileDoc = false) => {
       setSelectedId(bundleId);
-      setActiveBundleChildId(childId);
+      setActiveBundleChild({ bundleId, childId });
       if (openMobileDoc) setMobilePane('doc');
     },
     [],
@@ -1168,7 +1208,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
       lastCheckedIdRef.current = null;
       await refreshList();
       setSelectedId(created.id);
-      setActiveBundleChildId(children[0]?.id ?? null);
+      const firstCreatedChild = children[0];
+      setActiveBundleChild(
+        firstCreatedChild ? { bundleId: created.id, childId: firstCreatedChild.id } : null,
+      );
       setStatusAnnouncement(`バンドルを作成しました: ${created.title}`);
     },
     [backend, checkedIds, entries, refreshList],
@@ -1651,6 +1694,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
     void refreshList();
   }, [refreshList]);
 
+  const retryDetail = useCallback(async () => {
+    // REQ-DOC-01: the detail error band's retry re-issues the detail load for the
+    // current selection only — it never revives a previously selected item.
+    const itemId = selectedIdRef.current;
+    if (!itemId) return;
+    await reloadSelectedDetail(itemId);
+  }, [reloadSelectedDetail]);
+
   const capabilities = useMemo(() => backend?.capabilities() ?? null, [backend]);
 
   return {
@@ -1699,7 +1750,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       focusedMarkerId,
       expandedBundleIds,
       bundleChildrenById,
-      activeBundleChildId,
+      activeBundleChildId: activeBundleChild?.childId ?? null,
       checkedIds,
       purgeDialogItems,
       patchDialogOpen,
@@ -1825,6 +1876,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       announce,
       dismissOperationError,
       retry,
+      retryDetail,
     },
   };
 }

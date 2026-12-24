@@ -1165,8 +1165,17 @@ button {
 .vw-doc-cluster {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   min-width: 0;
   min-height: 0;
+}
+
+/* With the detail error band present the grid has two rows: the band stays compact
+   (auto) and the document area takes the rest. Without explicit tracks, auto rows are
+   stretched to fill the tall cluster and the band balloons vertically on empty or
+   short articles. */
+.vw-doc-cluster:has(> .vw-detail-error) {
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .vw-doc-cluster.has-inspector {
@@ -3122,20 +3131,34 @@ dialog.vw-alert-dialog::backdrop {
   border-color: var(--border-danger, var(--border-focus));
 }
 
+/* REQ-KBD-03: long notifications must wrap within the viewport instead of being
+   clipped — the full text stays readable at any width. */
 .vw-toast-text {
   min-width: 0;
-  overflow: hidden;
   font-size: var(--typescale-ui-body-dense-size, 12px);
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
+/* REQ-SHELL-05a: inside the two-column .has-inspector grid the band must span both
+   columns, otherwise auto-placement pushes the document pane into the narrow
+   inspector column. */
 .vw-detail-error {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-raised);
   color: var(--text-danger);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+.vw-detail-error-text {
+  min-width: 0;
+  flex: 1;
+  overflow-wrap: anywhere;
 }
 
 /* Compact & Touch Responsive Rules (REQ-SHELL-05b) */
@@ -3158,6 +3181,11 @@ dialog.vw-alert-dialog::backdrop {
 
   .vw-text-input-frame .vw-inline-input {
     padding-block: 13px;
+  }
+
+  .vw-detail-error > .vw-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
   }
 
   .vw-settings-inline:has(.vw-text-input-frame) > .vw-btn {
