@@ -487,7 +487,7 @@ export function App({ backend }: AppProps) {
               onSelectAllChecked={actions.selectAllChecked}
               onClearChecked={actions.clearChecked}
               onBulkCreateBundle={() => void actions.bulkCreateBundle()}
-              onBulkAddTag={(tag) => void actions.bulkAddTag(tag)}
+              onBulkAddTag={(tag) => actions.bulkAddTag(tag)}
               onBulkMoveCollection={(col) => void actions.bulkMoveCollection(col)}
               onBulkToggleRead={() => void actions.bulkToggleRead()}
               onTrashItems={(ids) => void actions.trashItems(ids)}

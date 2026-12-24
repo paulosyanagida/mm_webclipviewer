@@ -89,29 +89,29 @@ export interface InspectorPaneProps {
     itemId: string,
     markerId: string,
     color: MarkerColor,
-  ) => Promise<void>;
-  readonly onUpdateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
-  readonly onDeleteMarker: (itemId: string, markerId: string) => Promise<void>;
-  readonly onDeleteAllMarkers: (itemId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly onUpdateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<boolean>;
+  readonly onDeleteMarker: (itemId: string, markerId: string) => Promise<boolean>;
+  readonly onDeleteAllMarkers: (itemId: string) => Promise<boolean>;
   readonly onSaveNote: (
     itemId: string,
     markdown: string,
     options?: SaveNoteOptions,
   ) => Promise<boolean>;
-  readonly onMoveCollection: (itemId: string, collectionName: string) => Promise<void>;
-  readonly onAddTag: (itemId: string, tag: string) => Promise<void>;
-  readonly onRemoveTag: (itemId: string, tag: string) => Promise<void>;
-  readonly onUpdateUrl: (itemId: string, nextUrl: string) => Promise<void>;
-  readonly onAddLink: (sourceId: string, targetId: string) => Promise<void>;
-  readonly onRemoveLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly onMoveCollection: (itemId: string, collectionName: string) => Promise<boolean>;
+  readonly onAddTag: (itemId: string, tag: string) => Promise<boolean>;
+  readonly onRemoveTag: (itemId: string, tag: string) => Promise<boolean>;
+  readonly onUpdateUrl: (itemId: string, nextUrl: string) => Promise<boolean>;
+  readonly onAddLink: (sourceId: string, targetId: string) => Promise<boolean>;
+  readonly onRemoveLink: (sourceId: string, targetId: string) => Promise<boolean>;
   readonly onSelectItem: (itemId: string) => void;
   readonly onSelectBundleChild: (childId: string) => void;
   readonly onCheckExternalNoteChange: (
     itemId: string,
     viewerDraft: string,
     isDirty: boolean,
-  ) => Promise<void>;
-  readonly onResolveExternalConflict: (resolution: ConflictResolution) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly onResolveExternalConflict: (resolution: ConflictResolution) => Promise<boolean>;
   readonly onOpenExternalEditor: (itemId: string, kind: 'note' | 'quotation') => Promise<void>;
   readonly onRevealInFinder: (itemId: string) => Promise<void>;
   readonly onCopyText: (text: string, label: string) => void;
@@ -121,7 +121,7 @@ interface QuoteCardProps {
   readonly marker: Marker;
   readonly isFocused: boolean;
   readonly onChangeColor: (color: MarkerColor) => void;
-  readonly onSaveQuoteNote: (note: string) => void;
+  readonly onSaveQuoteNote: (note: string) => Promise<boolean> | boolean;
   readonly onDelete: () => void;
 }
 
@@ -154,8 +154,15 @@ function QuoteCard({
       : [...PRIMARY_COLORS, marker.color];
 
   const commitNote = () => {
-    setEditingNote(false);
-    onSaveQuoteNote(draftNote);
+    void Promise.resolve(onSaveQuoteNote(draftNote))
+      .then((saved) => {
+        // REQ-KBD-03: keep the editor open with the draft intact when the save fails.
+        if (saved) setEditingNote(false);
+      })
+      .catch(() => {
+        // Guarded actions never reject, but a rejecting promise must never surface as
+        // an unhandled rejection — the editor simply stays open with the draft.
+      });
   };
 
   return (
@@ -480,22 +487,44 @@ export function InspectorPane({
     }
   };
 
+  const commitLink = (targetId: string) => {
+    // REQ-KBD-03: close the picker and clear the query only when the link is actually
+    // saved — on failure the draft query stays so the user can retry the same target.
+    void Promise.resolve(onAddLink(item.id, targetId))
+      .then((saved) => {
+        if (saved) {
+          setLinkPickerOpen(false);
+          setLinkQuery('');
+        }
+      })
+      .catch(() => {
+        // Guarded actions never reject — keep the picker open without unhandled rejections.
+      });
+  };
+
   const commitTag = async (raw: string) => {
     const cleaned = raw.trim().replace(/^#/, '');
     if (!cleaned) return;
-    setTagQuery('');
-    setTagPickerOpen(false);
-    await onAddTag(item.id, cleaned);
+    // REQ-KBD-03: keep the typed input when the save fails so nothing is lost.
+    const saved = await onAddTag(item.id, cleaned);
+    if (saved) {
+      setTagQuery('');
+      setTagPickerOpen(false);
+    }
   };
 
   const commitUrl = async () => {
     const trimmed = urlDraft.trim();
-    setEditingUrl(false);
     if (!trimmed || trimmed === item.url) {
       setUrlDraft(item.url);
+      setEditingUrl(false);
       return;
     }
-    await onUpdateUrl(item.id, trimmed);
+    // REQ-KBD-03: keep the editor open with the draft intact when the save fails.
+    const saved = await onUpdateUrl(item.id, trimmed);
+    if (saved) {
+      setEditingUrl(false);
+    }
   };
 
   const toggleOutlineCollapse = (nodeId: string) => {
@@ -834,9 +863,7 @@ export function InspectorPane({
                 marker={marker}
                 isFocused={focusedMarkerId === marker.id}
                 onChangeColor={(color) => void onUpdateMarkerColor(item.id, marker.id, color)}
-                onSaveQuoteNote={(nextNote) =>
-                  void onUpdateMarkerNote(item.id, marker.id, nextNote)
-                }
+                onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
                 onDelete={() => void onDeleteMarker(item.id, marker.id)}
               />
               {renderManualInserter(idx + 1)}
@@ -1139,10 +1166,7 @@ export function InspectorPane({
                       setLinkQuery('');
                     } else if (e.key === 'Enter' && linkCandidates[0]) {
                       e.preventDefault();
-                      const chosen = linkCandidates[0];
-                      setLinkPickerOpen(false);
-                      setLinkQuery('');
-                      void onAddLink(item.id, chosen.item.id);
+                      commitLink(linkCandidates[0].item.id);
                     }
                   }}
                 />
@@ -1155,11 +1179,7 @@ export function InspectorPane({
                         role="option"
                         aria-selected={false}
                         className="vw-combo-item"
-                        onClick={() => {
-                          setLinkPickerOpen(false);
-                          setLinkQuery('');
-                          void onAddLink(item.id, entry.item.id);
-                        }}
+                        onClick={() => commitLink(entry.item.id)}
                       >
                         <span className="vw-combo-title">{entry.item.title}</span>
                         {entry.item.host && <span className="vw-combo-sub">{entry.item.host}</span>}

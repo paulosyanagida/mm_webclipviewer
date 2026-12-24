@@ -98,6 +98,19 @@ export function SettingsDialog({
     }
   };
 
+  // Instant-apply controls (theme / font segmented buttons) stay silent on success —
+  // the pressed state already reflects the change — but must still surface exactly one
+  // failure notification instead of failing silently (Slice 1D audit).
+  const applyInstantSettings = (patch: Partial<AppSettings>) => {
+    void onUpdateSettings(patch)
+      .then((saved) => {
+        if (!saved) setFeedback('設定の保存に失敗しました');
+      })
+      .catch(() => {
+        setFeedback('設定の保存に失敗しました');
+      });
+  };
+
   const handleSaveEditorCmd = async () => {
     const trimmed = editorCmd.trim();
     if (trimmed === settings.externalEditorCommand) return;
@@ -443,7 +456,7 @@ export function SettingsDialog({
                         type="button"
                         className="vw-seg-btn"
                         aria-pressed={settings.theme === mode}
-                        onClick={() => void onUpdateSettings({ theme: mode })}
+                        onClick={() => applyInstantSettings({ theme: mode })}
                       >
                         <span className="vw-control-label">
                           {mode === 'Dark' ? 'Dark' : 'Light'}
@@ -462,7 +475,7 @@ export function SettingsDialog({
                         type="button"
                         className="vw-seg-btn"
                         aria-pressed={settings.readingFontSize === size}
-                        onClick={() => void onUpdateSettings({ readingFontSize: size })}
+                        onClick={() => applyInstantSettings({ readingFontSize: size })}
                       >
                         <span className="vw-control-label">{size}px</span>
                       </button>
@@ -484,7 +497,7 @@ export function SettingsDialog({
                         type="button"
                         className="vw-seg-btn"
                         aria-pressed={settings.readingFontFamily === family}
-                        onClick={() => void onUpdateSettings({ readingFontFamily: family })}
+                        onClick={() => applyInstantSettings({ readingFontFamily: family })}
                       >
                         <span className="vw-control-label">{label}</span>
                       </button>

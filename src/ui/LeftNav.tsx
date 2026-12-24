@@ -43,7 +43,7 @@ export interface LeftNavProps {
   readonly knownTags: readonly string[];
   readonly navCounts: NavCounts | null;
   readonly onSelectNav: (nav: NavFilter) => void;
-  readonly onCreateCollection?: (name: string) => Promise<void>;
+  readonly onCreateCollection?: (name: string) => Promise<boolean>;
   readonly isDrawer?: boolean;
 }
 
@@ -83,10 +83,17 @@ export function LeftNav({
 
   const commitCreateCollection = async () => {
     const trimmed = newColName.trim();
-    setCreatingCol(false);
-    setNewColName('');
-    if (!trimmed || !onCreateCollection) return;
-    await onCreateCollection(trimmed);
+    if (!trimmed || !onCreateCollection) {
+      setCreatingCol(false);
+      setNewColName('');
+      return;
+    }
+    // REQ-KBD-03: keep the draft name when creation fails so the input is not lost.
+    const saved = await onCreateCollection(trimmed);
+    if (saved) {
+      setCreatingCol(false);
+      setNewColName('');
+    }
   };
 
   const visibleColors = showAllColors

@@ -35,7 +35,6 @@ import {
 import {
   clearUndoStack,
   createUndoStack,
-  popUndoEntry,
   pushUndoEntry,
   type UndoEntry,
   type UndoStackState,
@@ -198,7 +197,7 @@ export interface ViewerActions {
   readonly setSettingsOpen: (open: boolean) => void;
   readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
-  readonly createCollection: (name: string, parentId?: string | null) => Promise<void>;
+  readonly createCollection: (name: string, parentId?: string | null) => Promise<boolean>;
   readonly setSearchInput: (value: string, isComposing?: boolean) => void;
   readonly commitSearch: (value: string) => void;
   readonly removeSearchChip: (chipToken: string) => void;
@@ -224,51 +223,51 @@ export interface ViewerActions {
   readonly selectRelative: (delta: -1 | 1) => void;
   readonly openIngestedItem: (openMobileDoc?: boolean) => void;
   readonly dismissIngestNotice: () => void;
-  readonly toggleBundleExpand: (bundleId: string) => Promise<void>;
-  readonly setBundleExpanded: (bundleId: string, open: boolean) => Promise<void>;
+  readonly toggleBundleExpand: (bundleId: string) => Promise<boolean>;
+  readonly setBundleExpanded: (bundleId: string, open: boolean) => Promise<boolean>;
   readonly selectBundleChild: (bundleId: string, childId: string, openMobileDoc?: boolean) => void;
   readonly reorderBundleChildren: (
     bundleId: string,
     nextChildIds: readonly string[],
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   readonly toggleCheckItem: (id: string, opts?: { shift?: boolean }) => void;
   readonly selectAllChecked: () => void;
   readonly clearChecked: () => void;
-  readonly bulkCreateBundle: (title?: string) => Promise<void>;
-  readonly bulkAddTag: (tag: string) => Promise<void>;
-  readonly bulkMoveCollection: (collectionNameOrId: string) => Promise<void>;
-  readonly bulkToggleRead: () => Promise<void>;
-  readonly addItemTag: (itemId: string, tag: string) => Promise<void>;
-  readonly removeItemTag: (itemId: string, tag: string) => Promise<void>;
-  readonly moveItemCollection: (itemId: string, collectionNameOrId: string) => Promise<void>;
-  readonly updateItemUrl: (itemId: string, nextUrl: string) => Promise<void>;
-  readonly addItemLink: (sourceId: string, targetId: string) => Promise<void>;
-  readonly removeItemLink: (sourceId: string, targetId: string) => Promise<void>;
+  readonly bulkCreateBundle: (title?: string) => Promise<boolean>;
+  readonly bulkAddTag: (tag: string) => Promise<boolean>;
+  readonly bulkMoveCollection: (collectionNameOrId: string) => Promise<boolean>;
+  readonly bulkToggleRead: () => Promise<boolean>;
+  readonly addItemTag: (itemId: string, tag: string) => Promise<boolean>;
+  readonly removeItemTag: (itemId: string, tag: string) => Promise<boolean>;
+  readonly moveItemCollection: (itemId: string, collectionNameOrId: string) => Promise<boolean>;
+  readonly updateItemUrl: (itemId: string, nextUrl: string) => Promise<boolean>;
+  readonly addItemLink: (sourceId: string, targetId: string) => Promise<boolean>;
+  readonly removeItemLink: (sourceId: string, targetId: string) => Promise<boolean>;
   readonly ingestClip: (input: IngestClipInput) => Promise<IngestClipResult | null>;
   readonly checkDuplicateClip: (
     url: string,
   ) => Promise<{ readonly item: ClipItem; readonly canonicalUrl: string } | null>;
   readonly stageClipAsset: (data: Blob) => Promise<string | null>;
   readonly discardClipAsset: (token: string) => Promise<void>;
-  readonly trashItems: (ids: readonly string[]) => Promise<void>;
-  readonly restoreItems: (ids: readonly string[]) => Promise<void>;
+  readonly trashItems: (ids: readonly string[]) => Promise<boolean>;
+  readonly restoreItems: (ids: readonly string[]) => Promise<boolean>;
   readonly requestPurgeItems: (ids: readonly string[]) => void;
   readonly cancelPurge: () => void;
-  readonly confirmPurgeItems: () => Promise<void>;
+  readonly confirmPurgeItems: () => Promise<boolean>;
   readonly setPatchDialogOpen: (open: boolean) => void;
   readonly exportPatch: () => Promise<WebclipPatch | null>;
   readonly importPatchJson: (rawJson: string) => Promise<PatchApplyReport>;
-  readonly toggleFav: (id: string) => Promise<void>;
-  readonly toggleRead: (id: string) => Promise<void>;
+  readonly toggleFav: (id: string) => Promise<boolean>;
+  readonly toggleRead: (id: string) => Promise<boolean>;
   readonly createMarker: (input: CreateMarkerInput) => Promise<Marker | null>;
   readonly updateMarkerColor: (
     itemId: string,
     markerId: string,
     color: MarkerColor,
-  ) => Promise<void>;
-  readonly updateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<void>;
-  readonly deleteMarker: (itemId: string, markerId: string) => Promise<void>;
-  readonly deleteAllMarkers: (itemId: string) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly updateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<boolean>;
+  readonly deleteMarker: (itemId: string, markerId: string) => Promise<boolean>;
+  readonly deleteAllMarkers: (itemId: string) => Promise<boolean>;
   readonly saveNote: (
     itemId: string,
     markdown: string,
@@ -278,14 +277,14 @@ export interface ViewerActions {
     itemId: string,
     viewerDraft: string,
     isDirty: boolean,
-  ) => Promise<void>;
-  readonly resolveExternalConflict: (resolution: ConflictResolution) => Promise<void>;
+  ) => Promise<boolean>;
+  readonly resolveExternalConflict: (resolution: ConflictResolution) => Promise<boolean>;
   readonly dismissExternalConflict: () => void;
   readonly exportBackup: () => Promise<BackupResult | null>;
   readonly clearCache: () => Promise<void>;
   readonly openExternalEditor: (itemId: string, kind: 'note' | 'quotation') => Promise<void>;
   readonly revealInFinder: (itemId: string) => Promise<void>;
-  readonly undo: () => Promise<void>;
+  readonly undo: () => Promise<boolean>;
   readonly clearUndoHistory: () => void;
   readonly announce: (message: string) => void;
   readonly dismissOperationError: () => void;
@@ -300,12 +299,14 @@ function guardVoidAction<Args extends unknown[]>(
   label: string,
   action: (...args: Args) => Promise<void>,
   report: (label: string, err: unknown) => void,
-): (...args: Args) => Promise<void> {
+): (...args: Args) => Promise<boolean> {
   return async (...args) => {
     try {
       await action(...args);
+      return true;
     } catch (err) {
       report(label, err);
+      return false;
     }
   };
 }
@@ -388,6 +389,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
+  const undoInFlightRef = useRef(false);
   const selectedIdRef = useRef<string | null>(null);
   const selectedNoteBaseHashRef = useRef<string>(hashTextDeterministic(''));
   const loadedDetailItemIdRef = useRef<string | null>(null);
@@ -671,27 +673,42 @@ export function useViewerController(injectedBackend?: BackendPort): {
         settingsRef.current = saved;
         setSettings(saved);
         return true;
-      } catch (err) {
+      } catch {
+        // Rolled back silently: callers with their own surface (the settings dialog)
+        // report through it, and chrome-level callers (theme toggles) report through the
+        // operation error banner — exactly one notification per failure (Slice 1D).
         settingsRef.current = previous;
         setSettings(previous);
-        reportOperationError('設定保存', err);
         return false;
       }
     },
-    [backend, reportOperationError],
+    [backend],
+  );
+
+  const reportFailedSettingsSave = useCallback(
+    (saved: Promise<boolean>) => {
+      void saved
+        .then((ok) => {
+          if (!ok) reportOperationError('設定保存', new Error('保存できませんでした'));
+        })
+        .catch(() => {
+          // updateSettings never rejects by contract — swallow defensively.
+        });
+    },
+    [reportOperationError],
   );
 
   const setTheme = useCallback(
     (nextTheme: ThemeMode) => {
-      void updateSettings({ theme: nextTheme });
+      reportFailedSettingsSave(updateSettings({ theme: nextTheme }));
     },
-    [updateSettings],
+    [updateSettings, reportFailedSettingsSave],
   );
 
   const toggleTheme = useCallback(() => {
     const nextTheme: ThemeMode = settingsRef.current.theme === 'Dark' ? 'Light' : 'Dark';
-    void updateSettings({ theme: nextTheme });
-  }, [updateSettings]);
+    reportFailedSettingsSave(updateSettings({ theme: nextTheme }));
+  }, [updateSettings, reportFailedSettingsSave]);
 
   const setNav = useCallback((nextNav: NavFilter) => {
     setNavState(nextNav);
@@ -1610,12 +1627,24 @@ export function useViewerController(injectedBackend?: BackendPort): {
   );
 
   const undo = useCallback(async () => {
-    const popped = popUndoEntry(undoStackRef.current);
-    if (!popped.entry) return;
-    undoStackRef.current = popped.stack;
-    setUndoCount(popped.stack.entries.length);
-    await popped.entry.undo();
-    setStatusAnnouncement(`元に戻しました: ${popped.entry.label}`);
+    // REQ-KBD-02/03: the entry is committed out of the stack ONLY after its undo write
+    // succeeds. Peeking instead of popping keeps failed undos retryable, the in-flight
+    // lock prevents double execution of the same entry, and removal by id stays correct
+    // even when new entries were pushed while the undo write was in flight.
+    if (undoInFlightRef.current) return;
+    const entry = undoStackRef.current.entries[undoStackRef.current.entries.length - 1];
+    if (!entry) return;
+    undoInFlightRef.current = true;
+    try {
+      await entry.undo();
+      undoStackRef.current = {
+        entries: undoStackRef.current.entries.filter((candidate) => candidate.id !== entry.id),
+      };
+      setUndoCount(undoStackRef.current.entries.length);
+      setStatusAnnouncement(`元に戻しました: ${entry.label}`);
+    } finally {
+      undoInFlightRef.current = false;
+    }
   }, []);
 
   const retry = useCallback(() => {
