@@ -356,11 +356,12 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     ).rejects.toThrow('sqlite write failed');
   });
 
-  it('stages original binary bytes as raw IPC and sends only an asset token to ingest_clip (REQ-DATA-01/03)', async () => {
+  it('stages original binary bytes through chunked raw IPC and sends only an asset token to ingest_clip (REQ-DATA-01/03)', async () => {
     const calls: { cmd: string; args?: unknown }[] = [];
     const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
       calls.push({ cmd, args });
-      if (cmd === 'stage_ingest_asset') return 'asset-token-1' as T;
+      if (cmd === 'begin_ingest_asset') return 'asset-token-1' as T;
+      if (cmd === 'append_ingest_asset_chunk') return undefined as T;
       if (cmd === 'ingest_clip') {
         return {
           status: 'created',
@@ -398,11 +399,116 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       sizeBytes: 3,
     });
 
-    expect(calls.map((c) => c.cmd)).toEqual(['stage_ingest_asset', 'ingest_clip']);
-    expect(calls[0]?.args).toBeInstanceOf(Uint8Array);
-    const ingestArgs = calls[1]?.args as { input?: Record<string, unknown> } | undefined;
+    expect(calls.map((c) => c.cmd)).toEqual([
+      'begin_ingest_asset',
+      'append_ingest_asset_chunk',
+      'ingest_clip',
+    ]);
+    expect(calls[0]?.args).toEqual({ sizeBytes: 3 });
+    expect(calls[1]?.args).toBeInstanceOf(Uint8Array);
+    const ingestArgs = calls[2]?.args as { input?: Record<string, unknown> } | undefined;
     expect(ingestArgs?.input?.assetToken).toBe('asset-token-1');
     expect(ingestArgs?.input).not.toHaveProperty('originalFileBytes');
+  });
+
+  it('streams large assets in bounded chunks through begin/append frames and never as one blob (REQ-INGEST-03, Slice 1B)', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === 'begin_ingest_asset') return 'asset-token-x' as T;
+      if (cmd === 'append_ingest_asset_chunk') return undefined as T;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke });
+
+    const size = 4 * 1024 * 1024 + 100; // one full chunk + remainder
+    const blob = new Blob([new Uint8Array(size)]);
+    const token = await backend.stageClipAsset(blob);
+
+    expect(token).toBe('asset-token-x');
+    expect(calls[0]?.cmd).toBe('begin_ingest_asset');
+    expect((calls[0]?.args as { sizeBytes?: number })?.sizeBytes).toBe(size);
+    const appends = calls.filter((c) => c.cmd === 'append_ingest_asset_chunk');
+    expect(appends.length).toBe(2);
+    for (const append of appends) {
+      const frame = append.args as Uint8Array;
+      expect(frame).toBeInstanceOf(Uint8Array);
+      const tokenLen = frame[0] ?? 0;
+      const tokenText = new TextDecoder().decode(frame.slice(1, 1 + tokenLen));
+      expect(tokenText).toBe('asset-token-x');
+      // frame carries exactly one bounded chunk, never the whole payload
+      expect(frame.length).toBeLessThanOrEqual(4 * 1024 * 1024 + 1 + tokenLen);
+    }
+    const firstLen = (appends[0]?.args as Uint8Array | undefined)?.length ?? 0;
+    const secondLen = (appends[1]?.args as Uint8Array | undefined)?.length ?? 0;
+    const tokenOverhead = 1 + 'asset-token-x'.length;
+    expect(firstLen - tokenOverhead).toBe(4 * 1024 * 1024);
+    expect(secondLen - tokenOverhead).toBe(100);
+    // no single full-size frame was ever sent
+    expect(firstLen + secondLen - 2 * tokenOverhead).toBe(size);
+  });
+
+  it('discards partial staging when a chunk append fails (Slice 1B)', async () => {
+    const calls: string[] = [];
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string): Promise<T> => {
+      calls.push(cmd);
+      if (cmd === 'begin_ingest_asset') return 'tok' as T;
+      if (cmd === 'append_ingest_asset_chunk') throw new Error('ipc write failed');
+      if (cmd === 'discard_ingest_asset') return undefined as T;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke });
+    await expect(backend.stageClipAsset(new Blob([new Uint8Array(10)]))).rejects.toThrow(
+      'ipc write failed',
+    );
+    expect(calls).toEqual([
+      'begin_ingest_asset',
+      'append_ingest_asset_chunk',
+      'discard_ingest_asset',
+    ]);
+  });
+
+  it('delegates discardClipAsset to discard_ingest_asset IPC (Slice 1B)', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push({ cmd, args });
+      return undefined as T;
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke });
+    await backend.discardClipAsset('tok-1');
+    expect(calls).toEqual([{ cmd: 'discard_ingest_asset', args: { token: 'tok-1' } }]);
+  });
+
+  it('checks duplicates through metadata-only check_clip_duplicate IPC (ADR-07, Slice 1B)', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const existing = {
+      id: 'wc-dup-1',
+      title: 'existing',
+      host: 'example.com',
+      url: 'https://example.com/a',
+      format: 'html',
+      saved: '2026-12-16',
+      updated: '2026-12-16',
+      collection: '未分類',
+      tags: [],
+      unread: true,
+      fav: false,
+      path: 'clips/x/',
+      excerpt: 'e',
+      size: '1 KB',
+      body: 'b',
+    };
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push({ cmd, args });
+      if (cmd === 'check_clip_duplicate') return existing as T;
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke });
+    const hit = await backend.checkDuplicateClip('https://example.com/a');
+    expect(calls).toEqual([
+      { cmd: 'check_clip_duplicate', args: { url: 'https://example.com/a' } },
+    ]);
+    expect(hit?.id).toBe('wc-dup-1');
   });
 
   it('exports Desktop patch through real export_patch IPC instead of empty memory fallback (REQ-DUAL-03a/03b)', async () => {

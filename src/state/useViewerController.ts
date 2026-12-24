@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createBackend } from '../adapters/runtime';
+import { normalizeCanonicalUrl } from '../core/ingest/ingestLogic';
 import { hashTextDeterministic, parseWebclipPatch } from '../core/patch/patchMerge';
 import type { BackendPort } from '../core/ports/backend';
 import { parseSearchQuery, removeSearchOperatorToken } from '../core/query/search';
@@ -244,6 +245,11 @@ export interface ViewerActions {
   readonly addItemLink: (sourceId: string, targetId: string) => Promise<void>;
   readonly removeItemLink: (sourceId: string, targetId: string) => Promise<void>;
   readonly ingestClip: (input: IngestClipInput) => Promise<IngestClipResult | null>;
+  readonly checkDuplicateClip: (
+    url: string,
+  ) => Promise<{ readonly item: ClipItem; readonly canonicalUrl: string } | null>;
+  readonly stageClipAsset: (data: Blob) => Promise<string | null>;
+  readonly discardClipAsset: (token: string) => Promise<void>;
   readonly trashItems: (ids: readonly string[]) => Promise<void>;
   readonly restoreItems: (ids: readonly string[]) => Promise<void>;
   readonly requestPurgeItems: (ids: readonly string[]) => void;
@@ -1488,6 +1494,34 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [backend, refreshList, reloadSelectedDetail],
   );
 
+  // Slice 1B: thin pass-throughs for the ingest probe/stage/discard lifecycle. Errors are
+  // surfaced by the import dialog itself, so these are intentionally not guard-wrapped.
+  const checkDuplicateClip = useCallback(
+    async (url: string) => {
+      if (!backend) return null;
+      const item = await backend.checkDuplicateClip(url);
+      if (!item) return null;
+      return { item, canonicalUrl: normalizeCanonicalUrl(url) };
+    },
+    [backend],
+  );
+
+  const stageClipAsset = useCallback(
+    async (data: Blob): Promise<string | null> => {
+      if (!backend) return null;
+      return backend.stageClipAsset(data);
+    },
+    [backend],
+  );
+
+  const discardClipAsset = useCallback(
+    async (token: string): Promise<void> => {
+      if (!backend) return;
+      await backend.discardClipAsset(token);
+    },
+    [backend],
+  );
+
   const checkExternalNoteChange = useCallback(
     async (itemId: string, viewerDraft: string, isDirty: boolean) => {
       if (!backend) return;
@@ -1723,6 +1757,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
       addItemLink: guardVoidAction('リンク追加', addItemLink, reportOperationError),
       removeItemLink: guardVoidAction('リンク解除', removeItemLink, reportOperationError),
       ingestClip,
+      checkDuplicateClip,
+      stageClipAsset,
+      discardClipAsset,
       trashItems: guardVoidAction('ゴミ箱への移動', trashItems, reportOperationError),
       restoreItems: guardVoidAction('ゴミ箱からの復元', restoreItems, reportOperationError),
       requestPurgeItems,

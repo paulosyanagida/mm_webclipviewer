@@ -1,0 +1,135 @@
+{
+  "description": "Shared SVG sanitizer parity fixture: the TypeScript scanner (src/core/ingest/ingestLogic.ts) and the Rust scanner (src-tauri/crates/webclip-core/src/svg.rs) must produce byte-identical output for every vector (REQ-INGEST-04, Slice 1B).",
+  "vectors": [
+    {
+      "name": "benign",
+      "input": "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>hello</text></svg>",
+      "expected": "<svg xmlns=\"http://www.w3.org/2000/svg\"><text>hello</text></svg>"
+    },
+    {
+      "name": "script-ascii",
+      "input": "<svg><script>alert(1)</script><text>ok</text></svg>",
+      "expected": "<svg><text>ok</text></svg>"
+    },
+    {
+      "name": "script-unicode-attr",
+      "input": "<svg><script data-日本語=\"x\">alert(1)</script><text>ok</text></svg>",
+      "expected": "<svg><text>ok</text></svg>"
+    },
+    {
+      "name": "script-namespaced",
+      "input": "<svg xmlns:x=\"http://www.w3.org/2000/svg\"><x:script>alert(2)</x:script><text>fine</text></svg>",
+      "expected": "<svg xmlns:x=\"http://www.w3.org/2000/svg\"><text>fine</text></svg>"
+    },
+    {
+      "name": "script-nonascii-prefix",
+      "input": "<svg><あ:script xmlns:あ=\"http://www.w3.org/2000/svg\">alert(3)</あ:script><text>ng</text></svg>",
+      "expected": "<svg><text>ng</text></svg>"
+    },
+    {
+      "name": "nonascii-elem-onload",
+      "input": "<svg><日本語 onload=\"alert(1)\"><text>ok</text></日本語></svg>",
+      "expected": "<svg><日本語><text>ok</text></日本語></svg>"
+    },
+    {
+      "name": "onload",
+      "input": "<svg onload=\"alert(1)\"><text>ok</text></svg>",
+      "expected": "<svg><text>ok</text></svg>"
+    },
+    {
+      "name": "js-href",
+      "input": "<svg><a href=\"javascript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "cdata",
+      "input": "<svg><text><![CDATA[<script>alert(1)</script>]]></text></svg>",
+      "expected": "<svg><text><![CDATA[<script>alert(1)</script>]]></text></svg>"
+    },
+    {
+      "name": "comment",
+      "input": "<svg><!-- <script>alert(1)</script> --><text>ok</text></svg>",
+      "expected": "<svg><!-- <script>alert(1)</script> --><text>ok</text></svg>"
+    },
+    {
+      "name": "pi",
+      "input": "<svg><?xml-stylesheet href=\"x\"?><text>ok</text></svg>",
+      "expected": "<svg><?xml-stylesheet href=\"x\"?><text>ok</text></svg>"
+    },
+    {
+      "name": "text-javascript",
+      "input": "<svg><text>javascript: scheme in text</text></svg>",
+      "expected": "<svg><text>javascript: scheme in text</text></svg>"
+    },
+    {
+      "name": "unicode-content",
+      "input": "<svg><text>日本語テキスト🎉</text></svg>",
+      "expected": "<svg><text>日本語テキスト🎉</text></svg>"
+    },
+    {
+      "name": "quoted-close-inside-nonascii-element",
+      "input": "<svg><script><日本e title=\"</script>\">evil</日本e></script><text>x</text></svg>",
+      "expected": "<svg><text>x</text></svg>"
+    },
+    {
+      "name": "script-ns-selfclose",
+      "input": "<svg><x:script src=\"evil.js\"/></svg>",
+      "expected": "<svg></svg>"
+    },
+    {
+      "name": "foreignobject-ns",
+      "input": "<svg><x:foreignObject><div>html</div></x:foreignObject></svg>",
+      "expected": "<svg></svg>"
+    },
+    {
+      "name": "mixed",
+      "input": "<svg onload=\"x()\"><script>a()</script><!-- <script>b()</script> --><text><![CDATA[<script>c()</script>]]></text><a xlink:href=\"javascript:d()\">l</a></svg>",
+      "expected": "<svg><!-- <script>b()</script> --><text><![CDATA[<script>c()</script>]]></text><a>l</a></svg>"
+    },
+    {
+      "name": "nested-foreignobject-with-trailing-shape",
+      "input": "<svg xmlns:s=\"http://www.w3.org/2000/svg\"><s:foreignObject><svg><s:foreignObject><div>x</div></s:foreignObject></svg></s:foreignObject><rect width=\"10\" height=\"10\"/></svg>",
+      "expected": "<svg xmlns:s=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>"
+    },
+    {
+      "name": "nested-script-same-name",
+      "input": "<svg><script>var a=1;<script>var b=2;</script>alert(1)</script><text>ok</text></svg>",
+      "expected": "<svg><text>ok</text></svg>"
+    },
+    {
+      "name": "nested-script-selfclosing-inner",
+      "input": "<svg><script><script/>alert(1)</script><text>z</text></svg>",
+      "expected": "<svg><text>z</text></svg>"
+    },
+    {
+      "name": "href-namespaced-alias",
+      "input": "<svg><a q:href=\"javascript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-hex-charref",
+      "input": "<svg><a href=\"java&#x73;cript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-decimal-charref-uppercase",
+      "input": "<svg><a href=\"JAVA&#83;CRIPT:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "href-invalid-charref-kept-literal",
+      "input": "<svg><a href=\"java&#xD800;script:alert(1)\">x</a></svg>",
+      "expected": "<svg><a href=\"java&#xD800;script:alert(1)\">x</a></svg>"
+    },
+    {
+      "name": "href-leading-control-after-decode",
+      "input": "<svg><a href=\"&#x09;javascript:alert(1)\">x</a></svg>",
+      "expected": "<svg><a>x</a></svg>"
+    },
+    {
+      "name": "benign-entity-value-preserved",
+      "input": "<svg><a href=\"https://example.com/?a=1&amp;b=2\">x</a></svg>",
+      "expected": "<svg><a href=\"https://example.com/?a=1&amp;b=2\">x</a></svg>"
+    }
+  ]
+}

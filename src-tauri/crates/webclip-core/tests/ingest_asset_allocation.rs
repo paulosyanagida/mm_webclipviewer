@@ -31,9 +31,16 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 fn ingest_asset_write_verification_avoids_second_full_allocation() {
     let dir = tempdir().expect("tempdir");
     let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
-    let token = ws.stage_ingest_asset(vec![0x5a; PAYLOAD_LEN]);
-
+    let payload = vec![0x5a_u8; PAYLOAD_LEN];
     LARGE_ALLOCATIONS.store(0, Ordering::SeqCst);
+    let token = ws
+        .begin_ingest_asset(PAYLOAD_LEN as u64)
+        .expect("begin staging");
+    // Stream the payload in bounded chunks like the frontend does over IPC.
+    for chunk in payload.chunks(1024 * 1024) {
+        ws.append_ingest_asset_chunk(&token, chunk)
+            .expect("append chunk");
+    }
     let result = ws
         .ingest_clip(
             &IngestClipInput {
@@ -60,7 +67,7 @@ fn ingest_asset_write_verification_avoids_second_full_allocation() {
     assert_eq!(result.status, "created");
     assert_eq!(
         large_allocations, 0,
-        "asset write verification allocated another payload-sized copy"
+        "staging + write verification allocated a payload-sized copy"
     );
     let written = std::fs::read(dir.path().join(&result.item.path).join("original.pdf"))
         .expect("read written asset");

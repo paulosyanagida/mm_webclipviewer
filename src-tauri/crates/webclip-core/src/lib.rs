@@ -5,6 +5,7 @@ pub mod model;
 pub mod patch;
 pub mod query;
 pub mod state;
+pub mod svg;
 pub mod workspace;
 
 use thiserror::Error;
