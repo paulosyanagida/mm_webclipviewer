@@ -527,7 +527,16 @@ impl LibraryWorkspace {
     /// companion Markdown notes, and marker state (REQ-DATA-05/06).
     pub fn rebuild_index(&mut self) -> CoreResult<u64> {
         self.index.clear_all()?;
-        let rows = self.state.load_active_rows(None)?;
+        // Trashed rows must be indexed too: the incremental write path never removes a
+        // document when an item is trashed (only permanent deletion does), so the live
+        // index always contains trashed items — that is what makes trash-nav free-text
+        // search possible at all, matching the retrospective full-scan behavior. A
+        // rebuild that skips them silently diverges from the live index contents and
+        // breaks trash search after every restore/rebuild (Slice 2B red evidence).
+        // Normal search stays unaffected because `load_active_rows` filters trashed
+        // rows regardless of index candidacy (search-contract §5).
+        let mut rows = self.state.load_active_rows(None)?;
+        rows.extend(self.state.load_trashed_rows()?);
         let mut docs = Vec::with_capacity(rows.len());
         for row in rows {
             let note = self.get_note(&row.item.id)?;
@@ -4044,7 +4053,13 @@ impl LibraryWorkspace {
     }
 
     fn build_index_document(&self, item_id: &str) -> CoreResult<Option<IndexDocument>> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        // The index mirrors every non-purged item, trashed ones included (Slice 2B):
+        // trashing never removes the document on the incremental path, so building
+        // documents for trashed items keeps rebuild output identical to the live
+        // index — and trash-nav free-text search working. Only permanent deletion
+        // drops documents. Normal search never leaks them because candidate rows are
+        // filtered by `trashed_at` in state regardless of index hits.
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(None);
         };
         let markers = self.state.get_markers(item_id)?;
