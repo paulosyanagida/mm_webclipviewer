@@ -1094,11 +1094,13 @@ fn stale_backup_residue_is_never_deleted_by_update_transactions() {
 }
 
 /// Regression: ingest must validate symlinked workspace paths *before* the backup
-/// guard performs any filesystem IO on them. Before the fix, `backup()` ran first,
-/// so on platforms where hard links follow symlinks the victim inode was aliased
-/// into the workspace and the rollback then destroyed the symlink, permanently
-/// pairing workspace paths with workspace-external content even though the update
-/// reported an error.
+/// guard performs any filesystem IO on them. Before the fix, `backup()` ran first:
+/// the hard link captured the symlink *itself*, and because backup and target then
+/// shared one inode the rollback rename was a no-op — leaving a permanent backup
+/// residue inside the workspace through which the workspace-external victim stayed
+/// reachable, even though the update reported an error. On filesystems without hard
+/// links the copy fallback would additionally duplicate the victim bytes into the
+/// workspace.
 #[test]
 fn update_through_symlinked_payload_errors_without_touching_external_file() {
     let dir = tempdir().expect("tempdir");
