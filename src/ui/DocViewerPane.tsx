@@ -8,6 +8,7 @@ import {
 import {
   buildDesktopClipProtocolUrl,
   buildIsolatedHtmlSrcdoc,
+  resolveImageDisplaySrc,
 } from '../core/security/htmlIsolation';
 import {
   type BundleChild,
@@ -567,11 +568,15 @@ export function DocViewerPane({
 
   const renderImageSurface = () => {
     if (!item) return null;
+    // REQ-DOC-03c (Slice 1F-1): locally imported images resolve through the Desktop
+    // `webclip-clip://` protocol via their registered coverPath; remote coverUrl images
+    // and the placeholder fallback are unchanged.
+    const imageSrc = resolveImageDisplaySrc(item, capabilities?.runtime);
     return (
       <div className="vw-scroll vw-image-stage">
         <div className="vw-image-canvas" style={{ width: `${imageZoom}%` }} data-zoom={imageZoom}>
-          {item.coverUrl ? (
-            <img src={item.coverUrl} alt={item.title} className="vw-image-media" />
+          {imageSrc ? (
+            <img src={imageSrc} alt={item.title} className="vw-image-media" />
           ) : (
             <div className="vw-image-placeholder">
               <span>{item.title}</span>

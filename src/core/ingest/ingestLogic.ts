@@ -4,11 +4,16 @@ export const DEFAULT_MAX_IMPORT_BYTES = 100 * 1024 * 1024; // 100 MiB (REQ-INGES
 
 /**
  * Normalizes a URL for duplicate detection (ADR-07), matching Rust
- * `webclip_core::state::normalize_canonical_url` byte-for-byte:
+ * `webclip_core::state::normalize_canonical_url` byte-for-byte (verified against the
+ * shared vectors in tests/fixtures/url-normalization-vectors.json):
  * - Lowercases scheme + authority
  * - Strips default ports (:443 for https, :80 for http)
- * - Strips `#fragment`
+ * - Strips `#fragment` before any further parsing, so a pathless fragment
+ *   (`https://Example.COM:443#sec`) and its root-path form (`https://example.com/#sec`)
+ *   converge
  * - Trims trailing `/` on non-root paths
+ * - Canonicalizes an empty path to `/` (WHATWG serialization), so presence/absence of
+ *   the root slash never splits a duplicate pair — including query-only URLs
  */
 export function normalizeCanonicalUrl(raw: string): string {
   const trimmed = raw.trim();
@@ -35,7 +40,8 @@ export function normalizeCanonicalUrl(raw: string): string {
   const qIdx = pathAndQuery.indexOf('?');
   const rawPath = qIdx >= 0 ? pathAndQuery.slice(0, qIdx) : pathAndQuery;
   const query = qIdx >= 0 ? pathAndQuery.slice(qIdx + 1) : '';
-  const normPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+  const trimmedPath = rawPath.length > 1 ? rawPath.replace(/\/+$/, '') : rawPath;
+  const normPath = trimmedPath === '' ? '/' : trimmedPath;
 
   return query
     ? `${scheme}://${authority}${normPath}?${query}`

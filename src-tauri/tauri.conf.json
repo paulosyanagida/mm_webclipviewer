@@ -21,7 +21,7 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: https://asset.localhost; connect-src 'self'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: https://asset.localhost webclip-clip: http://webclip-clip.localhost https://webclip-clip.localhost; frame-src 'self' webclip-clip: http://webclip-clip.localhost https://webclip-clip.localhost; connect-src 'self'"
     }
   },
   "bundle": {
