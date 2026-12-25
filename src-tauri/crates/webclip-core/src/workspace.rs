@@ -145,38 +145,95 @@ struct LinkOnlyPromotionJournal {
     updated_at: String,
 }
 
+/// Writes into a freshly created file at `dest`, removing the partial file when the
+/// write fails partway (Slice 2A final review: a failed backup copy must not leak a
+/// corrupt backup that a later rollback could restore over the good original).
+fn write_into_new_file(
+    dest: &Path,
+    write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
+) -> CoreResult<()> {
+    // Exclusive creation is atomic: when it fails (already exists, permission,
+    // missing parent) either the file is not ours or nothing was created, so the
+    // error propagates without any cleanup — removing `dest` here could delete a
+    // pre-existing file we never created.
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    // From here on the file at `dest` is ours: when the write fails partway the
+    // partial file must not survive — left behind it would waste the disk space the
+    // original failure (ENOSPC class) was about, and a later rollback could restore
+    // its truncated bytes over the good original.
+    let result = write(&mut file);
+    if result.is_err() {
+        let _ = fs::remove_file(dest);
+    }
+    result?;
+    Ok(())
+}
+
+/// Copies `source` into a new exclusive file at `dest` (hard-link fallback for
+/// filesystems without hard link support).
+fn copy_into_new_file(source: &Path, dest: &Path) -> CoreResult<()> {
+    write_into_new_file(dest, |writer| {
+        let mut reader = fs::File::open(source)?;
+        std::io::copy(&mut reader, writer)?;
+        Ok(())
+    })
+}
+
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
 /// Designed to sit directly behind thin Tauri IPC commands (`src-tauri/src/commands.rs`).
-/// Backs up an existing original payload before an update overwrites it, restoring the
-/// previous bytes if the ingest fails before the catalog commit completes. The backup is
-/// a hard link (or a copy where hard links are unsupported) inside the same directory, so
-/// the replace-by-rename publish never mutates the saved inode (Slice 1B final review).
+/// Backs up every original payload an update is about to overwrite (`article.md`,
+/// `original.html`, staged binary targets), restoring the previous state if the ingest
+/// fails before the catalog commit completes (Slice 2A fault injection: a failed update
+/// must never leave stale catalog meta paired with half-published new originals). The
+/// backup is a hard link (or a copy where hard links are unsupported) inside the same
+/// directory, so the replace-by-rename publish never mutates the saved inode. Targets
+/// that did not exist before the update are recorded too — rolling back means removing
+/// the newly written file — so first-time payload writes roll back cleanly as well.
 #[derive(Default)]
 struct OriginalBackupGuard {
-    /// `(backup path, original target path)` pairs in workspace-absolute form.
-    entries: Vec<(PathBuf, PathBuf)>,
+    /// `(backup path when the target pre-existed, original target path)` pairs in
+    /// workspace-absolute form.
+    entries: Vec<(Option<PathBuf>, PathBuf)>,
     committed: bool,
 }
 
 impl OriginalBackupGuard {
-    /// Creates the backup for `target` when it already exists; a fresh target needs none.
-    fn backup(&mut self, target: &Path, token: &str) -> CoreResult<()> {
+    /// Records the pre-overwrite state of `target`. Idempotent per target: a second
+    /// call must never capture already-mutated bytes.
+    fn backup(&mut self, target: &Path) -> CoreResult<()> {
+        if self.entries.iter().any(|(_, existing)| existing == target) {
+            return Ok(());
+        }
         if fs::symlink_metadata(target).is_err() {
+            // Fresh target: rollback deletes whatever the failed attempt published.
+            self.entries.push((None, target.to_path_buf()));
             return Ok(());
         }
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let backup_path = parent.join(format!(".ingest-backup-{token}"));
-        if backup_path.exists() {
-            // Stale residue of an interrupted earlier attempt with the same token.
-            fs::remove_file(&backup_path)?;
-        }
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "original".into());
+        // Transaction-unique backup name (Slice 2A final review): the pid + sequence
+        // pair cannot collide within or across live processes, so the backup never
+        // needs to — and therefore never may — delete a pre-existing file that merely
+        // shares the prefix. Both the hard link and the copy fallback create the
+        // backup exclusively, surfacing an error instead of clobbering on collision.
+        let seq = INGEST_ASSET_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup_path = parent.join(format!(
+            ".ingest-backup-{file_name}-{}-{seq}",
+            std::process::id()
+        ));
         match fs::hard_link(target, &backup_path) {
             Ok(()) => {}
             Err(_) => {
-                fs::copy(target, &backup_path)?;
+                copy_into_new_file(target, &backup_path)?;
             }
         }
-        self.entries.push((backup_path, target.to_path_buf()));
+        self.entries.push((Some(backup_path), target.to_path_buf()));
         Ok(())
     }
 
@@ -191,11 +248,22 @@ impl Drop for OriginalBackupGuard {
     fn drop(&mut self) {
         for (backup, target) in std::mem::take(&mut self.entries) {
             if self.committed {
-                let _ = fs::remove_file(&backup);
+                if let Some(backup) = backup {
+                    let _ = fs::remove_file(backup);
+                }
             } else {
-                // Best-effort restore: the rename atomically replaces the half-published
-                // new payload with the previous original bytes.
-                let _ = fs::rename(&backup, &target);
+                match backup {
+                    // Best-effort restore: the rename atomically replaces the
+                    // half-published new payload with the previous original bytes.
+                    Some(backup) => {
+                        let _ = fs::rename(&backup, &target);
+                    }
+                    // The target did not exist before the failed attempt: rollback
+                    // removes the newly published file entirely.
+                    None => {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
             }
         }
     }
@@ -1630,6 +1698,19 @@ impl LibraryWorkspace {
 
     fn is_safe_workspace_regular_file(&self, path: &Path) -> bool {
         !self.path_or_parent_is_symlink(path) && is_regular_file_no_symlink(path)
+    }
+
+    /// Validates the overwrite target for symlinked workspace paths *before* the
+    /// backup guard performs any filesystem IO on it (Slice 2A final review): every
+    /// backup must go through this helper so hard-linking or copying never touches
+    /// workspace-external content reached through a symlink.
+    fn backup_overwrite_target(
+        &self,
+        guard: &mut OriginalBackupGuard,
+        target: &Path,
+    ) -> CoreResult<()> {
+        self.ensure_no_symlinked_workspace_path(target)?;
+        guard.backup(target)
     }
 
     fn write_bytes_verified(&self, path: &Path, bytes: &[u8]) -> CoreResult<()> {
@@ -3173,6 +3254,9 @@ impl LibraryWorkspace {
         // Set when this ingest actually writes the staged asset into the clip payload; the
         // token is released only after the whole ingest commits (Slice 1B review).
         let mut asset_persisted = false;
+        // Rolls back freshly published files when the create fails before the
+        // catalog commit: every target is new, so rollback means deletion (Slice 2A).
+        let mut create_guard = OriginalBackupGuard::default();
         let canonical = normalize_canonical_url(&input.url);
         let settings = self.state.get_app_settings()?;
         let max_bytes = u64::from(settings.max_import_size_mb) * 1024 * 1024;
@@ -3254,10 +3338,9 @@ impl LibraryWorkspace {
                         let item_dir = self.safe_join(&next_path)?;
                         fs::create_dir_all(&item_dir)?;
                         if !body.is_empty() {
-                            self.write_bytes_verified(
-                                &item_dir.join("article.md"),
-                                body.as_bytes(),
-                            )?;
+                            let article_target = item_dir.join("article.md");
+                            self.backup_overwrite_target(&mut backup_guard, &article_target)?;
+                            self.write_bytes_verified(&article_target, body.as_bytes())?;
                         }
                         let asset_covers_html_target = staged_token.is_some()
                             && item_dir.join(original_file_name(input))
@@ -3267,17 +3350,16 @@ impl LibraryWorkspace {
                             && !asset_covers_html_target
                         {
                             let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
-                            self.write_bytes_verified(
-                                &item_dir.join("original.html"),
-                                html_out.as_bytes(),
-                            )?;
+                            let html_target = item_dir.join("original.html");
+                            self.backup_overwrite_target(&mut backup_guard, &html_target)?;
+                            self.write_bytes_verified(&html_target, html_out.as_bytes())?;
                         }
                         if let Some(token) = staged_token.as_deref() {
                             let asset_target = item_dir.join(original_file_name(input));
                             // Covers both the staged-binary publish and the sanitized SVG
                             // write below: whichever path overwrites the original, the
                             // previous bytes stay recoverable until the catalog commits.
-                            backup_guard.backup(&asset_target, token)?;
+                            self.backup_overwrite_target(&mut backup_guard, &asset_target)?;
                             if let Some(ref sanitized) = sanitized_svg_asset {
                                 self.write_bytes_verified(&asset_target, sanitized)?;
                             } else {
@@ -3330,10 +3412,13 @@ impl LibraryWorkspace {
                     if let Some(ref journal) = promotion_journal {
                         self.refresh_link_only_promotion_staging(&existing, journal, now_iso)?;
                     }
-                    self.upsert_catalog_record_and_project(rec)?;
-                    // Catalog commit completed: the backup is released (deleted) rather
-                    // than restored; later failures cannot resurrect inconsistent bytes.
+                    self.write_catalog_upsert(&rec)?;
+                    // The catalog commit is the point of no return: release the backup
+                    // immediately after it and BEFORE the state projection, so a later
+                    // projection/index failure can never resurrect pre-update bytes
+                    // underneath the committed-new catalog meta (Slice 2A).
                     backup_guard.commit();
+                    self.state.project_catalog(std::slice::from_ref(&rec))?;
                     if let Some(ref journal) = promotion_journal {
                         let projected_journal =
                             self.record_link_only_promotion_projected(journal, now_iso)?;
@@ -3428,7 +3513,9 @@ impl LibraryWorkspace {
             let item_dir = self.safe_join(&rel_path)?;
             fs::create_dir_all(&item_dir)?;
             if !body.is_empty() {
-                self.write_bytes_verified(&item_dir.join("article.md"), body.as_bytes())?;
+                let article_target = item_dir.join("article.md");
+                self.backup_overwrite_target(&mut create_guard, &article_target)?;
+                self.write_bytes_verified(&article_target, body.as_bytes())?;
             }
             let asset_covers_html_target = staged_token.is_some()
                 && item_dir.join(original_file_name(input)) == item_dir.join("original.html");
@@ -3437,10 +3524,13 @@ impl LibraryWorkspace {
                 && !asset_covers_html_target
             {
                 let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
-                self.write_bytes_verified(&item_dir.join("original.html"), html_out.as_bytes())?;
+                let html_target = item_dir.join("original.html");
+                self.backup_overwrite_target(&mut create_guard, &html_target)?;
+                self.write_bytes_verified(&html_target, html_out.as_bytes())?;
             }
             if let Some(token) = staged_token.as_deref() {
                 let asset_target = item_dir.join(original_file_name(input));
+                self.backup_overwrite_target(&mut create_guard, &asset_target)?;
                 if let Some(ref sanitized) = sanitized_svg_asset {
                     self.write_bytes_verified(&asset_target, sanitized)?;
                 } else {
@@ -3494,6 +3584,9 @@ impl LibraryWorkspace {
         };
         records.push(rec.clone());
         write_catalog_jsonl_atomic(&catalog_path, &records)?;
+        // Point of no return: a projection/index failure after this line must not
+        // delete the freshly committed originals (Slice 2A).
+        create_guard.commit();
         self.state.project_catalog(&[rec])?;
 
         if let Some(ref col) = input.collection
@@ -3836,15 +3929,20 @@ impl LibraryWorkspace {
         write_catalog_jsonl_atomic(&self.root.join("catalog.jsonl"), records)
     }
 
-    /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
-    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+    /// Writes the content authority (`catalog.jsonl`) without projecting (REQ-DATA-01/03).
+    fn write_catalog_upsert(&self, rec: &CatalogRecord) -> CoreResult<()> {
         let mut records = self.read_catalog_records()?;
         if let Some(pos) = records.iter().position(|r| r.id == rec.id) {
             records[pos] = rec.clone();
         } else {
             records.push(rec.clone());
         }
-        self.write_catalog_records(&records)?;
+        self.write_catalog_records(&records)
+    }
+
+    /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
+    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+        self.write_catalog_upsert(&rec)?;
         self.state.project_catalog(&[rec])?;
         Ok(())
     }
@@ -4180,6 +4278,61 @@ fn build_excerpt(body: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    // Slice 2A final review: the copy fallback of the ingest backup guard must create
+    // the backup exclusively and remove any partial file when the write fails partway,
+    // so a mid-copy I/O error (ENOSPC class) never leaves a corrupt backup behind that
+    // a later rollback could restore over the good original.
+    #[test]
+    fn write_into_new_file_removes_partial_file_when_write_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("backup.bin");
+        let result = write_into_new_file(&dest, |file| {
+            use std::io::Write;
+            file.write_all(b"partial-bytes")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "simulated ENOSPC mid-write failure",
+            ))
+        });
+        assert!(result.is_err(), "the write failure must surface");
+        assert!(
+            !dest.exists(),
+            "the partial backup file must be removed so no corrupt backup remains"
+        );
+    }
+
+    #[test]
+    fn write_into_new_file_persists_bytes_on_success() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("backup.bin");
+        write_into_new_file(&dest, |file| {
+            use std::io::Write;
+            file.write_all(b"exact-backup-bytes")
+        })
+        .expect("write succeeds");
+        assert_eq!(
+            std::fs::read(&dest).expect("read back"),
+            b"exact-backup-bytes".to_vec()
+        );
+    }
+
+    #[test]
+    fn write_into_new_file_never_clobbers_an_existing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("backup.bin");
+        std::fs::write(&dest, b"pre-existing").expect("seed existing");
+        let result = write_into_new_file(&dest, |file| {
+            use std::io::Write;
+            file.write_all(b"overwrite-attempt")
+        });
+        assert!(result.is_err(), "exclusive creation must refuse clobbering");
+        assert_eq!(
+            std::fs::read(&dest).expect("read back"),
+            b"pre-existing".to_vec(),
+            "the pre-existing file must remain byte-exact"
+        );
+    }
 
     // ADR-07 / Slice 1F-2: host extraction must match the TypeScript `extractHostFromUrl`
     // byte-for-byte on the shared vectors, including a `#` directly after the host.
