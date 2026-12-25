@@ -147,27 +147,42 @@ struct LinkOnlyPromotionJournal {
 
 /// Unified read-only/projection workspace facade over `<root>/{catalog.jsonl, state.db, index.db, clips/**}`.
 /// Designed to sit directly behind thin Tauri IPC commands (`src-tauri/src/commands.rs`).
-/// Backs up an existing original payload before an update overwrites it, restoring the
-/// previous bytes if the ingest fails before the catalog commit completes. The backup is
-/// a hard link (or a copy where hard links are unsupported) inside the same directory, so
-/// the replace-by-rename publish never mutates the saved inode (Slice 1B final review).
+/// Backs up every original payload an update is about to overwrite (`article.md`,
+/// `original.html`, staged binary targets), restoring the previous state if the ingest
+/// fails before the catalog commit completes (Slice 2A fault injection: a failed update
+/// must never leave stale catalog meta paired with half-published new originals). The
+/// backup is a hard link (or a copy where hard links are unsupported) inside the same
+/// directory, so the replace-by-rename publish never mutates the saved inode. Targets
+/// that did not exist before the update are recorded too — rolling back means removing
+/// the newly written file — so first-time payload writes roll back cleanly as well.
 #[derive(Default)]
 struct OriginalBackupGuard {
-    /// `(backup path, original target path)` pairs in workspace-absolute form.
-    entries: Vec<(PathBuf, PathBuf)>,
+    /// `(backup path when the target pre-existed, original target path)` pairs in
+    /// workspace-absolute form.
+    entries: Vec<(Option<PathBuf>, PathBuf)>,
     committed: bool,
 }
 
 impl OriginalBackupGuard {
-    /// Creates the backup for `target` when it already exists; a fresh target needs none.
-    fn backup(&mut self, target: &Path, token: &str) -> CoreResult<()> {
+    /// Records the pre-overwrite state of `target`. Idempotent per target: a second
+    /// call must never capture already-mutated bytes.
+    fn backup(&mut self, target: &Path) -> CoreResult<()> {
+        if self.entries.iter().any(|(_, existing)| existing == target) {
+            return Ok(());
+        }
         if fs::symlink_metadata(target).is_err() {
+            // Fresh target: rollback deletes whatever the failed attempt published.
+            self.entries.push((None, target.to_path_buf()));
             return Ok(());
         }
         let parent = target.parent().unwrap_or_else(|| Path::new("."));
-        let backup_path = parent.join(format!(".ingest-backup-{token}"));
+        let file_name = target
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "original".into());
+        let backup_path = parent.join(format!(".ingest-backup-{file_name}"));
         if backup_path.exists() {
-            // Stale residue of an interrupted earlier attempt with the same token.
+            // Stale residue of an interrupted earlier attempt for the same file.
             fs::remove_file(&backup_path)?;
         }
         match fs::hard_link(target, &backup_path) {
@@ -176,7 +191,7 @@ impl OriginalBackupGuard {
                 fs::copy(target, &backup_path)?;
             }
         }
-        self.entries.push((backup_path, target.to_path_buf()));
+        self.entries.push((Some(backup_path), target.to_path_buf()));
         Ok(())
     }
 
@@ -191,11 +206,22 @@ impl Drop for OriginalBackupGuard {
     fn drop(&mut self) {
         for (backup, target) in std::mem::take(&mut self.entries) {
             if self.committed {
-                let _ = fs::remove_file(&backup);
+                if let Some(backup) = backup {
+                    let _ = fs::remove_file(backup);
+                }
             } else {
-                // Best-effort restore: the rename atomically replaces the half-published
-                // new payload with the previous original bytes.
-                let _ = fs::rename(&backup, &target);
+                match backup {
+                    // Best-effort restore: the rename atomically replaces the
+                    // half-published new payload with the previous original bytes.
+                    Some(backup) => {
+                        let _ = fs::rename(&backup, &target);
+                    }
+                    // The target did not exist before the failed attempt: rollback
+                    // removes the newly published file entirely.
+                    None => {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
             }
         }
     }
@@ -3173,6 +3199,9 @@ impl LibraryWorkspace {
         // Set when this ingest actually writes the staged asset into the clip payload; the
         // token is released only after the whole ingest commits (Slice 1B review).
         let mut asset_persisted = false;
+        // Rolls back freshly published files when the create fails before the
+        // catalog commit: every target is new, so rollback means deletion (Slice 2A).
+        let mut create_guard = OriginalBackupGuard::default();
         let canonical = normalize_canonical_url(&input.url);
         let settings = self.state.get_app_settings()?;
         let max_bytes = u64::from(settings.max_import_size_mb) * 1024 * 1024;
@@ -3254,10 +3283,9 @@ impl LibraryWorkspace {
                         let item_dir = self.safe_join(&next_path)?;
                         fs::create_dir_all(&item_dir)?;
                         if !body.is_empty() {
-                            self.write_bytes_verified(
-                                &item_dir.join("article.md"),
-                                body.as_bytes(),
-                            )?;
+                            let article_target = item_dir.join("article.md");
+                            backup_guard.backup(&article_target)?;
+                            self.write_bytes_verified(&article_target, body.as_bytes())?;
                         }
                         let asset_covers_html_target = staged_token.is_some()
                             && item_dir.join(original_file_name(input))
@@ -3267,17 +3295,16 @@ impl LibraryWorkspace {
                             && !asset_covers_html_target
                         {
                             let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
-                            self.write_bytes_verified(
-                                &item_dir.join("original.html"),
-                                html_out.as_bytes(),
-                            )?;
+                            let html_target = item_dir.join("original.html");
+                            backup_guard.backup(&html_target)?;
+                            self.write_bytes_verified(&html_target, html_out.as_bytes())?;
                         }
                         if let Some(token) = staged_token.as_deref() {
                             let asset_target = item_dir.join(original_file_name(input));
                             // Covers both the staged-binary publish and the sanitized SVG
                             // write below: whichever path overwrites the original, the
                             // previous bytes stay recoverable until the catalog commits.
-                            backup_guard.backup(&asset_target, token)?;
+                            backup_guard.backup(&asset_target)?;
                             if let Some(ref sanitized) = sanitized_svg_asset {
                                 self.write_bytes_verified(&asset_target, sanitized)?;
                             } else {
@@ -3330,10 +3357,13 @@ impl LibraryWorkspace {
                     if let Some(ref journal) = promotion_journal {
                         self.refresh_link_only_promotion_staging(&existing, journal, now_iso)?;
                     }
-                    self.upsert_catalog_record_and_project(rec)?;
-                    // Catalog commit completed: the backup is released (deleted) rather
-                    // than restored; later failures cannot resurrect inconsistent bytes.
+                    self.write_catalog_upsert(&rec)?;
+                    // The catalog commit is the point of no return: release the backup
+                    // immediately after it and BEFORE the state projection, so a later
+                    // projection/index failure can never resurrect pre-update bytes
+                    // underneath the committed-new catalog meta (Slice 2A).
                     backup_guard.commit();
+                    self.state.project_catalog(std::slice::from_ref(&rec))?;
                     if let Some(ref journal) = promotion_journal {
                         let projected_journal =
                             self.record_link_only_promotion_projected(journal, now_iso)?;
@@ -3428,7 +3458,9 @@ impl LibraryWorkspace {
             let item_dir = self.safe_join(&rel_path)?;
             fs::create_dir_all(&item_dir)?;
             if !body.is_empty() {
-                self.write_bytes_verified(&item_dir.join("article.md"), body.as_bytes())?;
+                let article_target = item_dir.join("article.md");
+                create_guard.backup(&article_target)?;
+                self.write_bytes_verified(&article_target, body.as_bytes())?;
             }
             let asset_covers_html_target = staged_token.is_some()
                 && item_dir.join(original_file_name(input)) == item_dir.join("original.html");
@@ -3437,10 +3469,13 @@ impl LibraryWorkspace {
                 && !asset_covers_html_target
             {
                 let html_out = sanitized_svg_html.as_deref().unwrap_or(html);
-                self.write_bytes_verified(&item_dir.join("original.html"), html_out.as_bytes())?;
+                let html_target = item_dir.join("original.html");
+                create_guard.backup(&html_target)?;
+                self.write_bytes_verified(&html_target, html_out.as_bytes())?;
             }
             if let Some(token) = staged_token.as_deref() {
                 let asset_target = item_dir.join(original_file_name(input));
+                create_guard.backup(&asset_target)?;
                 if let Some(ref sanitized) = sanitized_svg_asset {
                     self.write_bytes_verified(&asset_target, sanitized)?;
                 } else {
@@ -3494,6 +3529,9 @@ impl LibraryWorkspace {
         };
         records.push(rec.clone());
         write_catalog_jsonl_atomic(&catalog_path, &records)?;
+        // Point of no return: a projection/index failure after this line must not
+        // delete the freshly committed originals (Slice 2A).
+        create_guard.commit();
         self.state.project_catalog(&[rec])?;
 
         if let Some(ref col) = input.collection
@@ -3836,15 +3874,20 @@ impl LibraryWorkspace {
         write_catalog_jsonl_atomic(&self.root.join("catalog.jsonl"), records)
     }
 
-    /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
-    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+    /// Writes the content authority (`catalog.jsonl`) without projecting (REQ-DATA-01/03).
+    fn write_catalog_upsert(&self, rec: &CatalogRecord) -> CoreResult<()> {
         let mut records = self.read_catalog_records()?;
         if let Some(pos) = records.iter().position(|r| r.id == rec.id) {
             records[pos] = rec.clone();
         } else {
             records.push(rec.clone());
         }
-        self.write_catalog_records(&records)?;
+        self.write_catalog_records(&records)
+    }
+
+    /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
+    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+        self.write_catalog_upsert(&rec)?;
         self.state.project_catalog(&[rec])?;
         Ok(())
     }
