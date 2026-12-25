@@ -16,6 +16,8 @@
 //! operations never return success; index-only failures are distinguishable from
 //! authority failures; retry after fault resolution loses or duplicates nothing.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
