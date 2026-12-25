@@ -1040,3 +1040,125 @@ fn create_catalog_write_failure_rolls_back_fresh_files_and_retry_is_exact() {
         "exactly one copy"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Backup guard hardening regressions (PR #9 bot review, Slice 2A final round)
+// ---------------------------------------------------------------------------
+
+/// Regression: an update must never delete unrelated pre-existing files that merely
+/// share the backup-file naming prefix. Before the fix, `backup()` unconditionally
+/// removed any existing `.ingest-backup-{file_name}` before linking, destroying
+/// residue that did not belong to the current transaction.
+#[test]
+fn stale_backup_residue_is_never_deleted_by_update_transactions() {
+    let dir = tempdir().expect("tempdir");
+    let url = "https://example.test/sentinel-backup";
+    let (_id, rel) = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        seed_article(&mut ws, url, "本文 v1", "<html>v1</html>")
+    };
+    let item_dir = clip_dir(dir.path(), &rel);
+    let sentinel = item_dir.join(".ingest-backup-article.md");
+    fs::write(&sentinel, b"sentinel-unrelated-bytes").expect("plant sentinel");
+
+    // Successful update transaction.
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let update = article_input(url, "本文 v2", "<html>v2</html>", DuplicatePolicy::Update);
+        ws.ingest_clip(&update, "2026-12-15T09:00:00Z")
+            .expect("update succeeds");
+    }
+    assert_eq!(
+        fs::read(&sentinel).unwrap_or_default(),
+        b"sentinel-unrelated-bytes".to_vec(),
+        "unrelated backup residue must survive a committed transaction byte-exact"
+    );
+
+    // Failed update transaction (read-only root faults the catalog commit after the
+    // payload writes): the rollback must not touch the unrelated file either.
+    let mut readonly = ReadonlyGuard::new();
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        readonly.make_readonly(dir.path());
+        let update = article_input(url, "本文 v3", "<html>v3</html>", DuplicatePolicy::Update);
+        assert!(
+            ws.ingest_clip(&update, "2026-12-15T09:30:00Z").is_err(),
+            "faulted update must surface an error"
+        );
+    }
+    assert_eq!(
+        fs::read(&sentinel).unwrap_or_default(),
+        b"sentinel-unrelated-bytes".to_vec(),
+        "unrelated backup residue must survive a rolled-back transaction byte-exact"
+    );
+}
+
+/// Regression: ingest must validate symlinked workspace paths *before* the backup
+/// guard performs any filesystem IO on them. Before the fix, `backup()` ran first,
+/// so on platforms where hard links follow symlinks the victim inode was aliased
+/// into the workspace and the rollback then destroyed the symlink, permanently
+/// pairing workspace paths with workspace-external content even though the update
+/// reported an error.
+#[test]
+fn update_through_symlinked_payload_errors_without_touching_external_file() {
+    let dir = tempdir().expect("tempdir");
+    // Victim lives outside the workspace root entirely.
+    let external = tempdir().expect("external dir");
+    let victim = external.path().join("victim.txt");
+    fs::write(&victim, b"victim-external-bytes").expect("victim");
+
+    let url = "https://example.test/symlinked";
+    let (_id, rel) = {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        seed_article(&mut ws, url, "本文 v1", "<html>v1</html>")
+    };
+    let item_dir = clip_dir(dir.path(), &rel);
+    let article_target = item_dir.join("article.md");
+    fs::remove_file(&article_target).expect("remove real article");
+    std::os::unix::fs::symlink(&victim, &article_target).expect("plant symlink");
+
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let update = article_input(url, "本文 v2", "<html>v2</html>", DuplicatePolicy::Update);
+        assert!(
+            ws.ingest_clip(&update, "2026-12-15T09:00:00Z").is_err(),
+            "symlinked payload target must be rejected, never updated"
+        );
+    }
+
+    assert_eq!(
+        fs::read(&victim).expect("victim readable"),
+        b"victim-external-bytes".to_vec(),
+        "workspace-external file must remain byte-exact"
+    );
+    let symlink_meta = fs::symlink_metadata(&article_target).expect("article path present");
+    assert!(
+        symlink_meta.file_type().is_symlink(),
+        "the symlink itself must survive the rejected update; it must not be replaced \
+         by a copy or hard link of the external victim bytes"
+    );
+    let backup_residue: Vec<_> = fs::read_dir(&item_dir)
+        .expect("list item dir")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".ingest-backup-")
+        })
+        .collect();
+    assert!(
+        backup_residue.is_empty(),
+        "no backup artifact may be created through a symlinked path: {backup_residue:?}"
+    );
+    let external_names: Vec<String> = fs::read_dir(external.path())
+        .expect("list external")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        external_names,
+        vec!["victim.txt".to_string()],
+        "no backup or residue may appear in the external directory"
+    );
+}
