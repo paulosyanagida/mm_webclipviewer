@@ -119,7 +119,36 @@ export function App({ backend }: AppProps) {
     [actions],
   );
 
-  // Global keyboard shortcuts (REQ-KBD-01, REQ-KBD-02, REQ-MGMT-03/04)
+  const keydownContextRef = useRef({
+    actions,
+    activeItem,
+    focusSearch,
+    viewport,
+    paletteOpen: state.paletteOpen,
+    settingsOpen: state.settingsOpen,
+    importDialogOpen: state.importDialogOpen,
+    patchDialogOpen: state.patchDialogOpen,
+    purgeDialogItems: state.purgeDialogItems,
+    navDrawerOpen: state.navDrawerOpen,
+    checkedCount: state.checkedIds.length,
+  });
+  keydownContextRef.current = {
+    actions,
+    activeItem,
+    focusSearch,
+    viewport,
+    paletteOpen: state.paletteOpen,
+    settingsOpen: state.settingsOpen,
+    importDialogOpen: state.importDialogOpen,
+    patchDialogOpen: state.patchDialogOpen,
+    purgeDialogItems: state.purgeDialogItems,
+    navDrawerOpen: state.navDrawerOpen,
+    checkedCount: state.checkedIds.length,
+  };
+
+  // Global keyboard shortcuts (REQ-KBD-01, REQ-KBD-02, REQ-MGMT-03/04).
+  // Bound once and backed by `keydownContextRef` so shortcuts pressed immediately after a
+  // list/item render commit never read a stale `activeItem` before passive effects flush.
   useEffect(() => {
     const clearGChord = () => {
       gChordArmedRef.current = false;
@@ -130,76 +159,77 @@ export function App({ backend }: AppProps) {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      const ctx = keydownContextRef.current;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         clearGChord();
-        actions.setPaletteOpen(!state.paletteOpen);
+        ctx.actions.setPaletteOpen(!ctx.paletteOpen);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         clearGChord();
-        actions.setSettingsOpen(!state.settingsOpen);
+        ctx.actions.setSettingsOpen(!ctx.settingsOpen);
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key === '\\') {
         e.preventDefault();
         clearGChord();
-        if (viewport === 'wide') actions.cycleLeftStage();
-        else actions.toggleNavDrawer();
+        if (ctx.viewport === 'wide') ctx.actions.cycleLeftStage();
+        else ctx.actions.toggleNavDrawer();
         return;
       }
       if (e.altKey && !e.metaKey && !e.ctrlKey && !isEditableElement(e.target)) {
         if (e.key === 'ArrowLeft') {
           e.preventDefault();
-          actions.selectRelative(-1);
+          ctx.actions.selectRelative(-1);
           return;
         }
         if (e.key === 'ArrowRight') {
           e.preventDefault();
-          actions.selectRelative(1);
+          ctx.actions.selectRelative(1);
           return;
         }
       }
       if (e.key === 'Escape') {
         clearGChord();
-        if (state.purgeDialogItems) {
-          actions.cancelPurge();
+        if (ctx.purgeDialogItems) {
+          ctx.actions.cancelPurge();
           return;
         }
-        if (state.importDialogOpen) {
-          actions.setImportDialogOpen(false);
+        if (ctx.importDialogOpen) {
+          ctx.actions.setImportDialogOpen(false);
           setDroppedFile(null);
           return;
         }
-        if (state.settingsOpen) {
-          actions.setSettingsOpen(false);
+        if (ctx.settingsOpen) {
+          ctx.actions.setSettingsOpen(false);
           return;
         }
-        if (state.patchDialogOpen) {
-          actions.setPatchDialogOpen(false);
+        if (ctx.patchDialogOpen) {
+          ctx.actions.setPatchDialogOpen(false);
           return;
         }
-        if (state.paletteOpen) {
-          actions.setPaletteOpen(false);
+        if (ctx.paletteOpen) {
+          ctx.actions.setPaletteOpen(false);
           return;
         }
-        if (state.navDrawerOpen) {
-          actions.setNavDrawerOpen(false);
+        if (ctx.navDrawerOpen) {
+          ctx.actions.setNavDrawerOpen(false);
           return;
         }
-        if (state.checkedIds.length > 0) {
-          actions.clearChecked();
+        if (ctx.checkedCount > 0) {
+          ctx.actions.clearChecked();
           return;
         }
       }
 
       if (
-        state.paletteOpen ||
-        state.settingsOpen ||
-        state.importDialogOpen ||
-        state.patchDialogOpen ||
-        state.purgeDialogItems !== null ||
+        ctx.paletteOpen ||
+        ctx.settingsOpen ||
+        ctx.importDialogOpen ||
+        ctx.patchDialogOpen ||
+        ctx.purgeDialogItems !== null ||
         isEditableElement(e.target) ||
         e.metaKey ||
         e.ctrlKey ||
@@ -215,27 +245,27 @@ export function App({ backend }: AppProps) {
         const k = e.key.toLowerCase();
         if (k === 'a') {
           e.preventDefault();
-          actions.setNav('all');
+          ctx.actions.setNav('all');
           return;
         }
         if (k === 'u') {
           e.preventDefault();
-          actions.setNav('unread');
+          ctx.actions.setNav('unread');
           return;
         }
         if (k === 'n') {
           e.preventDefault();
-          actions.setNav('noted');
+          ctx.actions.setNav('noted');
           return;
         }
         if (k === 's') {
           e.preventDefault();
-          actions.setNav('fav');
+          ctx.actions.setNav('fav');
           return;
         }
         if (k === 't') {
           e.preventDefault();
-          actions.setNav('trash');
+          ctx.actions.setNav('trash');
           return;
         }
       }
@@ -251,47 +281,48 @@ export function App({ backend }: AppProps) {
         return;
       }
 
-      const isHtmlCapable = activeItem?.format === 'html' || activeItem?.format === 'bundle';
+      const currentItem = ctx.activeItem;
+      const isHtmlCapable = currentItem?.format === 'html' || currentItem?.format === 'bundle';
 
       if (e.key === '?') {
         e.preventDefault();
-        actions.setPaletteOpen(true);
+        ctx.actions.setPaletteOpen(true);
       } else if (e.key === '/') {
         e.preventDefault();
-        focusSearch();
+        ctx.focusSearch();
       } else if (e.key === 'j') {
         e.preventDefault();
-        actions.selectRelative(1);
+        ctx.actions.selectRelative(1);
       } else if (e.key === 'k') {
         e.preventDefault();
-        actions.selectRelative(-1);
+        ctx.actions.selectRelative(-1);
       } else if (e.key === '1' && isHtmlCapable) {
         e.preventDefault();
-        actions.setDocViewMode('md');
+        ctx.actions.setDocViewMode('md');
       } else if (e.key === '2' && isHtmlCapable) {
         e.preventDefault();
-        actions.setDocViewMode('html');
+        ctx.actions.setDocViewMode('html');
       } else if (e.key === '3' && isHtmlCapable) {
         e.preventDefault();
-        actions.setDocViewMode('split');
-      } else if (e.key === 'e' && activeItem) {
+        ctx.actions.setDocViewMode('split');
+      } else if (e.key === 'e' && currentItem) {
         e.preventDefault();
-        void actions.toggleRead(activeItem.id);
-      } else if (e.key === 'f' && activeItem) {
+        void ctx.actions.toggleRead(currentItem.id);
+      } else if (e.key === 'f' && currentItem) {
         e.preventDefault();
-        void actions.toggleFav(activeItem.id);
-      } else if (e.key === 't' && activeItem) {
+        void ctx.actions.toggleFav(currentItem.id);
+      } else if (e.key === 't' && currentItem) {
         e.preventDefault();
-        actions.openInfoTagFocus();
-      } else if (e.key === 'm' && activeItem) {
+        ctx.actions.openInfoTagFocus();
+      } else if (e.key === 'm' && currentItem) {
         e.preventDefault();
-        actions.toggleInspectorTab('note');
-      } else if (e.key === '#' && activeItem && !activeItem.trashedAt) {
+        ctx.actions.toggleInspectorTab('note');
+      } else if (e.key === '#' && currentItem && !currentItem.trashedAt) {
         e.preventDefault();
-        void actions.trashItems([activeItem.id]);
+        void ctx.actions.trashItems([currentItem.id]);
       } else if (e.key === 'z' || e.key === 'Z') {
         e.preventDefault();
-        void actions.undo();
+        void ctx.actions.undo();
       }
     };
 
@@ -300,19 +331,7 @@ export function App({ backend }: AppProps) {
       window.removeEventListener('keydown', onKeyDown);
       clearGChord();
     };
-  }, [
-    actions,
-    activeItem,
-    focusSearch,
-    state.checkedIds.length,
-    state.importDialogOpen,
-    state.navDrawerOpen,
-    state.paletteOpen,
-    state.patchDialogOpen,
-    state.purgeDialogItems,
-    state.settingsOpen,
-    viewport,
-  ]);
+  }, []);
 
   const isWide = viewport === 'wide';
   const isNarrow = viewport === 'narrow';
