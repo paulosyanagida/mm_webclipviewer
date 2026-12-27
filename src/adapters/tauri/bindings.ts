@@ -1,4 +1,4 @@
-import { type InvokeArgs, type InvokeOptions, invoke } from '@tauri-apps/api/core';
+import { Channel, type InvokeArgs, type InvokeOptions, invoke } from '@tauri-apps/api/core';
 import {
   type AppSettings,
   type BackupResult,
@@ -155,6 +155,45 @@ function assertNavCounts(val: unknown): NavCounts {
     throw new Error('[IPC-CONTRACT] Malformed NavCounts payload');
   }
   return val as NavCounts;
+}
+
+function idBatch(value: unknown, limit: number): readonly string[] {
+  const ids = assertArray<unknown>(value, 'query_item_ids');
+  if (
+    ids.length > Math.min(limit, MAX_LIST_PAGE_SIZE) ||
+    !ids.every((id): id is string => typeof id === 'string' && id.length > 0) ||
+    new Set(ids).size !== ids.length
+  )
+    throw new Error('[IPC-CONTRACT] Malformed query_item_ids');
+  return ids;
+}
+
+async function streamItemIds(invoker: IpcInvokeFn, query: ListQuery, limit: number) {
+  const ids = new Set<string>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const channel = new Channel<unknown>();
+  const complete = new Promise<void>((resolve, reject) => {
+    channel.onmessage = (value) => {
+      try {
+        const batch = idBatch(value, limit - ids.size);
+        if (!batch.length) return resolve();
+        for (const id of batch) {
+          if (ids.has(id)) throw new Error('[IPC-CONTRACT] Duplicate selection ID');
+          ids.add(id);
+        }
+      } catch (error) {
+        reject(error);
+      }
+    };
+    timer = setTimeout(() => reject(new Error('[IPC-CONTRACT] Incomplete ID stream')), 60000);
+  });
+  try {
+    await Promise.all([complete, invoker('stream_item_ids', { query, channel })]);
+    return [...ids];
+  } finally {
+    clearTimeout(timer);
+    channel.onmessage = () => {};
+  }
 }
 
 function isLinkRef(value: unknown): value is ItemLinkRef {
@@ -350,17 +389,9 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       return assertListPage(await invoker<unknown>('query_items_page', { query: boundedQuery }));
     },
     async queryItemIds(query) {
-      const ids = assertArray<unknown>(
-        await invoker('query_item_ids', { query }),
-        'query_item_ids',
-      );
-      if (
-        ids.length > Math.min(query.limit ?? DEFAULT_LIST_PAGE_SIZE, MAX_LIST_PAGE_SIZE) ||
-        !ids.every((id): id is string => typeof id === 'string' && id.length > 0) ||
-        new Set(ids).size !== ids.length
-      )
-        throw new Error('[IPC-CONTRACT] Malformed query_item_ids');
-      return ids;
+      const limit = query.limit ?? DEFAULT_LIST_PAGE_SIZE;
+      if (limit > MAX_LIST_PAGE_SIZE) return streamItemIds(invoker, query, limit);
+      return idBatch(await invoker('query_item_ids', { query }), limit);
     },
     async findItemPositionsInQuery(query, ids) {
       const positions = assertArray<unknown>(

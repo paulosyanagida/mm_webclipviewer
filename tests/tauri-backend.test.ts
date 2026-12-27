@@ -1,9 +1,33 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { IpcInvokeFn } from '../src/adapters/tauri/bindings';
 import { TauriBackend } from '../src/adapters/tauri/tauriBackend';
 import type { ListQuery, Marker } from '../src/core/types/clip';
 
 describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validation', () => {
+  it('receives one selection in ordered, bounded IPC messages even after the invoke resolves', async () => {
+    const query: ListQuery = { nav: 'all', search: 'body', sort: 'saved-desc', limit: 201 };
+    const ids = Array.from({ length: 201 }, (_, i) => `item-${i}`);
+    vi.stubGlobal('__TAURI_INTERNALS__', { transformCallback: () => 1 });
+    try {
+      let batches = [ids.slice(0, 200), ids.slice(200), []];
+      const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown) => {
+        expect(cmd).toBe('stream_item_ids');
+        const { channel } = args as { channel: { onmessage: (batch: string[]) => void } };
+        setTimeout(() => {
+          for (const batch of batches) channel.onmessage(batch);
+        }, 0);
+        return undefined as T;
+      };
+      const backend = new TauriBackend({ invoker, strictIpc: true });
+      expect(await backend.queryItemIds(query)).toEqual(ids);
+      batches = [ids, []];
+      await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+      batches = [['x'], ['x'], []];
+      await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
   it('validates paged selection metadata, positions and link candidates (REQ-LIST-05, REQ-INSP-05)', async () => {
     const query: ListQuery = { nav: 'all', sort: 'title-asc', search: '', offset: 50, limit: 1 };
     const ids = ['x'];

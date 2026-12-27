@@ -30,6 +30,7 @@ export interface BackendPort {
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
   queryItemsPage(query: ListQuery): Promise<ListPage>;
+  /** Evaluate one ordered selection range; desktop streams at most 200 IDs per message. */
   queryItemIds(query: ListQuery): Promise<readonly string[]>;
   /** Absolute positions in the full result, aligned with ids; null means outside the query. */
   findItemPositionsInQuery(

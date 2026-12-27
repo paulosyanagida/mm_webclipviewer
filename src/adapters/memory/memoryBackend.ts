@@ -38,7 +38,6 @@ import {
   type ListPage,
   type ListQuery,
   MARKER_COLORS,
-  MAX_LIST_PAGE_SIZE,
   type Marker,
   type MarkerColor,
   type NavCounts,
@@ -335,7 +334,7 @@ export class MemoryBackend implements BackendPort {
 
   async queryItemIds(query: ListQuery) {
     const offset = query.offset ?? 0;
-    const limit = Math.min(query.limit ?? DEFAULT_LIST_PAGE_SIZE, MAX_LIST_PAGE_SIZE);
+    const limit = query.limit ?? DEFAULT_LIST_PAGE_SIZE;
     return this.matchingEntries(query)
       .slice(offset, offset + limit)
       .map((e) => e.item.id);

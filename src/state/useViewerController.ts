@@ -343,6 +343,22 @@ export interface ViewerActions {
   readonly retryDetail: () => Promise<void>;
 }
 
+async function selectionPositions(
+  backend: BackendPort,
+  query: ListQuery,
+  ids: readonly string[],
+  total: number,
+) {
+  if (!ids.length) return [];
+  if (ids.length <= MAX_LIST_PAGE_SIZE) return backend.findItemPositionsInQuery(query, ids);
+  // Evaluate a large selection once, rather than rescanning all bodies per batch.
+  const ordered = await backend.queryItemIds({ ...query, offset: 0, limit: total });
+  const positions = new Map(ordered.map((id, i) => [id, i]));
+  if (ordered.length !== total || positions.size !== total)
+    throw new Error('選択範囲が変わりました');
+  return ids.map((id) => positions.get(id) ?? null);
+}
+
 async function selectionBatches<T>(
   ids: readonly string[],
   fetch: (batch: readonly string[]) => Promise<readonly T[]>,
@@ -726,8 +742,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
         const present = new Set([...nextMap.values()].map((row) => row.item.id));
         if (firstPage.totalCount > nextMap.size) {
           const missing = checkedRef.current.filter((id) => !present.has(id));
-          const positions = await selectionBatches(missing, (ids) =>
-            backend.findItemPositionsInQuery(buildListQuery(0), ids),
+          const positions = await selectionPositions(
+            backend,
+            buildListQuery(0),
+            missing,
+            firstPage.totalCount,
           );
           if (requestSeqRef.current !== seq) return undefined;
           missing.forEach((id, i) => {
@@ -1551,15 +1570,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
           start = Math.min(from, to);
           end = Math.max(from, to);
         }
-        const ids = new Set<string>();
-        for (let offset = start; offset <= end; offset += MAX_LIST_PAGE_SIZE) {
-          const limit = Math.min(MAX_LIST_PAGE_SIZE, end - offset + 1);
-          const batch = await backend.queryItemIds(buildListQuery(offset, limit));
-          if (!current()) return;
-          if (batch.length !== limit) throw new Error('選択範囲が変わりました');
-          for (const id of batch) ids.add(id);
-        }
-        if (ids.size !== end - start + 1 || endpoints?.some((id) => !ids.has(id)))
+        const limit = end - start + 1;
+        const range = await backend.queryItemIds(buildListQuery(start, limit));
+        if (!current()) return;
+        const ids = new Set(range);
+        if (range.length !== limit || ids.size !== limit || endpoints?.some((id) => !ids.has(id)))
           throw new Error('選択範囲が変わりました');
         setCheckedIds((prev) => (endpoints ? [...new Set([...prev, ...ids])] : [...ids]));
         lastCheckedIdRef.current = endpoints?.[1] ?? null;
@@ -1607,8 +1622,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
       const generation = requestSeqRef.current;
       const seq = checkSeqRef.current;
       if (order === 'list') {
-        const positions = await selectionBatches(ids, (batch) =>
-          backend.findItemPositionsInQuery(buildListQuery(0), batch),
+        const positions = await selectionPositions(
+          backend,
+          buildListQuery(0),
+          ids,
+          totalCountRef.current,
         );
         const ordered = ids.map((id, i) => {
           const index = positions[i];

@@ -133,6 +133,32 @@ pub fn query_item_ids(
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub fn stream_item_ids(
+    state: State<'_, WorkspaceState>,
+    mut query: ListQuery,
+    channel: tauri::ipc::Channel<Vec<String>>,
+) -> Result<(), String> {
+    query.limit.get_or_insert(DEFAULT_IPC_PAGE_LIMIT);
+    let ids = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        ws.query_item_ids(&query, &today_iso_date())
+            .map_err(|e| e.to_string())?
+    };
+    send_id_batches(&ids, &channel)
+}
+
+fn send_id_batches(
+    ids: &[String],
+    channel: &tauri::ipc::Channel<Vec<String>>,
+) -> Result<(), String> {
+    for batch in ids.chunks(MAX_IPC_PAGE_LIMIT) {
+        channel.send(batch.to_vec()).map_err(|e| e.to_string())?;
+    }
+    // Ordered end marker: the invoke response may arrive before the last batch.
+    channel.send(Vec::new()).map_err(|e| e.to_string())
+}
+
 fn validate_batch(ids: &[String]) -> Result<(), String> {
     if ids.len() > MAX_IPC_PAGE_LIMIT {
         return Err("Selection batch exceeds IPC limit".into());
@@ -893,6 +919,22 @@ mod tests {
         .deserialize()
         .expect("link refs");
         assert_eq!(links[0].id, ids[125]);
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = batches.clone();
+        let channel = tauri::ipc::Channel::new(move |message| {
+            sink.lock()
+                .expect("sink")
+                .push(message.deserialize::<Vec<String>>().expect("ids"));
+            Ok(())
+        });
+        let ordered: Vec<_> = (0..601).map(|i| format!("item-{i}")).collect();
+        super::send_id_batches(&ordered, &channel).expect("send");
+        let batches = batches.lock().expect("batches");
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [200, 200, 200, 1, 0]
+        );
+        assert_eq!(batches.concat(), ordered);
         assert!(capped_page.has_more);
 
         // 3. Tail page sets has_more = false

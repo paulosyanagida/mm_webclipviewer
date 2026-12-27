@@ -64,6 +64,7 @@ pub fn run() {
             commands::get_nav_counts,
             commands::query_items_page,
             commands::query_item_ids,
+            commands::stream_item_ids,
             commands::find_item_positions_in_query,
             commands::get_items_by_ids,
             commands::search_link_candidates,

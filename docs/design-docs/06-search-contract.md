@@ -99,5 +99,5 @@ Single-HTML（TypeScript 検索）と Desktop（Rust / SQLite FTS5 検索）の�
 ### 一覧キャッシュと操作対象の分離（REQ-LIST-05 / REQ-KBD-02 / REQ-MGMT-02 / REQ-INGEST-02 / REQ-INSP-05）
 
 - 全選択・Shift 範囲選択は一覧と同じ検索条件・順序の `queryItemIds` から ID を取得する。`findItemPositionsInQuery` はページ指定を無視し、各 ID の絶対位置（対象外は `null`）を入力順で返す。一覧更新後も条件に合うチェックだけを保持し、取り込み対象は該当行の取得後に選択する。
-- Undo 用の変更前情報と完全削除の確認には `getItemsByIds` を使い、本文・原文 HTML を含まないメタデータを入力順に取得する。これらの ID・位置・メタデータ取得は IPC 1 回につき最大 200 件。全対象が確定するまで一括変更しない。
+- Undo 用の変更前情報と完全削除の確認には `getItemsByIds` を使い、本文・原文 HTML を含まないメタデータを入力順に取得する。これらの ID・位置・メタデータ取得は IPC 1 メッセージにつき最大 200 件。200 件を超える範囲も検索評価は 1 回とし、Desktop は `stream_item_ids` で ID 列を分割送信する。全対象が確定するまで一括変更しない。
 - `searchLinkCandidates` は一覧の絞り込み・ページとは独立に、タイトルとホストを正規化して部分一致で検索する。自分自身・ゴミ箱・リンク済みの送信先を除き、保存日降順で最大 10 件を返す。

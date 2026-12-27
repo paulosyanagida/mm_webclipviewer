@@ -136,6 +136,20 @@ describe('REQ-LIST-05: selection across sparse pages', () => {
     expect((await base.getItem(b))?.trashedAt).toBeTruthy();
     expect((await base.getItem(a))?.trashedAt).toBeFalsy();
   });
+  it('evaluates a broad free-text query once for select-all and once for revalidation', async () => {
+    const { result, base } = await setup(601);
+    act(() => result.current.actions.commitSearch('Body text'));
+    await waitFor(() => expect(result.current.state.entries[0]?.matchReason).toBeTruthy());
+    const query = vi.spyOn(base, 'queryItemIds');
+    const positions = vi.spyOn(base, 'findItemPositionsInQuery');
+    await act(() => result.current.actions.selectAllChecked());
+    expect(result.current.state.checkedIds).toHaveLength(601);
+    expect(query).toHaveBeenCalledTimes(1);
+    query.mockClear();
+    await act(() => result.current.actions.bulkAddTag('bulk'));
+    expect(result.current.state.checkedIds).toHaveLength(601);
+    expect(query.mock.calls.length + positions.mock.calls.length).toBe(1);
+  });
   it('checks all results and prepares a complete purge dialog (REQ-MGMT-02)', async () => {
     const { result, base } = await setup(221);
     const ids = buildSnapshot(221).items.map((i) => i.id);
