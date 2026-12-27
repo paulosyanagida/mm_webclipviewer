@@ -532,7 +532,7 @@ export function SettingsDialog({
                   <span className="vw-settings-label">バックアップ書き出し（REQ-NFR-02）</span>
                   <p className="vw-settings-desc">
                     {capabilities?.runtime === 'tauri'
-                      ? 'SQLite VACUUM INTO で整合性のある state.db バックアップをワークスペースの backups/ に作成します。'
+                      ? 'SQLite VACUUM INTO で整合性のある state.db の時点複製をワークスペースの backups/ に作成します。これは DB 単体のスナップショットであり完全バックアップではありません。完全復元には catalog.jsonl・clips/・notes/・quotes/ を併せて保存してください。'
                       : '現在の全クリップ・引用・メモ・リンクを含む JSON スナップショットを書き出します。'}
                   </p>
                   <div className="vw-settings-inline">

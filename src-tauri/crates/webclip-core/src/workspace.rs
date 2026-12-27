@@ -392,8 +392,13 @@ impl LibraryWorkspace {
             note_file_reads: std::cell::Cell::new(0),
             session_opened_at: SystemTime::now(),
         };
-        let has_active_items = workspace.state.get_nav_counts()?.all > 0;
-        let rebuild_missing_index = has_active_items && workspace.index.document_count()? == 0;
+        // The rebuild gate must key on *any* non-purged content, trashed rows included:
+        // the index mirrors trashed items too (Slice 2B), so a trash-only workspace
+        // otherwise reopened with a missing index.db would silently lose trash-nav
+        // free-text search (Devin review 5055882746).
+        let counts = workspace.state.get_nav_counts()?;
+        let rebuild_missing_index =
+            (counts.all > 0 || counts.trash > 0) && workspace.index.document_count()? == 0;
         workspace.clean_ingest_staging_dir()?;
         workspace.recover_link_only_annotation_migrations()?;
         if rebuild_missing_index {
@@ -527,16 +532,46 @@ impl LibraryWorkspace {
     /// companion Markdown notes, and marker state (REQ-DATA-05/06).
     pub fn rebuild_index(&mut self) -> CoreResult<u64> {
         self.index.clear_all()?;
-        let rows = self.state.load_active_rows(None)?;
+        // Trashed rows must be indexed too: the incremental write path never removes a
+        // document when an item is trashed (only permanent deletion does), so the live
+        // index always contains trashed items — that is what makes trash-nav free-text
+        // search possible at all, matching the retrospective full-scan behavior. A
+        // rebuild that skips them silently diverges from the live index contents and
+        // breaks trash search after every restore/rebuild (Slice 2B red evidence).
+        // Normal search stays unaffected because `load_active_rows` filters trashed
+        // rows regardless of index candidacy (search-contract §5).
+        let mut rows = self.state.load_active_rows(None)?;
+        rows.extend(self.state.load_trashed_rows()?);
         let mut docs = Vec::with_capacity(rows.len());
         for row in rows {
-            let note = self.get_note(&row.item.id)?;
-            let actual_has_note = !note.trim().is_empty();
-            if actual_has_note != row.has_note {
-                self.state
-                    .set_item_has_note(&row.item.id, actual_has_note)?;
-            }
-            if let Some(doc) = self.build_index_document(&row.item.id)? {
+            // The note is read exactly once per item here and handed to
+            // `build_index_document_with_note` (the single-shot callers use
+            // `build_index_document`, which performs the read itself).
+            let note = match self.get_note(&row.item.id) {
+                Ok(note) => {
+                    let actual_has_note = !note.trim().is_empty();
+                    if actual_has_note != row.has_note {
+                        self.state
+                            .set_item_has_note(&row.item.id, actual_has_note)?;
+                    }
+                    note
+                }
+                Err(CoreError::Io(err)) => {
+                    // One unreadable `_note.md` (permissions, transient IO) must not
+                    // make the whole workspace unopenable (Devin review 5055856954):
+                    // degrade only this item's note in the derivative index and keep
+                    // rebuilding everything else. state.db `has_note` is NEVER
+                    // overwritten here — unreadable is not absent, and the flag must
+                    // survive so a later successful rebuild re-indexes the note.
+                    eprintln!(
+                        "webclip-core: rebuild_index: note unreadable for item {} ({err}); indexing without note",
+                        row.item.id
+                    );
+                    String::new()
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(doc) = self.build_index_document_with_note(&row.item.id, note)? {
                 docs.push(doc);
             }
         }
@@ -4044,7 +4079,22 @@ impl LibraryWorkspace {
     }
 
     fn build_index_document(&self, item_id: &str) -> CoreResult<Option<IndexDocument>> {
-        let Some(item) = self.state.get_item(item_id)? else {
+        let note = self.get_note(item_id)?;
+        self.build_index_document_with_note(item_id, note)
+    }
+
+    fn build_index_document_with_note(
+        &self,
+        item_id: &str,
+        note: String,
+    ) -> CoreResult<Option<IndexDocument>> {
+        // The index mirrors every non-purged item, trashed ones included (Slice 2B):
+        // trashing never removes the document on the incremental path, so building
+        // documents for trashed items keeps rebuild output identical to the live
+        // index — and trash-nav free-text search working. Only permanent deletion
+        // drops documents. Normal search never leaks them because candidate rows are
+        // filtered by `trashed_at` in state regardless of index hits.
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(None);
         };
         let markers = self.state.get_markers(item_id)?;
@@ -4056,7 +4106,6 @@ impl LibraryWorkspace {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let note = self.get_note(item_id)?;
         let body = self.read_item_body(&item).unwrap_or_default();
         Ok(Some(IndexDocument {
             item_id: item.id,
@@ -4083,7 +4132,11 @@ impl LibraryWorkspace {
             return Ok(String::new());
         }
         let candidate = self.safe_join(&item.path)?.join("article.md");
-        if candidate.exists() {
+        // Same boundary rule as `get_note` / legacy image cover completion (Devin
+        // review 5055882836): a symlinked `article.md` — or one under a symlinked
+        // parent — must never have its workspace-external target read into memory,
+        // returned as the item body, or indexed into search.
+        if self.is_safe_workspace_regular_file(&candidate) {
             return Ok(fs::read_to_string(candidate)?);
         }
         Ok(String::new())
