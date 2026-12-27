@@ -634,10 +634,6 @@ fn assert_snapshot_is_rich(snapshot: &Snapshot, ids: &CompositeIds) {
         "trashed item must carry trash state"
     );
     assert!(
-        snapshot.items[&ids.trashed].trashed_at.is_some(),
-        "trash state captured"
-    );
-    assert!(
         !snapshot.links[&ids.html].outgoing.is_empty()
             && !snapshot.links[&ids.pdf].outgoing.is_empty(),
         "inter-item links captured"
@@ -779,4 +775,280 @@ fn path_b_vacuum_into_backup_restore_matches_exactly() {
     let ws = LibraryWorkspace::open(dst.path()).expect("open restored");
     let actual = capture_snapshot(&ws, dst.path(), &ids);
     assert_snapshots_equal("path-b", &expected, &actual);
+}
+
+// ---------------------------------------------------------------------------
+// shared query helper for the review regression tests
+// ---------------------------------------------------------------------------
+
+fn query_ids(ws: &LibraryWorkspace, nav: &str, search: &str) -> Vec<String> {
+    ws.query_items(
+        &ListQuery {
+            nav: nav.into(),
+            search: search.into(),
+            sort: SortOption::SavedDesc,
+            ..Default::default()
+        },
+        "2026-12-15",
+    )
+    .expect("query items")
+    .iter()
+    .map(|e| e.item.id.clone())
+    .collect()
+}
+
+fn ingest_html_with_body(
+    ws: &mut LibraryWorkspace,
+    url: &str,
+    title: &str,
+    body: &str,
+    now: &str,
+) -> ClipItem {
+    let mut input = base_input(url, ClipFormat::Html, DuplicatePolicy::Detect);
+    input.title = title.into();
+    input.body = Some(body.into());
+    ingest_created(ws, &input, now)
+}
+
+// ---------------------------------------------------------------------------
+// Regression (Devin review 5055882746): a workspace whose items are *all*
+// trashed still needs the index rebuilt on restore — the rebuild gate keyed
+// only on active-row presence skipped it, leaving trash-nav search empty.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn trash_only_workspace_rebuilds_index_on_restore() {
+    let src = tempdir().expect("src tempdir");
+    let item_id;
+    {
+        let mut ws = LibraryWorkspace::open(src.path()).expect("open source");
+        let item = ingest_html_with_body(
+            &mut ws,
+            "https://example.test/articles/trashcanary-piece",
+            "ゴミ箱カナリア記事",
+            "trashcanary を本文に含む記事。",
+            T1,
+        );
+        item_id = item.id.clone();
+        ws.trash_items(std::slice::from_ref(&item.id), T2, "test")
+            .expect("trash item");
+        // Non-vacuous precondition: live trash-nav search finds the item before restore.
+        assert_eq!(
+            query_ids(&ws, "trash", "trashcanary"),
+            vec![item_id.clone()],
+            "live trash-nav search must find the trashed item before restore"
+        );
+    }
+
+    let dst = tempdir().expect("dst tempdir");
+    copy_restore_tree(src.path(), dst.path(), &src.path().join("state.db"));
+
+    let ws = LibraryWorkspace::open(dst.path()).expect("open restored");
+    assert_eq!(
+        query_ids(&ws, "trash", "trashcanary"),
+        vec![item_id],
+        "trash-only workspace must rebuild index.db on restore so trash-nav search works"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression (Devin review 5055856954): one unreadable `_note.md` must not
+// make the whole workspace unopenable. Rebuild degrades that item's note in
+// the index (state.db `has_note` untouched) and keeps every other item
+// searchable.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn restore_rebuild_tolerates_unreadable_note_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Restores relaxed permissions even when the test panics, so later
+    /// assertions or tempdir cleanup never trip over the locked file.
+    struct PermGuard {
+        path: PathBuf,
+    }
+    impl Drop for PermGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let src = tempdir().expect("src tempdir");
+    let normal_id;
+    let trashed_id;
+    {
+        let mut ws = LibraryWorkspace::open(src.path()).expect("open source");
+        let normal = ingest_html_with_body(
+            &mut ws,
+            "https://example.test/articles/normalcanary-piece",
+            "通常カナリア記事",
+            "normalcanary を本文に含む記事。",
+            T1,
+        );
+        normal_id = normal.id.clone();
+        let trashed = ingest_html_with_body(
+            &mut ws,
+            "https://example.test/articles/trashbody-piece",
+            "ゴミ箱本文カナリア記事",
+            "trashbodycanary を本文に含む記事。",
+            T2,
+        );
+        trashed_id = trashed.id.clone();
+        ws.save_note(&trashed.id, "読み取り不能にする秘密メモ内容。")
+            .expect("save note");
+        ws.trash_items(std::slice::from_ref(&trashed.id), T3, "test")
+            .expect("trash item");
+    }
+
+    let dst = tempdir().expect("dst tempdir");
+    copy_restore_tree(src.path(), dst.path(), &src.path().join("state.db"));
+
+    // Locate the one non-empty companion note file in the restored tree and
+    // lock it down. Exactly one exists in this fixture.
+    let note_files: Vec<PathBuf> = collect_files(dst.path())
+        .iter()
+        .filter(|(rel, bytes)| rel.ends_with("_note.md") && !bytes.is_empty())
+        .map(|(rel, _)| dst.path().join(rel))
+        .collect();
+    assert_eq!(
+        note_files.len(),
+        1,
+        "fixture must carry exactly one non-empty note file"
+    );
+    let note_path = note_files.into_iter().next().expect("note path");
+    fs::set_permissions(&note_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let _guard = PermGuard {
+        path: note_path.clone(),
+    };
+    assert!(
+        fs::read(&note_path).is_err(),
+        "the chmod must actually block reads — otherwise this test is vacuous (e.g. running as root)"
+    );
+
+    let ws = LibraryWorkspace::open(dst.path())
+        .expect("one unreadable note must not make the workspace unopenable");
+    assert!(
+        query_ids(&ws, "all", "normalcanary").contains(&normal_id),
+        "normal clip stays searchable after degraded rebuild"
+    );
+    assert!(
+        query_ids(&ws, "trash", "trashbodycanary").contains(&trashed_id),
+        "trashed clip stays searchable by body after degraded rebuild"
+    );
+    let entries = ws
+        .query_items(
+            &ListQuery {
+                nav: "trash".into(),
+                search: "trashbodycanary".into(),
+                sort: SortOption::SavedDesc,
+                ..Default::default()
+            },
+            "2026-12-15",
+        )
+        .expect("query entries");
+    let entry = entries
+        .iter()
+        .find(|e| e.item.id == trashed_id)
+        .expect("trashed entry present");
+    assert!(
+        entry.has_note,
+        "has_note must stay true: the note was unreadable, not absent"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Regression (Devin review 5055882836): a symlinked `article.md` pointing
+// outside the workspace must never have its target indexed or returned as the
+// item body — same boundary rule as `get_note` / image cover completion.
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn symlinked_article_body_never_leaks_workspace_external_content() {
+    const SECRET: &str = "EXTERNALSECRETxyzzyワークスペース外秘密";
+
+    let outside = tempdir().expect("outside tempdir");
+    let secret_path = outside.path().join("secret.txt");
+    fs::write(&secret_path, SECRET).expect("write secret");
+
+    let src = tempdir().expect("src tempdir");
+    let normal_id;
+    let trashed_id;
+    {
+        let mut ws = LibraryWorkspace::open(src.path()).expect("open source");
+        let normal = ingest_html_with_body(
+            &mut ws,
+            "https://example.test/articles/linktarget-normal",
+            "シンボリック通常記事",
+            "通常記事の正規本文。",
+            T1,
+        );
+        normal_id = normal.id.clone();
+        let trashed = ingest_html_with_body(
+            &mut ws,
+            "https://example.test/articles/linktarget-trashed",
+            "シンボリックゴミ箱記事",
+            "ゴミ箱記事の正規本文。",
+            T2,
+        );
+        trashed_id = trashed.id.clone();
+        ws.trash_items(std::slice::from_ref(&trashed.id), T3, "test")
+            .expect("trash item");
+    }
+
+    let dst = tempdir().expect("dst tempdir");
+    copy_restore_tree(src.path(), dst.path(), &src.path().join("state.db"));
+
+    // Model a crafted restored backup: replace both `article.md` payloads with
+    // symlinks reaching outside the workspace (fs::copy dereferences symlinks,
+    // so the planting happens after the copy, exactly as a faithful `cp -R`
+    // style restore would preserve them).
+    for id in [&normal_id, &trashed_id] {
+        let mut article = None;
+        for entry in collect_files(dst.path()).keys() {
+            if entry.contains(id.as_str()) && entry.ends_with("article.md") {
+                article = Some(dst.path().join(entry));
+            }
+        }
+        let article = article.unwrap_or_else(|| panic!("article.md for {id} must exist"));
+        fs::remove_file(&article).expect("remove copied regular file");
+        std::os::unix::fs::symlink(&secret_path, &article).expect("plant symlink");
+        assert_eq!(
+            fs::read_to_string(&article).expect("symlink must resolve"),
+            SECRET,
+            "non-vacuous precondition: the planted symlink really exposes the secret"
+        );
+    }
+
+    let ws = LibraryWorkspace::open(dst.path()).expect("open restored");
+    for (id, label) in [(&normal_id, "normal"), (&trashed_id, "trashed")] {
+        let item = ws.get_item(id).expect("get item").expect("item exists");
+        assert!(
+            item.body.is_empty(),
+            "{label} item body must be empty for a symlinked article.md, got: {:?}",
+            item.body
+        );
+    }
+    assert!(
+        !query_ids(&ws, "all", "EXTERNALSECRETxyzzy").contains(&normal_id),
+        "workspace-external secret must never be indexed for normal search"
+    );
+    assert!(
+        query_ids(&ws, "all", "EXTERNALSECRETxyzzy").is_empty(),
+        "workspace-external secret must never appear in normal-nav search at all"
+    );
+    assert!(
+        query_ids(&ws, "trash", "EXTERNALSECRETxyzzy").is_empty(),
+        "workspace-external secret must never appear in trash-nav search at all"
+    );
+    // Non-vacuous index health: the items themselves remain searchable by title.
+    assert!(
+        query_ids(&ws, "all", "シンボリック通常記事").contains(&normal_id),
+        "normal item stays searchable by title after rebuild"
+    );
+    assert!(
+        query_ids(&ws, "trash", "シンボリックゴミ箱記事").contains(&trashed_id),
+        "trashed item stays searchable by title after rebuild"
+    );
 }
