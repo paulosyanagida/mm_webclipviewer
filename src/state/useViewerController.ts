@@ -1651,10 +1651,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
       const cleaned = tag.trim();
       if (!cleaned) return;
 
-      // Removal is case-insensitive: never include a pre-existing spelling in Undo.
-      const folded = cleaned.toLowerCase();
+      // Match removeTagFromItems: SQLite NOCASE folds ASCII only, Memory uses Unicode.
+      const tagKey =
+        backend.capabilities().runtime === 'tauri'
+          ? (value: string) => value.replace(/[A-Z]/g, (letter) => letter.toLowerCase())
+          : (value: string) => value.toLowerCase();
+      const folded = tagKey(cleaned);
       const addedOnly = (await selectionItems(checkedIds))
-        .filter((item) => !item.tags.some((t) => t.toLowerCase() === folded))
+        .filter((item) => !item.tags.some((t) => tagKey(t) === folded))
         .map((item) => item.id);
 
       if (addedOnly.length > 0) {

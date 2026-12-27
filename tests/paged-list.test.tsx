@@ -241,6 +241,16 @@ describe('REQ-LIST-05: selection across sparse pages', () => {
     await act(() => result.current.actions.undo());
     expect((await base.getItem(first))?.tags).toEqual(['tag-9']);
   });
+  it('uses SQLite NOCASE for Desktop bulk tag additions', async () => {
+    const { result, base, idAt } = await setup();
+    const first = idAt(0);
+    const capabilities = base.capabilities();
+    vi.spyOn(base, 'capabilities').mockReturnValue({ ...capabilities, runtime: 'tauri' });
+    await base.addTagToItems([first], 'École');
+    await act(() => result.current.actions.toggleCheckItem(first));
+    await act(() => result.current.actions.bulkAddTag('école'));
+    expect((await base.getItem(first))?.tags).toEqual(['tag-9', 'École', 'école']);
+  });
   it('keeps the current article open when its new body stops matching (REQ-INGEST-02)', async () => {
     const { result } = await setup();
     const item = buildSnapshot(120).items[119];
