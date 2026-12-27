@@ -154,6 +154,21 @@ describe('REQ-LIST-05: selection across sparse pages', () => {
     );
     expect(result.current.state.entriesByIndex.size).toBe(50);
   });
+  it('creates bundle pages in list order after checking a later page first', async () => {
+    const { result, base, idAt } = await setup();
+    act(() => result.current.actions.ensureRangeLoaded(115, 119));
+    await waitFor(() => expect(result.current.state.entriesByIndex.has(119)).toBe(true));
+    const first = idAt(0),
+      last = idAt(119);
+    await act(() => result.current.actions.toggleCheckItem(last));
+    act(() => result.current.actions.ensureRangeLoaded(0, 20));
+    await act(() => result.current.actions.toggleCheckItem(first));
+    await act(() => result.current.actions.toggleFav(first));
+    expect(result.current.state.entriesByIndex.has(119)).toBe(false);
+    const create = vi.spyOn(base, 'createBundle');
+    await act(() => result.current.actions.bulkCreateBundle());
+    expect(create).toHaveBeenCalledWith([first, last], undefined);
+  });
   it('includes skipped pages in a Shift range', async () => {
     const { result, idAt } = await setup();
     await act(() => result.current.actions.toggleCheckItem(idAt(0)));

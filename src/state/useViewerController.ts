@@ -1601,11 +1601,22 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, []);
 
   const selectionItems = useCallback(
-    async (ids: readonly string[]) => {
+    async (ids: readonly string[], order: 'input' | 'list' = 'input') => {
       requireStableSelection();
       if (!backend) throw new Error('一覧が読み込まれていません');
       const generation = requestSeqRef.current;
       const seq = checkSeqRef.current;
+      if (order === 'list') {
+        const positions = await selectionBatches(ids, (batch) =>
+          backend.findItemPositionsInQuery(buildListQuery(0), batch),
+        );
+        const ordered = ids.map((id, i) => {
+          const index = positions[i];
+          if (index == null) throw new Error('選択対象が変わりました');
+          return { id, index };
+        });
+        ids = ordered.sort((a, b) => a.index - b.index).map((row) => row.id);
+      }
       const items = await selectionBatches(ids, (batch) => backend.getItemsByIds(batch));
       if (
         generation !== requestSeqRef.current ||
@@ -1616,13 +1627,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
       }
       return items;
     },
-    [backend, nav, requireStableSelection],
+    [backend, nav, requireStableSelection, buildListQuery],
   );
 
   const bulkCreateBundle = useCallback(
     async (title?: string) => {
       if (!backend) return;
-      const eligible = (await selectionItems(checkedIds))
+      const eligible = (await selectionItems(checkedIds, 'list'))
         .filter((item) => item.format !== 'bundle')
         .map((item) => item.id);
       if (eligible.length < 2) throw new Error('バンドル以外の項目を2件以上選択してください');
