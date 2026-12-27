@@ -151,6 +151,20 @@ export interface ListPage {
   readonly provisionalReason?: ProvisionalReason;
 }
 
+export type IndexRebuildPhase =
+  'idle' | 'queued' | 'phase-a-meta' | 'phase-b-body' | 'ready' | 'failed';
+
+export interface IndexRebuildStatus {
+  readonly phase: IndexRebuildPhase;
+  readonly generation: number;
+  readonly totalItems: number;
+  readonly metaIndexed: number;
+  readonly bodyIndexed: number;
+  readonly degradedItems: number;
+  readonly error?: string;
+  readonly canRetry: boolean;
+}
+
 export interface NavCounts {
   readonly all: number;
   readonly unread: number;

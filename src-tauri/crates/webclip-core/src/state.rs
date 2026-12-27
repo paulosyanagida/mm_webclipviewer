@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+};
 
 use crate::index::normalize_search_text;
 use crate::model::{
@@ -56,6 +58,24 @@ pub struct ItemNoteMeta {
     pub hash: String,
     pub file_size: Option<u64>,
     pub file_mtime_ns: Option<i64>,
+}
+
+/// Lightweight per-item metadata snapshot loaded in bulk (3 SQL queries, zero body bytes)
+/// to drive Two-Phase `index.db` rebuild without holding workspace locks (Slice 2D / TD-10).
+#[derive(Debug, Clone)]
+pub struct RebuildItemSource {
+    pub id: String,
+    pub title: String,
+    pub indexed_url: String,
+    pub updated_day: String,
+    pub tags_joined: String,
+    pub excerpt: String,
+    pub quotes_joined: String,
+    pub marker_count: usize,
+    pub path: String,
+    pub file_stem: Option<String>,
+    pub link_only: bool,
+    pub has_note: bool,
 }
 
 const MIGRATION_V1_SQL: &str = "
@@ -290,6 +310,18 @@ impl StateStore {
         };
         store.configure_and_migrate()?;
         Ok(store)
+    }
+
+    /// Opens an existing `state.db` read-only in WAL mode without running migrations or
+    /// acquiring write locks — used by the background index rebuild worker (Slice 2D / TD-10).
+    pub fn open_file_readonly(path: &Path) -> CoreResult<Self> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA temp_store = MEMORY;")?;
+        Ok(Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        })
     }
 
     pub fn open_in_memory() -> CoreResult<Self> {
@@ -1915,6 +1947,98 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             grouped.entry(m.item_id.clone()).or_default().push(m);
         }
         Ok(grouped)
+    }
+
+    /// Loads lightweight metadata for every non-purged item (active and trashed) in 3 bulk SQL
+    /// queries (items, tags, markers) so Two-Phase `index.db` rebuild never issues N+1 SQL or
+    /// holds full article bodies in RAM (Slice 2D / TD-10).
+    pub fn load_rebuild_sources(&self) -> CoreResult<Vec<RebuildItemSource>> {
+        let mut tags_by_item: HashMap<String, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT item_id, tag_name FROM item_tags ORDER BY item_id ASC, tag_name ASC",
+            )?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (item_id, tag_name) = row?;
+                tags_by_item.entry(item_id).or_default().push(tag_name);
+            }
+        }
+
+        let mut markers_by_item = self.get_all_markers_grouped()?;
+
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT id, title, host, url, updated_at, excerpt, path, file_stem, link_only, has_note
+            FROM items
+            ORDER BY id ASC
+            ",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let link_only_i: i64 = r.get(8)?;
+            let has_note_i: i64 = r.get(9)?;
+            let file_stem_raw: String = r.get(7)?;
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                if file_stem_raw.is_empty() {
+                    None
+                } else {
+                    Some(file_stem_raw)
+                },
+                link_only_i == 1,
+                has_note_i == 1,
+            ))
+        })?;
+
+        let mut sources = Vec::new();
+        for row in rows {
+            let (id, title, host, url, updated_at, excerpt, path, file_stem, link_only, has_note) =
+                row?;
+            let tags_joined = tags_by_item
+                .remove(&id)
+                .map(|t| t.join(" "))
+                .unwrap_or_default();
+            let markers = markers_by_item.remove(&id).unwrap_or_default();
+            let marker_count = markers.len();
+            let quotes_joined = markers
+                .iter()
+                .map(|m| match m.note.as_deref() {
+                    Some(n) if !n.trim().is_empty() => format!("{} {}", m.quote, n.trim()),
+                    _ => m.quote.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            let indexed_url = if host.is_empty()
+                || normalize_search_text(&url).contains(&normalize_search_text(&host))
+            {
+                url
+            } else {
+                format!("{host} {url}")
+            };
+            let updated_day: String = updated_at.chars().take(10).collect();
+            sources.push(RebuildItemSource {
+                id,
+                title,
+                indexed_url,
+                updated_day,
+                tags_joined,
+                excerpt,
+                quotes_joined,
+                marker_count,
+                path,
+                file_stem,
+                link_only,
+                has_note,
+            });
+        }
+        Ok(sources)
     }
 
     pub fn create_collection(

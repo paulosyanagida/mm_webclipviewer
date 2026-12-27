@@ -106,6 +106,8 @@ pub fn run() {
             commands::save_app_settings,
             commands::export_backup,
             commands::clear_cache,
+            commands::get_index_rebuild_status,
+            commands::start_index_rebuild,
             commands::open_in_external_editor,
             commands::reveal_in_file_manager,
         ])

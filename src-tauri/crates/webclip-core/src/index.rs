@@ -41,6 +41,11 @@ impl SearchIndex {
             PRAGMA cache_size = -65536;
             PRAGMA temp_store = MEMORY;
 
+            CREATE TABLE IF NOT EXISTS index_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS doc_meta (
                 doc_rowid INTEGER PRIMARY KEY,
                 item_id TEXT NOT NULL UNIQUE,
@@ -137,6 +142,54 @@ impl SearchIndex {
         Ok(())
     }
 
+    /// Phase A batch commit: inserts pre-normalized metadata and pre-extracted 2-grams
+    /// inside a single transaction after `begin_rebuild_clear()` without writing `doc_body` yet.
+    pub fn bulk_upsert_prepared_meta(&mut self, docs: &[PreparedMetaDoc]) -> CoreResult<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for doc in docs {
+            upsert_prepared_meta_in_tx(&tx, doc, false)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Phase B batch commit: inserts/updates pre-normalized full bodies into `doc_body` (and via
+    /// triggers `doc_body_fts`) for items already present in `doc_meta`. Items purged concurrently
+    /// (missing from `doc_meta`) are safely skipped.
+    pub fn bulk_upsert_prepared_body(&mut self, docs: &[PreparedBodyDoc]) -> CoreResult<()> {
+        if docs.is_empty() {
+            return Ok(());
+        }
+        let tx = self.conn.transaction()?;
+        for doc in docs {
+            let doc_rowid: Option<i64> = {
+                let mut stmt =
+                    tx.prepare_cached("SELECT doc_rowid FROM doc_meta WHERE item_id = ?1")?;
+                match stmt.query_row(params![doc.item_id], |r| r.get(0)) {
+                    Ok(id) => Some(id),
+                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                    Err(err) => return Err(err.into()),
+                }
+            };
+            let Some(doc_rowid) = doc_rowid else {
+                continue;
+            };
+            let mut stmt = tx.prepare_cached(
+                "
+                INSERT INTO doc_body (doc_rowid, body)
+                VALUES (?1, ?2)
+                ON CONFLICT(doc_rowid) DO UPDATE SET body = excluded.body
+                ",
+            )?;
+            stmt.execute(params![doc_rowid, doc.body])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Removes an item from `doc_bigrams`, `doc_body`, and `doc_meta` (FTS triggers clean FTS5 tables).
     pub fn delete_document(&mut self, item_id: &str) -> CoreResult<()> {
         let tx = self.conn.transaction()?;
@@ -163,6 +216,61 @@ impl SearchIndex {
             .conn
             .query_row("SELECT COUNT(*) FROM doc_meta", [], |r| r.get(0))?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    pub fn body_document_count(&self) -> CoreResult<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM doc_body", [], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Reads the crash-safe persisted rebuild state and degraded item count from `index_meta`.
+    pub fn rebuild_persisted_state(&self) -> CoreResult<(Option<String>, u64)> {
+        let state = self.get_meta(META_KEY_REBUILD_STATE)?;
+        let degraded = self
+            .get_meta(META_KEY_REBUILD_DEGRADED)?
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok((state, degraded))
+    }
+
+    /// Persists the rebuild lifecycle marker (`in_progress_phase_a`, `in_progress_phase_b`,
+    /// `ready`, or `failed`) and degraded item count inside `index_meta`.
+    pub fn set_rebuild_persisted_state(
+        &mut self,
+        state: &str,
+        degraded_count: u64,
+    ) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        set_meta_in_tx(&tx, META_KEY_REBUILD_STATE, state)?;
+        set_meta_in_tx(&tx, META_KEY_REBUILD_DEGRADED, &degraded_count.to_string())?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Atomically clears all derived search tables and records `in_progress_phase_a` so any
+    /// interruption or crash before completion is detected on next startup.
+    pub fn begin_rebuild_clear(&mut self) -> CoreResult<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("DELETE FROM doc_bigrams", [])?;
+        tx.execute("DELETE FROM doc_body", [])?;
+        tx.execute("DELETE FROM doc_meta", [])?;
+        set_meta_in_tx(&tx, META_KEY_REBUILD_STATE, REBUILD_STATE_PHASE_A)?;
+        set_meta_in_tx(&tx, META_KEY_REBUILD_DEGRADED, "0")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn get_meta(&self, key: &str) -> CoreResult<Option<String>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT value FROM index_meta WHERE key = ?1")?;
+        match stmt.query_row(params![key], |r| r.get::<_, String>(0)) {
+            Ok(val) => Ok(Some(val)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// Removes every derived document so the index can be rebuilt from catalog + clip files.
@@ -461,6 +569,103 @@ impl SearchIndex {
     }
 }
 
+pub const META_KEY_REBUILD_STATE: &str = "rebuild_state";
+pub const META_KEY_REBUILD_DEGRADED: &str = "rebuild_degraded_count";
+pub const REBUILD_STATE_PHASE_A: &str = "in_progress_phase_a";
+pub const REBUILD_STATE_PHASE_B: &str = "in_progress_phase_b";
+pub const REBUILD_STATE_READY: &str = "ready";
+pub const REBUILD_STATE_FAILED: &str = "failed";
+
+/// Pre-normalized metadata + pre-extracted 2-grams computed off-lock during Phase A.
+#[derive(Debug, Clone)]
+pub struct PreparedMetaDoc {
+    pub item_id: String,
+    pub title: String,
+    pub url: String,
+    pub quotes: String,
+    pub note: String,
+    pub tags: String,
+    pub excerpt: String,
+    pub content_hash: String,
+    pub bigrams: Vec<(String, i32)>,
+}
+
+/// Pre-normalized full body computed off-lock during Phase B.
+#[derive(Debug, Clone)]
+pub struct PreparedBodyDoc {
+    pub item_id: String,
+    pub body: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_meta_doc(
+    item_id: String,
+    raw_title: &str,
+    raw_url: &str,
+    raw_quotes: &str,
+    raw_note: &str,
+    raw_tags: &str,
+    raw_excerpt: &str,
+    content_hash: String,
+) -> PreparedMetaDoc {
+    let title = normalize_search_text(raw_title);
+    let url = normalize_search_text(raw_url);
+    let quotes = normalize_search_text(raw_quotes);
+    let note = normalize_search_text(raw_note);
+    let tags = normalize_search_text(raw_tags);
+    let excerpt = normalize_search_text(raw_excerpt);
+
+    let fields = [
+        (1i32, &title),
+        (2, &url),
+        (3, &quotes),
+        (4, &note),
+        (6, &tags),
+        (7, &excerpt),
+    ];
+    let mut seen_grams: HashSet<String> = HashSet::new();
+    let mut bigrams = Vec::new();
+    for (priority, field_text) in fields {
+        for gram in extract_unique_bigrams(field_text) {
+            if !seen_grams.contains(&gram) {
+                bigrams.push((gram.clone(), priority));
+                seen_grams.insert(gram);
+            }
+        }
+    }
+
+    PreparedMetaDoc {
+        item_id,
+        title,
+        url,
+        quotes,
+        note,
+        tags,
+        excerpt,
+        content_hash,
+        bigrams,
+    }
+}
+
+pub fn prepare_body_doc(item_id: String, raw_body: &str) -> PreparedBodyDoc {
+    PreparedBodyDoc {
+        item_id,
+        body: normalize_search_text(raw_body),
+    }
+}
+
+fn set_meta_in_tx(tx: &Transaction<'_>, key: &str, value: &str) -> CoreResult<()> {
+    let mut stmt = tx.prepare_cached(
+        "
+        INSERT INTO index_meta (key, value)
+        VALUES (?1, ?2)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        ",
+    )?;
+    stmt.execute(params![key, value])?;
+    Ok(())
+}
+
 fn sqlite_limit(limit: usize) -> i64 {
     if limit == usize::MAX {
         -1
@@ -469,15 +674,11 @@ fn sqlite_limit(limit: usize) -> i64 {
     }
 }
 
-fn upsert_in_tx(tx: &Transaction<'_>, doc: &IndexDocument) -> CoreResult<()> {
-    let title = normalize_search_text(&doc.title);
-    let url = normalize_search_text(&doc.url);
-    let quotes = normalize_search_text(&doc.quotes);
-    let note = normalize_search_text(&doc.note);
-    let body = normalize_search_text(&doc.body);
-    let tags = normalize_search_text(&doc.tags);
-    let excerpt = normalize_search_text(&doc.excerpt);
-
+fn upsert_prepared_meta_in_tx(
+    tx: &Transaction<'_>,
+    doc: &PreparedMetaDoc,
+    delete_existing_bigrams: bool,
+) -> CoreResult<()> {
     {
         let mut stmt = tx.prepare_cached(
             "
@@ -495,21 +696,50 @@ fn upsert_in_tx(tx: &Transaction<'_>, doc: &IndexDocument) -> CoreResult<()> {
         )?;
         stmt.execute(params![
             doc.item_id,
-            title,
-            url,
-            quotes,
-            note,
-            tags,
-            excerpt,
+            doc.title,
+            doc.url,
+            doc.quotes,
+            doc.note,
+            doc.tags,
+            doc.excerpt,
             doc.content_hash
         ])?;
     }
 
+    if delete_existing_bigrams {
+        let mut del = tx.prepare_cached("DELETE FROM doc_bigrams WHERE item_id = ?1")?;
+        del.execute(params![doc.item_id])?;
+    }
+
+    {
+        let mut ins = tx.prepare_cached(
+            "INSERT OR IGNORE INTO doc_bigrams (gram, priority, item_id) VALUES (?1, ?2, ?3)",
+        )?;
+        for (gram, priority) in &doc.bigrams {
+            ins.execute(params![gram, priority, doc.item_id])?;
+        }
+    }
+
+    Ok(())
+}
+
+fn upsert_in_tx(tx: &Transaction<'_>, doc: &IndexDocument) -> CoreResult<()> {
+    let prepared_meta = prepare_meta_doc(
+        doc.item_id.clone(),
+        &doc.title,
+        &doc.url,
+        &doc.quotes,
+        &doc.note,
+        &doc.tags,
+        &doc.excerpt,
+        doc.content_hash.clone(),
+    );
+    upsert_prepared_meta_in_tx(tx, &prepared_meta, true)?;
     let doc_rowid: i64 = {
         let mut stmt = tx.prepare_cached("SELECT doc_rowid FROM doc_meta WHERE item_id = ?1")?;
         stmt.query_row(params![doc.item_id], |r| r.get(0))?
     };
-
+    let body = normalize_search_text(&doc.body);
     {
         let mut stmt = tx.prepare_cached(
             "
@@ -520,34 +750,6 @@ fn upsert_in_tx(tx: &Transaction<'_>, doc: &IndexDocument) -> CoreResult<()> {
         )?;
         stmt.execute(params![doc_rowid, body])?;
     }
-
-    {
-        let mut del = tx.prepare_cached("DELETE FROM doc_bigrams WHERE item_id = ?1")?;
-        del.execute(params![doc.item_id])?;
-    }
-
-    {
-        let mut ins = tx.prepare_cached(
-            "INSERT OR IGNORE INTO doc_bigrams (gram, priority, item_id) VALUES (?1, ?2, ?3)",
-        )?;
-        let fields = [
-            (1i32, &title),
-            (2, &url),
-            (3, &quotes),
-            (4, &note),
-            (6, &tags),
-            (7, &excerpt),
-        ];
-        let mut seen_grams: HashSet<String> = HashSet::new();
-        for (priority, field_text) in fields {
-            for gram in extract_unique_bigrams(field_text) {
-                if seen_grams.insert(gram.clone()) {
-                    ins.execute(params![gram, priority, doc.item_id])?;
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 

@@ -650,6 +650,8 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     await expect(backend.getItemLinks('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getAppSettings()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.exportBackup()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.getIndexRebuildStatus()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(backend.startIndexRebuild()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.openInExternalEditor('wc-1', 'note')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(
       backend.applyPatch({
@@ -660,5 +662,83 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
         items: [],
       }),
     ).rejects.toThrow('[IPC-CONTRACT]');
+  });
+
+  it('invokes get_index_rebuild_status and start_index_rebuild with strict boundary validation (Slice 2D / TD-10)', async () => {
+    const calls: string[] = [];
+    const mockInvoke: IpcInvokeFn = async <T>(cmd: string): Promise<T> => {
+      calls.push(cmd);
+      if (cmd === 'get_index_rebuild_status') {
+        return {
+          phase: 'phase-b-body',
+          generation: 1,
+          totalItems: 30000,
+          metaIndexed: 30000,
+          bodyIndexed: 12400,
+          degradedItems: 0,
+          canRetry: true,
+        } as T;
+      }
+      if (cmd === 'start_index_rebuild') {
+        return {
+          phase: 'queued',
+          generation: 2,
+          totalItems: 30000,
+          metaIndexed: 0,
+          bodyIndexed: 0,
+          degradedItems: 0,
+          canRetry: true,
+        } as T;
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    };
+    const backend = new TauriBackend({ invoker: mockInvoke, strictIpc: true });
+
+    const status = await backend.getIndexRebuildStatus();
+    expect(status).toEqual({
+      phase: 'phase-b-body',
+      generation: 1,
+      totalItems: 30000,
+      metaIndexed: 30000,
+      bodyIndexed: 12400,
+      degradedItems: 0,
+      canRetry: true,
+    });
+
+    const started = await backend.startIndexRebuild();
+    expect(started.phase).toBe('queued');
+    expect(started.generation).toBe(2);
+    expect(calls).toEqual(['get_index_rebuild_status', 'start_index_rebuild']);
+
+    // Malformed phase or negative progress counter must be rejected at IPC boundary.
+    const badPhaseBackend = new TauriBackend({
+      invoker: async <T>() =>
+        ({
+          phase: 'unknown-phase',
+          generation: 1,
+          totalItems: 10,
+          metaIndexed: 0,
+          bodyIndexed: 0,
+          degradedItems: 0,
+          canRetry: true,
+        }) as unknown as T,
+      strictIpc: true,
+    });
+    await expect(badPhaseBackend.getIndexRebuildStatus()).rejects.toThrow('[IPC-CONTRACT]');
+
+    const negativeCountBackend = new TauriBackend({
+      invoker: async <T>() =>
+        ({
+          phase: 'phase-a-meta',
+          generation: 1,
+          totalItems: 10,
+          metaIndexed: -1,
+          bodyIndexed: 0,
+          degradedItems: 0,
+          canRetry: true,
+        }) as unknown as T,
+      strictIpc: true,
+    });
+    await expect(negativeCountBackend.startIndexRebuild()).rejects.toThrow('[IPC-CONTRACT]');
   });
 });

@@ -16,9 +16,9 @@ use crate::index::{SearchIndex, normalize_search_text};
 use crate::model::{
     AppSettings, BackupResult, BundleChild, CatalogBundleChild, CatalogRecord, ClipFormat,
     ClipItem, CollectionNode, ConflictResolution, ConflictResolutionResult, DuplicatePolicy,
-    ExternalNoteChange, IndexDocument, IngestClipInput, IngestClipResult, ItemLinkRef,
-    ItemLinksData, ListEntry, ListPage, ListQuery, Marker, MarkerColor, NavCounts,
-    QueryCompleteness,
+    ExternalNoteChange, IndexDocument, IndexRebuildPhase, IndexRebuildStatus, IngestClipInput,
+    IngestClipResult, ItemLinkRef, ItemLinksData, ListEntry, ListPage, ListQuery, Marker,
+    MarkerColor, NavCounts, QueryCompleteness,
 };
 use crate::patch::{
     PatchApplyReport, PatchConflict, WebclipPatch, WebclipPatchOutOfScope, hash_text_deterministic,
@@ -27,6 +27,7 @@ use crate::query::{
     ParsedSearchQuery, compute_match_reason_and_snippet_lazy, days_to_iso_date,
     parse_iso_date_days, parse_search_query,
 };
+use crate::rebuild::{IndexRebuildHandle, index_needs_rebuild, rebuild_index_sync};
 use crate::state::{StateStore, StructuredListFilter, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
 
@@ -285,6 +286,7 @@ pub struct LibraryWorkspace {
     note_file_reads: std::cell::Cell<u64>,
     body_file_reads: std::cell::Cell<u64>,
     session_opened_at: SystemTime,
+    index_rebuild: IndexRebuildHandle,
 }
 
 /// Directory inside the workspace root where ingest assets are spooled to disk instead of
@@ -370,8 +372,21 @@ fn patch_rescue_marker_attempt(candidate: &str, prefix: &str) -> Option<usize> {
 
 impl LibraryWorkspace {
     /// Opens an existing or fresh workspace at `root`, runs forward SQLite migrations,
-    /// and projects `catalog.jsonl` into `state.db` if present.
+    /// projects `catalog.jsonl` into `state.db` if present, and synchronously rebuilds
+    /// `index.db` when missing or interrupted.
     pub fn open(root: &Path) -> CoreResult<Self> {
+        Self::open_internal(root, false)
+    }
+
+    /// Opens a workspace without blocking startup on `index.db` rebuild (Slice 2D / TD-10).
+    /// When `index.db` is missing, empty on a non-empty workspace, or interrupted mid-rebuild,
+    /// `index_rebuild_status().phase` is initialized to `IndexRebuildPhase::Queued` so an
+    /// `IndexRebuildCoordinator` can immediately launch the non-blocking Two-Phase worker.
+    pub fn open_deferred_index_rebuild(root: &Path) -> CoreResult<Self> {
+        Self::open_internal(root, true)
+    }
+
+    fn open_internal(root: &Path, defer_index_rebuild: bool) -> CoreResult<Self> {
         fs::create_dir_all(root)?;
         let mut state = StateStore::open_file(&root.join("state.db"))?;
         let index = SearchIndex::open_file(&root.join("index.db"))?;
@@ -397,18 +412,38 @@ impl LibraryWorkspace {
             note_file_reads: std::cell::Cell::new(0),
             body_file_reads: std::cell::Cell::new(0),
             session_opened_at: SystemTime::now(),
+            index_rebuild: IndexRebuildHandle::new(IndexRebuildStatus::idle(0, 0)),
         };
-        // The rebuild gate must key on *any* non-purged content, trashed rows included:
-        // the index mirrors trashed items too (Slice 2B), so a trash-only workspace
-        // otherwise reopened with a missing index.db would silently lose trash-nav
-        // free-text search (Devin review 5055882746).
+        // Evaluate rebuild need BEFORE link-only migration recovery so a single recovered item
+        // syncing into an otherwise empty index.db never masks a missing index. Also include
+        // trashed rows (Slice 2B / Devin review 5055882746) and persisted mid-rebuild markers.
         let counts = workspace.state.get_nav_counts()?;
-        let rebuild_missing_index =
-            (counts.all > 0 || counts.trash > 0) && workspace.index.document_count()? == 0;
+        let total_items = counts.all.saturating_add(counts.trash);
+        let (persisted_state, persisted_degraded) = workspace.index.rebuild_persisted_state()?;
+        let doc_count = workspace.index.document_count()?;
+        let rebuild_needed =
+            index_needs_rebuild(total_items, doc_count, persisted_state.as_deref());
         workspace.clean_ingest_staging_dir()?;
         workspace.recover_link_only_annotation_migrations()?;
-        if rebuild_missing_index {
-            workspace.rebuild_index()?;
+        if rebuild_needed {
+            if defer_index_rebuild {
+                workspace.index_rebuild.set_status(IndexRebuildStatus {
+                    phase: IndexRebuildPhase::Queued,
+                    generation: 0,
+                    total_items,
+                    meta_indexed: 0,
+                    body_indexed: 0,
+                    degraded_items: 0,
+                    error: None,
+                    can_retry: true,
+                });
+            } else {
+                workspace.rebuild_index()?;
+            }
+        } else {
+            workspace
+                .index_rebuild
+                .set_status(IndexRebuildStatus::idle(total_items, persisted_degraded));
         }
         workspace.patch_baseline = workspace.capture_patch_baseline()?;
         workspace.session_opened_at = SystemTime::now();
@@ -421,6 +456,79 @@ impl LibraryWorkspace {
 
     pub fn state(&self) -> &StateStore {
         &self.state
+    }
+
+    pub fn index_rebuild_handle(&self) -> IndexRebuildHandle {
+        self.index_rebuild.clone()
+    }
+
+    pub fn index_rebuild_status(&self) -> IndexRebuildStatus {
+        self.index_rebuild.status()
+    }
+
+    pub fn needs_index_rebuild(&self) -> CoreResult<bool> {
+        let counts = self.state.get_nav_counts()?;
+        let total_items = counts.all.saturating_add(counts.trash);
+        let (persisted_state, _) = self.index.rebuild_persisted_state()?;
+        let doc_count = self.index.document_count()?;
+        Ok(index_needs_rebuild(
+            total_items,
+            doc_count,
+            persisted_state.as_deref(),
+        ))
+    }
+
+    pub(crate) fn set_item_has_note_if_present(
+        &mut self,
+        item_id: &str,
+        has_note: bool,
+    ) -> CoreResult<()> {
+        if self.state.get_item_including_trashed(item_id)?.is_some() {
+            self.state.set_item_has_note(item_id, has_note)?;
+        }
+        Ok(())
+    }
+
+    /// Reconciles a single item into `index.db` during background rebuild.
+    /// Matches the batch rebuild degradation contract: single-file I/O read errors on
+    /// `_note.md` or `article.md` degrade only this item (`Ok(true)`) without clobbering
+    /// `has_note` or aborting the entire rebuild, while non-I/O errors still propagate.
+    pub(crate) fn sync_item_index_reconcile(&mut self, item_id: &str) -> CoreResult<bool> {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
+            return Ok(false);
+        };
+        let mut degraded = false;
+        let note = match self.read_note_for_item(&item) {
+            Ok(note) => note,
+            Err(CoreError::Io(err)) => {
+                eprintln!(
+                    "webclip-core: rebuild reconcile: note unreadable for item {item_id} ({err}); indexing without note"
+                );
+                degraded = true;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let body = match self.read_item_body(&item) {
+            Ok(body) => body,
+            Err(CoreError::Io(err)) => {
+                eprintln!(
+                    "webclip-core: rebuild reconcile: body unreadable for item {item_id} ({err}); indexing without body"
+                );
+                degraded = true;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let doc = self.build_index_document_for_item(item, note, body)?;
+        let _write_guard = self.index_rebuild.lock_index_write();
+        self.index.upsert_document(&doc)?;
+        Ok(degraded)
+    }
+
+    pub(crate) fn delete_item_from_index_reconcile(&mut self, item_id: &str) -> CoreResult<()> {
+        let _write_guard = self.index_rebuild.lock_index_write();
+        self.index.delete_document(item_id)
     }
 
     /// Exposes raw mutable state access. `StateStore` marker writes bypass the workspace
@@ -554,54 +662,12 @@ impl LibraryWorkspace {
     /// Rebuilds the fully derivative `index.db` from projected catalog metadata, clip files,
     /// companion Markdown notes, and marker state (REQ-DATA-05/06).
     pub fn rebuild_index(&mut self) -> CoreResult<u64> {
-        self.index.clear_all()?;
-        // Trashed rows must be indexed too: the incremental write path never removes a
-        // document when an item is trashed (only permanent deletion does), so the live
-        // index always contains trashed items — that is what makes trash-nav free-text
-        // search possible at all, matching the retrospective full-scan behavior. A
-        // rebuild that skips them silently diverges from the live index contents and
-        // breaks trash search after every restore/rebuild (Slice 2B red evidence).
-        // Normal search stays unaffected because `load_active_rows` filters trashed
-        // rows regardless of index candidacy (search-contract §5).
-        let mut rows = self.state.load_active_rows(None)?;
-        rows.extend(self.state.load_trashed_rows()?);
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in rows {
-            // The note is read exactly once per item here and handed to
-            // `build_index_document_with_note` (the single-shot callers use
-            // `build_index_document`, which performs the read itself).
-            let note = match self.get_note(&row.item.id) {
-                Ok(note) => {
-                    let actual_has_note = !note.trim().is_empty();
-                    if actual_has_note != row.has_note {
-                        self.state
-                            .set_item_has_note(&row.item.id, actual_has_note)?;
-                    }
-                    note
-                }
-                Err(CoreError::Io(err)) => {
-                    // One unreadable `_note.md` (permissions, transient IO) must not
-                    // make the whole workspace unopenable (Devin review 5055856954):
-                    // degrade only this item's note in the derivative index and keep
-                    // rebuilding everything else. state.db `has_note` is NEVER
-                    // overwritten here — unreadable is not absent, and the flag must
-                    // survive so a later successful rebuild re-indexes the note.
-                    eprintln!(
-                        "webclip-core: rebuild_index: note unreadable for item {} ({err}); indexing without note",
-                        row.item.id
-                    );
-                    String::new()
-                }
-                Err(err) => return Err(err),
-            };
-            if let Some(doc) = self.build_index_document_with_note(&row.item.id, note)? {
-                docs.push(doc);
-            }
-        }
-        let count = u64::try_from(docs.len()).unwrap_or(0);
-        for chunk in docs.chunks(500) {
-            self.index.bulk_upsert(chunk)?;
-        }
+        let (count, _degraded) = rebuild_index_sync(
+            &self.root,
+            &mut self.state,
+            &mut self.index,
+            &self.index_rebuild,
+        )?;
         Ok(count)
     }
 
@@ -881,14 +947,19 @@ impl LibraryWorkspace {
 
         let effective_limit = query.limit.unwrap_or(items.len());
         let has_more = (offset as u64).saturating_add(items.len() as u64) < total_count;
+        let (completeness, provisional_reason) = if parsed.text.is_empty() {
+            (QueryCompleteness::Final, None)
+        } else {
+            self.index_rebuild.free_text_completeness()
+        };
         Ok(ListPage {
             items,
             total_count,
             offset,
             limit: effective_limit,
             has_more,
-            completeness: QueryCompleteness::Final,
-            provisional_reason: None,
+            completeness,
+            provisional_reason,
         })
     }
 
@@ -991,6 +1062,8 @@ impl LibraryWorkspace {
             self.state.project_catalog(&[rec])?;
 
             for old_id in item_ids {
+                self.index_rebuild.mark_purged(old_id);
+                let _write_guard = self.index_rebuild.lock_index_write();
                 let _ = self.index.delete_document(old_id);
             }
             self.structure_changes_since_baseline += 1;
@@ -1197,7 +1270,11 @@ impl LibraryWorkspace {
                 continue;
             };
             purged_ids.insert(item.id.clone());
-            self.index.delete_document(&item.id)?;
+            self.index_rebuild.mark_purged(&item.id);
+            {
+                let _write_guard = self.index_rebuild.lock_index_write();
+                self.index.delete_document(&item.id)?;
+            }
 
             if !item.path.is_empty()
                 && let Ok(clip_dir) = self.safe_join(&item.path)
@@ -4219,7 +4296,17 @@ impl LibraryWorkspace {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(None);
         };
-        let markers = self.state.get_markers(item_id)?;
+        let body = self.read_item_body(&item).unwrap_or_default();
+        Ok(Some(self.build_index_document_for_item(item, note, body)?))
+    }
+
+    fn build_index_document_for_item(
+        &self,
+        item: ClipItem,
+        note: String,
+        body: String,
+    ) -> CoreResult<IndexDocument> {
+        let markers = self.state.get_markers(&item.id)?;
         let quotes = markers
             .iter()
             .map(|m| match m.note.as_deref() {
@@ -4228,7 +4315,6 @@ impl LibraryWorkspace {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let body = self.read_item_body(&item).unwrap_or_default();
         let indexed_url = if item.host.is_empty()
             || normalize_search_text(&item.url).contains(&normalize_search_text(&item.host))
         {
@@ -4236,7 +4322,7 @@ impl LibraryWorkspace {
         } else {
             format!("{} {}", item.host, item.url)
         };
-        Ok(Some(IndexDocument {
+        Ok(IndexDocument {
             item_id: item.id,
             title: item.title,
             url: indexed_url,
@@ -4246,13 +4332,15 @@ impl LibraryWorkspace {
             tags: item.tags.join(" "),
             excerpt: item.excerpt,
             content_hash: format!("v2a-{}-{}", item.updated, markers.len()),
-        }))
+        })
     }
 
     fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
         let Some(doc) = self.build_index_document(item_id)? else {
             return Ok(());
         };
+        self.index_rebuild.mark_dirty(item_id);
+        let _write_guard = self.index_rebuild.lock_index_write();
         self.index.upsert_document(&doc)
     }
 

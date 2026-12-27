@@ -238,6 +238,14 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.clearCache());
   }
 
+  async getIndexRebuildStatus() {
+    return this.callIpc(() => this.ipc.getIndexRebuildStatus());
+  }
+
+  async startIndexRebuild() {
+    return this.callIpc(() => this.ipc.startIndexRebuild());
+  }
+
   async openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string> {
     return this.callIpc(() => this.ipc.openInExternalEditor(itemId, kind));
   }

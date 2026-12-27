@@ -3,6 +3,7 @@ import { formatSizeLabel } from '../core/ingest/ingestLogic';
 import type {
   AppSettings,
   BackupResult,
+  IndexRebuildStatus,
   ReadingFontFamily,
   ReadingFontSize,
   RuntimeCapabilities,
@@ -34,17 +35,19 @@ export interface SettingsDialogProps {
   readonly settings: AppSettings;
   readonly capabilities: RuntimeCapabilities | null;
   readonly lastBackup: BackupResult | null;
+  readonly indexRebuildStatus?: IndexRebuildStatus | null;
   readonly onClose: () => void;
   readonly onUpdateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
   readonly onExportBackup: () => Promise<BackupResult | null>;
   readonly onClearCache: () => Promise<void>;
+  readonly onStartIndexRebuild?: () => Promise<boolean>;
   readonly onOpenImportDialog: () => void;
 }
 
 /**
  * 5-Category Settings Modal (REQ-MGMT-03, REQ-NFR-02):
  * コンテンツ / Raindrop / 自動更新 / 表示（テーマ・読書サイズ 16/17/18px・書体 ゴシック/明朝）/
- * データ（キャッシュ削除・state.db VACUUM INTO / JSON スナップショットバックアップ書き出し）。
+ * データ（キャッシュ削除・検索索引再構築・state.db VACUUM INTO / JSON スナップショットバックアップ書き出し）。
  * Explicitly omits a separate Shortcuts tab (all shortcuts live in `⌘K` Command Palette).
  */
 export function SettingsDialog({
@@ -52,17 +55,19 @@ export function SettingsDialog({
   settings,
   capabilities,
   lastBackup,
+  indexRebuildStatus = null,
   onClose,
   onUpdateSettings,
   onExportBackup,
   onClearCache,
+  onStartIndexRebuild,
   onOpenImportDialog,
 }: SettingsDialogProps) {
   const [category, setCategory] = useState<SettingsCategory>('content');
   const [editorCmd, setEditorCmd] = useState(settings.externalEditorCommand);
   const [debounceMs, setDebounceMs] = useState(String(settings.watchDebounceMs));
   const [maxSizeMb, setMaxSizeMb] = useState(String(settings.maxImportSizeMb));
-  const [busyAction, setBusyAction] = useState<'backup' | 'cache' | null>(null);
+  const [busyAction, setBusyAction] = useState<'backup' | 'cache' | 'rebuild' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const editorCompositionRef = useRef(false);
@@ -527,6 +532,69 @@ export function SettingsDialog({
                 </div>
 
                 <hr className="vw-menu-sep" />
+
+                {capabilities?.runtime === 'tauri' && onStartIndexRebuild && (
+                  <>
+                    <div className="vw-settings-row">
+                      <span className="vw-settings-label">検索索引の再構築（index.db）</span>
+                      <p className="vw-settings-desc">
+                        派生検索索引（<code>index.db</code>
+                        ）をバックグラウンドの 2 段階（メタデータ →
+                        本文）で再構築します。処理中も一覧閲覧や編集を続けられます。
+                      </p>
+                      {indexRebuildStatus && (
+                        <div className="vw-patch-report" role="status" aria-live="polite">
+                          {indexRebuildStatus.phase === 'queued'
+                            ? `検索索引の再構築を準備中…（0 / ${indexRebuildStatus.totalItems.toLocaleString('ja-JP')} 件）`
+                            : indexRebuildStatus.phase === 'phase-a-meta'
+                              ? `再構築中（1/2 メタデータ）: ${indexRebuildStatus.metaIndexed.toLocaleString('ja-JP')} / ${indexRebuildStatus.totalItems.toLocaleString('ja-JP')} 件`
+                              : indexRebuildStatus.phase === 'phase-b-body'
+                                ? `再構築中（2/2 本文索引）: ${indexRebuildStatus.bodyIndexed.toLocaleString('ja-JP')} / ${indexRebuildStatus.totalItems.toLocaleString('ja-JP')} 件`
+                                : indexRebuildStatus.phase === 'failed'
+                                  ? `再構築失敗: ${indexRebuildStatus.error ?? '不明なエラー'}`
+                                  : indexRebuildStatus.degradedItems > 0
+                                    ? `一部未反映（${indexRebuildStatus.degradedItems.toLocaleString('ja-JP')} 件）`
+                                    : `同期済み（${indexRebuildStatus.totalItems.toLocaleString('ja-JP')} 件）`}
+                        </div>
+                      )}
+                      <div className="vw-settings-inline">
+                        <button
+                          type="button"
+                          className="vw-btn"
+                          disabled={
+                            busyAction !== null ||
+                            indexRebuildStatus?.phase === 'queued' ||
+                            indexRebuildStatus?.phase === 'phase-a-meta' ||
+                            indexRebuildStatus?.phase === 'phase-b-body'
+                          }
+                          onClick={() => {
+                            setBusyAction('rebuild');
+                            setFeedback(null);
+                            void onStartIndexRebuild()
+                              .then((ok) => {
+                                if (ok) {
+                                  setFeedback('検索索引の再構築を開始しました');
+                                }
+                              })
+                              .finally(() => setBusyAction(null));
+                          }}
+                        >
+                          <span className="vw-control-label">
+                            {indexRebuildStatus?.phase === 'failed'
+                              ? '検索索引を再試行'
+                              : indexRebuildStatus?.phase === 'queued' ||
+                                  indexRebuildStatus?.phase === 'phase-a-meta' ||
+                                  indexRebuildStatus?.phase === 'phase-b-body'
+                                ? '再構築中…'
+                                : '検索索引を再構築'}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+
+                    <hr className="vw-menu-sep" />
+                  </>
+                )}
 
                 <div className="vw-settings-row">
                   <span className="vw-settings-label">バックアップ書き出し（REQ-NFR-02）</span>

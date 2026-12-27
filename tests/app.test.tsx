@@ -62,6 +62,8 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     saveAppSettings: (s) => base.saveAppSettings(s),
     exportBackup: () => base.exportBackup(),
     clearCache: () => base.clearCache(),
+    getIndexRebuildStatus: () => base.getIndexRebuildStatus(),
+    startIndexRebuild: () => base.startIndexRebuild(),
     openInExternalEditor: (id, kind) => base.openInExternalEditor(id, kind),
     revealInFileManager: (id) => base.revealInFileManager(id),
     ...overrides,

@@ -9,6 +9,8 @@ import {
   type ConflictResolutionResult,
   DEFAULT_LIST_PAGE_SIZE,
   type ExternalNoteChange,
+  type IndexRebuildPhase,
+  type IndexRebuildStatus,
   type IngestClipInput,
   type IngestClipResult,
   type ItemLinkRef,
@@ -132,6 +134,8 @@ export interface TauriIpcBindings {
   saveAppSettings(settings: AppSettings): Promise<AppSettings>;
   exportBackup(): Promise<BackupResult>;
   clearCache(): Promise<void>;
+  getIndexRebuildStatus(): Promise<IndexRebuildStatus>;
+  startIndexRebuild(): Promise<IndexRebuildStatus>;
   openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
   revealInFileManager(itemId: string): Promise<string>;
 }
@@ -619,6 +623,18 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     async clearCache() {
       await invoker<void>('clear_cache');
     },
+    async getIndexRebuildStatus() {
+      return assertIndexRebuildStatus(
+        await invoker<unknown>('get_index_rebuild_status'),
+        'get_index_rebuild_status',
+      );
+    },
+    async startIndexRebuild() {
+      return assertIndexRebuildStatus(
+        await invoker<unknown>('start_index_rebuild'),
+        'start_index_rebuild',
+      );
+    },
     async openInExternalEditor(itemId: string, kind: 'note' | 'quotation') {
       return assertString(
         await invoker<unknown>('open_in_external_editor', { itemId, kind }),
@@ -631,6 +647,52 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
         'reveal_in_file_manager',
       );
     },
+  };
+}
+
+const INDEX_REBUILD_PHASES: ReadonlySet<IndexRebuildPhase> = new Set([
+  'idle',
+  'queued',
+  'phase-a-meta',
+  'phase-b-body',
+  'ready',
+  'failed',
+]);
+
+function assertNonNegInt(val: unknown, field: string, label: string): number {
+  if (typeof val !== 'number' || !Number.isSafeInteger(val) || val < 0) {
+    throw new Error(`[IPC-CONTRACT] Malformed ${field} for ${label}`);
+  }
+  return val;
+}
+
+function assertIndexRebuildStatus(val: unknown, label: string): IndexRebuildStatus {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected IndexRebuildStatus object for ${label}`);
+  }
+  const obj = val as Record<string, unknown>;
+  if (
+    typeof obj.phase !== 'string' ||
+    !INDEX_REBUILD_PHASES.has(obj.phase as IndexRebuildPhase) ||
+    typeof obj.canRetry !== 'boolean' ||
+    (obj.error !== undefined && typeof obj.error !== 'string')
+  ) {
+    throw new Error(`[IPC-CONTRACT] Malformed IndexRebuildStatus payload for ${label}`);
+  }
+  const generation = assertNonNegInt(obj.generation, 'generation', label);
+  const totalItems = assertNonNegInt(obj.totalItems, 'totalItems', label);
+  const metaIndexed = assertNonNegInt(obj.metaIndexed, 'metaIndexed', label);
+  const bodyIndexed = assertNonNegInt(obj.bodyIndexed, 'bodyIndexed', label);
+  const degradedItems = assertNonNegInt(obj.degradedItems, 'degradedItems', label);
+  return {
+    phase: obj.phase as IndexRebuildPhase,
+    generation,
+    totalItems,
+    metaIndexed,
+    bodyIndexed,
+    degradedItems,
+    ...(obj.error !== undefined ? { error: obj.error } : {}),
+    canRetry: obj.canRetry,
   };
 }
 

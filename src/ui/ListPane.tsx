@@ -16,6 +16,7 @@ import {
   type ClipFormat,
   type ClipItem,
   type CollectionNode,
+  type IndexRebuildStatus,
   type ListEntry,
   type ListViewMode,
   MARKER_COLORS,
@@ -117,6 +118,8 @@ export interface ListPaneProps {
   readonly totalCount: number;
   readonly completeness?: QueryCompleteness;
   readonly provisionalReason?: ProvisionalReason | null;
+  readonly indexRebuildStatus?: IndexRebuildStatus | null;
+  readonly onRetryIndexRebuild?: () => void;
   readonly entries: readonly ListEntry[];
   readonly entriesByIndex: ReadonlyMap<number, ListEntry>;
   readonly revealRow: { readonly index: number } | null;
@@ -186,6 +189,8 @@ export function ListPane({
   totalCount,
   completeness = 'final',
   provisionalReason = null,
+  indexRebuildStatus = null,
+  onRetryIndexRebuild,
   entries,
   entriesByIndex,
   revealRow,
@@ -1049,6 +1054,68 @@ export function ListPane({
           </button>
         </div>
       </div>
+
+      {/* Non-blocking Two-Phase index.db rebuild progress / failure / retry banner (Slice 2D / TD-10) */}
+      {indexRebuildStatus &&
+        (indexRebuildStatus.phase === 'queued' ||
+          indexRebuildStatus.phase === 'phase-a-meta' ||
+          indexRebuildStatus.phase === 'phase-b-body' ||
+          indexRebuildStatus.phase === 'failed' ||
+          indexRebuildStatus.degradedItems > 0) &&
+        (() => {
+          const { phase, totalItems, metaIndexed, bodyIndexed, degradedItems, error, canRetry } =
+            indexRebuildStatus;
+          const isActive =
+            phase === 'queued' || phase === 'phase-a-meta' || phase === 'phase-b-body';
+          const isFailed = phase === 'failed';
+          const current = phase === 'phase-b-body' ? bodyIndexed : metaIndexed;
+          const percent =
+            totalItems > 0 ? Math.min(100, Math.round((current / totalItems) * 100)) : 0;
+          const label =
+            phase === 'queued'
+              ? `検索索引の再構築を準備中…（0 / ${totalItems.toLocaleString('ja-JP')} 件）`
+              : phase === 'phase-a-meta'
+                ? `検索索引を再構築中（1/2 メタデータ）: ${metaIndexed.toLocaleString('ja-JP')} / ${totalItems.toLocaleString('ja-JP')} 件`
+                : phase === 'phase-b-body'
+                  ? `本文索引を構築中（2/2 本文・タイトル検索可）: ${bodyIndexed.toLocaleString('ja-JP')} / ${totalItems.toLocaleString('ja-JP')} 件`
+                  : isFailed
+                    ? '検索索引の再構築に失敗しました'
+                    : `一部のファイル（${degradedItems.toLocaleString('ja-JP')} 件）を索引化できませんでした`;
+          return (
+            <div
+              className={`vw-rebuild-banner${isFailed ? ' is-error' : !isActive ? ' is-warn' : ''}`}
+              role={isFailed ? 'alert' : 'status'}
+              aria-live={isFailed ? 'assertive' : 'polite'}
+            >
+              <div className="vw-rebuild-banner-row">
+                <span className="vw-rebuild-banner-text">{label}</span>
+                {!isActive && canRetry && onRetryIndexRebuild && (
+                  <button
+                    type="button"
+                    className="vw-btn"
+                    aria-label="検索索引の再構築を再試行"
+                    onClick={onRetryIndexRebuild}
+                  >
+                    <span className="vw-control-label">再試行</span>
+                  </button>
+                )}
+              </div>
+              {isActive && (
+                <div
+                  className="vw-rebuild-progress-track"
+                  role="progressbar"
+                  aria-label="検索索引の再構築進捗"
+                  aria-valuemin={0}
+                  aria-valuemax={totalItems}
+                  aria-valuenow={current}
+                >
+                  <div className="vw-rebuild-progress-fill" style={{ width: `${percent}%` }} />
+                </div>
+              )}
+              {isFailed && error && <div className="vw-rebuild-banner-detail">{error}</div>}
+            </div>
+          );
+        })()}
 
       {/* 2-Tier Bulk Header (REQ-LIST-05) */}
       {checkedIds.length > 0 && (
