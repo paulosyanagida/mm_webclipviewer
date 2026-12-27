@@ -10,7 +10,7 @@ import type {
   IngestClipInput,
   IngestClipResult,
   ItemLinksData,
-  ListEntry,
+  ListPage,
   ListQuery,
   Marker,
   NavCounts,
@@ -28,7 +28,7 @@ export interface BackendPort {
   createCollection(name: string, parentId?: string | null): Promise<CollectionNode>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
-  queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
+  queryItemsPage(query: ListQuery): Promise<ListPage>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;

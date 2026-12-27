@@ -549,6 +549,33 @@ button {
   min-height: 32px;
 }
 
+.vw-count-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.vw-provisional-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: var(--radius-small, 2px);
+  background: var(--state-bg-warning);
+  color: var(--status-warning);
+  font-size: var(--typescale-ui-badge-size, 10px);
+  line-height: 1.4;
+}
+
+.vw-row-placeholder {
+  min-height: 76px;
+  padding: 12px;
+  pointer-events: none;
+}
+
+.vw-row-placeholder.is-card {
+  min-height: 168px;
+}
+
 .vw-filter-cluster {
   display: inline-flex;
   align-items: center;

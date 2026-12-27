@@ -211,9 +211,9 @@ describe('Slice 1D: save-success + reload-only-failure separation (REQ-DATA-03)'
     const base = new MemoryBackend();
     let failQuery = false;
     const backend = backendWithOverrides(base, {
-      queryItems: async (query) => {
+      queryItemsPage: async (query) => {
         if (failQuery) throw new Error('forced refresh failure');
-        return base.queryItems(query);
+        return base.queryItemsPage(query);
       },
     });
     const { result } = await renderController(backend);
@@ -235,9 +235,9 @@ describe('Slice 1D: save-success + reload-only-failure separation (REQ-DATA-03)'
     const base = new MemoryBackend();
     let failQuery = false;
     const backend = backendWithOverrides(base, {
-      queryItems: async (query) => {
+      queryItemsPage: async (query) => {
         if (failQuery) throw new Error('forced refresh failure');
-        return base.queryItems(query);
+        return base.queryItemsPage(query);
       },
     });
     const { result } = await renderController(backend);

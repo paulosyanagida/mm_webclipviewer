@@ -325,6 +325,133 @@ impl SearchIndex {
         hits.truncate(limit);
         Ok(hits)
     }
+
+    /// Returns the complete unordered set of item IDs matching `term` across both metadata
+    /// (Stage 1) and body (Stage 2) WITHOUT computing `bm25()` scores or temp B-tree sorting.
+    /// Used by `LibraryWorkspace::query_items_page` when sorting by saved date or title (Slice 2C).
+    pub fn search_matching_item_ids(&self, term: &str) -> CoreResult<HashSet<String>> {
+        let normalized = normalize_search_text(term.trim());
+        if normalized.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let char_len = normalized.chars().count();
+        let mut matched = HashSet::new();
+
+        if char_len == 2 {
+            {
+                let mut stmt = self
+                    .conn
+                    .prepare_cached("SELECT DISTINCT item_id FROM doc_bigrams WHERE gram = ?1")?;
+                let rows = stmt.query_map(params![normalized], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    matched.insert(row?);
+                }
+            }
+            {
+                let pattern = format!("%{}%", escape_like(&normalized));
+                let mut stmt = self.conn.prepare_cached(
+                    "
+                    SELECT m.item_id
+                    FROM doc_body b
+                    JOIN doc_meta m ON m.doc_rowid = b.doc_rowid
+                    WHERE b.body LIKE ?1 ESCAPE '\\'
+                    ",
+                )?;
+                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    matched.insert(row?);
+                }
+            }
+            return Ok(matched);
+        }
+
+        if char_len < 3 {
+            let pattern = format!("%{}%", escape_like(&normalized));
+            {
+                let mut stmt = self.conn.prepare_cached(
+                    "
+                    SELECT item_id
+                    FROM doc_meta
+                    WHERE title LIKE ?1 ESCAPE '\\'
+                       OR url LIKE ?1 ESCAPE '\\'
+                       OR quotes LIKE ?1 ESCAPE '\\'
+                       OR note LIKE ?1 ESCAPE '\\'
+                       OR tags LIKE ?1 ESCAPE '\\'
+                       OR excerpt LIKE ?1 ESCAPE '\\'
+                    ",
+                )?;
+                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    matched.insert(row?);
+                }
+            }
+            {
+                let mut stmt = self.conn.prepare_cached(
+                    "
+                    SELECT m.item_id
+                    FROM doc_body b
+                    JOIN doc_meta m ON m.doc_rowid = b.doc_rowid
+                    WHERE b.body LIKE ?1 ESCAPE '\\'
+                    ",
+                )?;
+                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
+                for row in rows {
+                    matched.insert(row?);
+                }
+            }
+            return Ok(matched);
+        }
+
+        let fts_phrase = format!("\"{}\"", normalized.replace('"', "\"\""));
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT m.item_id
+                FROM doc_meta_fts
+                JOIN doc_meta m ON m.doc_rowid = doc_meta_fts.rowid
+                WHERE doc_meta_fts MATCH ?1
+                ",
+            )?;
+            let rows = stmt.query_map(params![fts_phrase], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                matched.insert(row?);
+            }
+        }
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT m.item_id
+                FROM doc_body_fts
+                JOIN doc_meta m ON m.doc_rowid = doc_body_fts.rowid
+                WHERE doc_body_fts MATCH ?1
+                ",
+            )?;
+            let rows = stmt.query_map(params![fts_phrase], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                matched.insert(row?);
+            }
+        }
+        Ok(matched)
+    }
+
+    /// Reads the indexed `(note, body)` text for a single page item when physical companion
+    /// or body files are absent (e.g., synthetic index-seeded fixtures). Never called off-page.
+    pub fn get_indexed_note_and_body(&self, item_id: &str) -> CoreResult<Option<(String, String)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "
+            SELECT m.note, COALESCE(b.body, '')
+            FROM doc_meta m
+            LEFT JOIN doc_body b ON b.doc_rowid = m.doc_rowid
+            WHERE m.item_id = ?1
+            ",
+        )?;
+        let mut rows = stmt.query(params![item_id])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some((row.get(0)?, row.get(1)?)))
+        } else {
+            Ok(None)
+        }
+    }
 }
 
 fn sqlite_limit(limit: usize) -> i64 {

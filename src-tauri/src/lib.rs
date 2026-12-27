@@ -62,7 +62,7 @@ pub fn run() {
             commands::list_collections,
             commands::list_known_tags,
             commands::get_nav_counts,
-            commands::query_items,
+            commands::query_items_page,
             commands::get_item,
             commands::get_original_html,
             commands::get_markers,

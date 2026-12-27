@@ -12,18 +12,21 @@ use crate::companion::{
     format_note_for_disk, parse_quotation_markdown, serialize_quotation_markdown,
     strip_note_disk_header, write_bytes_atomic, write_text_atomic,
 };
-use crate::index::SearchIndex;
+use crate::index::{SearchIndex, normalize_search_text};
 use crate::model::{
     AppSettings, BackupResult, BundleChild, CatalogBundleChild, CatalogRecord, ClipFormat,
     ClipItem, CollectionNode, ConflictResolution, ConflictResolutionResult, DuplicatePolicy,
     ExternalNoteChange, IndexDocument, IngestClipInput, IngestClipResult, ItemLinksData, ListEntry,
-    ListQuery, Marker, MarkerColor, NavCounts,
+    ListPage, ListQuery, Marker, MarkerColor, NavCounts, QueryCompleteness,
 };
 use crate::patch::{
     PatchApplyReport, PatchConflict, WebclipPatch, WebclipPatchOutOfScope, hash_text_deterministic,
 };
-use crate::query::{match_clip_item, parse_search_query, sort_list_entries};
-use crate::state::{StateStore, normalize_canonical_url};
+use crate::query::{
+    compute_match_reason_and_snippet_lazy, days_to_iso_date, parse_iso_date_days,
+    parse_search_query,
+};
+use crate::state::{StateStore, StructuredListFilter, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
 
 /// Baseline for one item's note content as of workspace-session start (Slice 1C).
@@ -279,6 +282,7 @@ pub struct LibraryWorkspace {
     content_item_ids_since_baseline: HashSet<String>,
     structure_changes_since_baseline: usize,
     note_file_reads: std::cell::Cell<u64>,
+    body_file_reads: std::cell::Cell<u64>,
     session_opened_at: SystemTime,
 }
 
@@ -390,6 +394,7 @@ impl LibraryWorkspace {
             content_item_ids_since_baseline: HashSet::new(),
             structure_changes_since_baseline: 0,
             note_file_reads: std::cell::Cell::new(0),
+            body_file_reads: std::cell::Cell::new(0),
             session_opened_at: SystemTime::now(),
         };
         // The rebuild gate must key on *any* non-purged content, trashed rows included:
@@ -498,12 +503,10 @@ impl LibraryWorkspace {
         self.state.get_bundle_children(bundle_id)
     }
 
-    /// Reads `<file_stem>_note.md` (stripping the leading `# <title>_note` H1 header) with path-traversal protection.
-    pub fn get_note(&self, item_id: &str) -> CoreResult<String> {
-        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
-            return Ok(String::new());
-        };
-        let Some(note_path) = self.resolve_note_path(&item)? else {
+    /// Reads `<file_stem>_note.md` for an already-loaded `ClipItem` without re-querying
+    /// `state.db` (Slice 2C: keeps paged search snippet hydration free of per-item SQL).
+    fn read_note_for_item(&self, item: &ClipItem) -> CoreResult<String> {
+        let Some(note_path) = self.resolve_note_path(item)? else {
             return Ok(String::new());
         };
         if !self.is_safe_workspace_regular_file(&note_path) {
@@ -517,6 +520,14 @@ impl LibraryWorkspace {
         Ok(strip_note_disk_header(&raw))
     }
 
+    /// Reads `<file_stem>_note.md` (stripping the leading `# <title>_note` H1 header) with path-traversal protection.
+    pub fn get_note(&self, item_id: &str) -> CoreResult<String> {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
+            return Ok(String::new());
+        };
+        self.read_note_for_item(&item)
+    }
+
     /// Number of `_note.md` file reads performed through `get_note` since the last reset
     /// (Slice 1C diagnostics; zero at workspace open after the lazy-baseline redesign).
     pub fn note_file_read_count(&self) -> u64 {
@@ -526,6 +537,17 @@ impl LibraryWorkspace {
     /// Resets the diagnostic `_note.md` read counter.
     pub fn reset_note_file_read_count(&self) {
         self.note_file_reads.set(0);
+    }
+
+    /// Number of `article.md` body file reads performed through `read_item_body` since the
+    /// last reset (Slice 2C diagnostics: paged queries never touch off-page body files).
+    pub fn body_file_read_count(&self) -> u64 {
+        self.body_file_reads.get()
+    }
+
+    /// Resets the diagnostic `article.md` body read counter.
+    pub fn reset_body_file_read_count(&self) {
+        self.body_file_reads.set(0);
     }
 
     /// Rebuilds the fully derivative `index.db` from projected catalog metadata, clip files,
@@ -582,181 +604,230 @@ impl LibraryWorkspace {
         Ok(count)
     }
 
-    /// Queries active items combining left nav, toolbar filters, structured operators,
-    /// Two-Tier SQLite `SearchIndex` candidate narrowing, match reason/snippet extraction,
-    /// deterministic sorting, and optional pagination (`offset`/`limit`).
-    pub fn query_items(
+    /// Queries items combining left nav, toolbar filters, structured operators, and Two-Tier
+    /// SQLite `SearchIndex` candidate narrowing, returning `(totalCount, page)` under identical
+    /// query conditions (Slice 2C / TD-07 / `06-search-contract.md` §6).
+    ///
+    /// - Off-page `article.md` / `_note.md` files are NEVER read from disk.
+    /// - Candidate rows, tags, and page markers are fetched in bulk (zero N+1 SQL).
+    /// - Slice 2C always returns `completeness: QueryCompleteness::Final`.
+    pub fn query_items_page(
         &self,
         query: &ListQuery,
         reference_iso_date: &str,
-    ) -> CoreResult<Vec<ListEntry>> {
-        let has_toolbar_filters = query.formats.as_ref().is_some_and(|v| !v.is_empty())
-            || query.tags.as_ref().is_some_and(|v| !v.is_empty())
-            || query.colors.as_ref().is_some_and(|v| !v.is_empty());
-
-        if query.search.trim().is_empty()
-            && !has_toolbar_filters
-            && matches!(query.nav.as_str(), "all" | "unread" | "fav" | "noted")
-            && matches!(
-                query.sort,
-                crate::model::SortOption::SavedDesc | crate::model::SortOption::SavedAsc
-            )
-            && let Some(limit) = query.limit
-        {
-            let ascending = matches!(query.sort, crate::model::SortOption::SavedAsc);
-            let rows = self.state.load_active_page_by_saved(
-                &query.nav,
-                ascending,
-                limit,
-                query.offset.unwrap_or(0),
-            )?;
-            return Ok(rows
-                .into_iter()
-                .map(|row| ListEntry {
-                    item: row.item,
-                    quote_count: row.quote_count,
-                    has_note: row.has_note,
-                    match_reason: String::new(),
-                    match_snippet: String::new(),
-                })
-                .collect());
-        }
+    ) -> CoreResult<ListPage> {
+        let offset = query.offset.unwrap_or(0);
+        let empty_page = || ListPage {
+            items: Vec::new(),
+            total_count: 0,
+            offset,
+            limit: query.limit.unwrap_or(0),
+            has_more: false,
+            completeness: QueryCompleteness::Final,
+            provisional_reason: None,
+        };
 
         let parsed = parse_search_query(&query.search);
 
-        // When free-text terms exist, narrow candidates via Two-Tier SearchIndex first
-        let candidate_ids: Option<Vec<String>> = if parsed.text.is_empty() {
+        // Build structured SQL filter clauses matching `06-search-contract.md` §1.
+        let mut filter = StructuredListFilter {
+            trashed: query.nav == "trash",
+            ..Default::default()
+        };
+
+        if query.nav == "unread" {
+            filter.unread_only = true;
+        } else if query.nav == "fav" {
+            filter.fav_only = true;
+        } else if query.nav == "noted" {
+            filter.noted_only = true;
+        } else if let Some(col_id) = query.nav.strip_prefix("col-") {
+            filter.nav_collection_id_or_name = Some(col_id.to_string());
+        } else if let Some(tag) = query.nav.strip_prefix("tag-") {
+            filter.nav_tag = Some(tag.to_string());
+        } else if let Some(color_raw) = query.nav.strip_prefix("color-") {
+            filter.nav_color = Some(MarkerColor::normalize(color_raw));
+        }
+
+        if let Some(formats) = &query.formats
+            && !formats.is_empty()
+        {
+            filter.toolbar_formats = formats.clone();
+        }
+        if let Some(tags) = &query.tags
+            && !tags.is_empty()
+        {
+            filter.toolbar_tags = tags.clone();
+        }
+        if let Some(colors) = &query.colors
+            && !colors.is_empty()
+        {
+            filter.toolbar_colors = colors.clone();
+        }
+
+        if !parsed.types.is_empty() {
+            let valid: Vec<ClipFormat> = parsed
+                .types
+                .iter()
+                .filter_map(|t| ClipFormat::parse(t))
+                .collect();
+            if valid.is_empty() {
+                return Ok(empty_page());
+            }
+            filter.parsed_types = valid;
+        }
+
+        if !parsed.cols.is_empty() {
+            let wanted: HashSet<String> = parsed
+                .cols
+                .iter()
+                .map(|c| normalize_search_text(c))
+                .collect();
+            let matching_ids: Vec<String> = self
+                .state
+                .list_collection_id_names()?
+                .into_iter()
+                .filter(|(_, name)| wanted.contains(&normalize_search_text(name)))
+                .map(|(id, _)| id)
+                .collect();
+            if matching_ids.is_empty() {
+                return Ok(empty_page());
+            }
+            filter.parsed_collection_ids = Some(matching_ids);
+        }
+
+        if !parsed.tags.is_empty() {
+            let all_tags = self.state.list_all_tag_names()?;
+            for wanted_tag in &parsed.tags {
+                let matching: Vec<String> = all_tags
+                    .iter()
+                    .filter(|t| normalize_search_text(t) == *wanted_tag)
+                    .cloned()
+                    .collect();
+                if matching.is_empty() {
+                    return Ok(empty_page());
+                }
+                filter.parsed_tag_groups.push(matching);
+            }
+        }
+
+        if parsed.flags.iter().any(|f| f == "unread") {
+            filter.unread_only = true;
+        }
+        if parsed.flags.iter().any(|f| f == "fav") {
+            filter.fav_only = true;
+        }
+        let want_local = parsed.flags.iter().any(|f| f == "local");
+        let want_link = parsed.flags.iter().any(|f| f == "link");
+        if want_local && want_link {
+            return Ok(empty_page());
+        }
+        if want_local {
+            filter.link_only = Some(false);
+        } else if want_link {
+            filter.link_only = Some(true);
+        }
+
+        if let Some(saved_days) = parsed.saved_days {
+            if saved_days < 0 {
+                return Ok(empty_page());
+            }
+            let Some(ref_days) = parse_iso_date_days(reference_iso_date) else {
+                return Ok(empty_page());
+            };
+            let min_iso = days_to_iso_date(ref_days - saved_days);
+            let max_iso = days_to_iso_date(ref_days);
+            filter.saved_date_range = Some((min_iso, max_iso));
+        }
+
+        // When free-text terms exist, intersect exact matching IDs from Two-Tier `SearchIndex`
+        // without computing `bm25` scores or sorting all 30k candidates.
+        let candidate_ids: Option<HashSet<String>> = if parsed.text.is_empty() {
             None
         } else {
             let mut intersected: Option<HashSet<String>> = None;
             for term in &parsed.text {
-                let hits = self.index.search(term, usize::MAX)?;
-                let ids: HashSet<String> = hits.into_iter().map(|h| h.item_id).collect();
+                let ids = self.index.search_matching_item_ids(term)?;
                 intersected = Some(match intersected {
                     None => ids,
-                    Some(prev) => prev.intersection(&ids).cloned().collect(),
+                    Some(mut prev) => {
+                        prev.retain(|id| ids.contains(id));
+                        prev
+                    }
                 });
+                if intersected.as_ref().is_some_and(HashSet::is_empty) {
+                    return Ok(empty_page());
+                }
             }
-            Some(intersected.unwrap_or_default().into_iter().collect())
+            Some(intersected.unwrap_or_default())
         };
 
-        let stored_rows = if query.nav == "trash" {
-            let mut rows = self.state.load_trashed_rows()?;
-            if let Some(ref ids) = candidate_ids {
-                let allowed: HashSet<&str> = ids.iter().map(String::as_str).collect();
-                rows.retain(|r| allowed.contains(r.item.id.as_str()));
-            }
-            rows
-        } else {
-            self.state.load_active_rows(candidate_ids.as_deref())?
-        };
-        let need_markers = !parsed.text.is_empty()
-            || query.nav.starts_with("color-")
-            || query.colors.as_ref().is_some_and(|c| !c.is_empty());
-        let markers_by_item: HashMap<String, Vec<Marker>> = if !need_markers {
-            HashMap::new()
-        } else if candidate_ids.is_some() {
-            let mut map = HashMap::with_capacity(stored_rows.len());
-            for r in &stored_rows {
-                if r.quote_count > 0 {
-                    map.insert(r.item.id.clone(), self.state.get_markers(&r.item.id)?);
-                }
-            }
-            map
-        } else {
-            self.state.get_all_markers_grouped()?
-        };
+        let (total_count, page_rows) = self.state.query_structured_page(
+            &filter,
+            candidate_ids.as_ref(),
+            query.sort,
+            offset,
+            query.limit,
+        )?;
 
-        let mut entries = Vec::new();
-        for mut row in stored_rows {
-            // Left nav filter
-            if query.nav == "unread" && !row.item.unread {
-                continue;
-            }
-            if query.nav == "fav" && !row.item.fav {
-                continue;
-            }
-            if query.nav == "noted" && !row.has_note {
-                continue;
-            }
-            if let Some(col_id) = query.nav.strip_prefix("col-") {
-                if row.collection_id != col_id && row.item.collection != col_id {
-                    continue;
-                }
-            } else if let Some(tag) = query.nav.strip_prefix("tag-") {
-                if !row.item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
-                    continue;
-                }
-            } else if let Some(color_raw) = query.nav.strip_prefix("color-") {
-                let target = MarkerColor::normalize(color_raw);
-                let item_mks = markers_by_item
-                    .get(&row.item.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if !item_mks.iter().any(|m| m.color == target) {
-                    continue;
-                }
-            }
-
-            // Toolbar multi-select filters
-            if let Some(formats) = &query.formats
-                && !formats.is_empty()
-                && !formats.contains(&row.item.format)
-            {
-                continue;
-            }
-            if let Some(tags) = &query.tags
-                && !tags.is_empty()
-                && !row
-                    .item
-                    .tags
+        // Hydrate match_reason / match_snippet ONLY for the returned page slice (<= limit).
+        let markers_by_item: HashMap<String, Vec<Marker>> =
+            if !parsed.text.is_empty() && !page_rows.is_empty() {
+                let quote_ids: Vec<String> = page_rows
                     .iter()
-                    .any(|t| tags.iter().any(|wanted| t.eq_ignore_ascii_case(wanted)))
-            {
-                continue;
-            }
-            if let Some(colors) = &query.colors
-                && !colors.is_empty()
-            {
-                let item_mks = markers_by_item
-                    .get(&row.item.id)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                if !item_mks.iter().any(|m| colors.contains(&m.color)) {
-                    continue;
-                }
-            }
-
-            let item_mks = markers_by_item
-                .get(&row.item.id)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            let (match_reason, match_snippet) = if query.search.trim().is_empty() {
-                (String::new(), String::new())
+                    .filter(|r| r.quote_count > 0)
+                    .map(|r| r.item.id.clone())
+                    .collect();
+                self.state.load_markers_for_items(&quote_ids)?
             } else {
-                let note_text = if !parsed.text.is_empty() && row.has_note {
-                    self.resolve_note_path(&row.item)
-                        .ok()
-                        .flatten()
-                        .and_then(|p| fs::read_to_string(p).ok())
-                        .map(|raw| strip_note_disk_header(&raw))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                };
-                if !parsed.text.is_empty() {
-                    row.item.body = self.read_item_body(&row.item).unwrap_or_default();
-                }
-                let outcome =
-                    match_clip_item(&row.item, &parsed, item_mks, &note_text, reference_iso_date);
-                if !outcome.ok {
-                    continue;
-                }
-                (outcome.reason, outcome.snippet)
+                HashMap::new()
             };
 
-            entries.push(ListEntry {
+        let first_term = parsed.text.first().map(String::as_str);
+        let mut items = Vec::with_capacity(page_rows.len());
+        for row in page_rows {
+            let (match_reason, match_snippet) = if let Some(term) = first_term {
+                let item_mks = markers_by_item
+                    .get(&row.item.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                compute_match_reason_and_snippet_lazy(
+                    &row.item,
+                    term,
+                    item_mks,
+                    || {
+                        if !row.has_note {
+                            return String::new();
+                        }
+                        let disk = self.read_note_for_item(&row.item).unwrap_or_default();
+                        if !disk.is_empty() {
+                            return disk;
+                        }
+                        self.index
+                            .get_indexed_note_and_body(&row.item.id)
+                            .ok()
+                            .flatten()
+                            .map(|(note, _)| note)
+                            .unwrap_or_default()
+                    },
+                    || {
+                        let disk = self.read_item_body(&row.item).unwrap_or_default();
+                        if !disk.is_empty() {
+                            return disk;
+                        }
+                        self.index
+                            .get_indexed_note_and_body(&row.item.id)
+                            .ok()
+                            .flatten()
+                            .map(|(_, body)| body)
+                            .unwrap_or_default()
+                    },
+                )
+            } else {
+                (String::new(), String::new())
+            };
+
+            items.push(ListEntry {
                 item: row.item,
                 quote_count: row.quote_count,
                 has_note: row.has_note,
@@ -765,18 +836,26 @@ impl LibraryWorkspace {
             });
         }
 
-        sort_list_entries(&mut entries, query.sort);
+        let effective_limit = query.limit.unwrap_or(items.len());
+        let has_more = (offset as u64).saturating_add(items.len() as u64) < total_count;
+        Ok(ListPage {
+            items,
+            total_count,
+            offset,
+            limit: effective_limit,
+            has_more,
+            completeness: QueryCompleteness::Final,
+            provisional_reason: None,
+        })
+    }
 
-        if let Some(offset) = query.offset {
-            if offset >= entries.len() {
-                return Ok(Vec::new());
-            }
-            entries = entries.split_off(offset);
-        }
-        if let Some(limit) = query.limit {
-            entries.truncate(limit);
-        }
-        Ok(entries)
+    /// Convenience wrapper returning only the item slice of `query_items_page`.
+    pub fn query_items(
+        &self,
+        query: &ListQuery,
+        reference_iso_date: &str,
+    ) -> CoreResult<Vec<ListEntry>> {
+        Ok(self.query_items_page(query, reference_iso_date)?.items)
     }
 
     pub fn toggle_fav(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
@@ -4107,10 +4186,17 @@ impl LibraryWorkspace {
             .collect::<Vec<_>>()
             .join("\n");
         let body = self.read_item_body(&item).unwrap_or_default();
+        let indexed_url = if item.host.is_empty()
+            || normalize_search_text(&item.url).contains(&normalize_search_text(&item.host))
+        {
+            item.url
+        } else {
+            format!("{} {}", item.host, item.url)
+        };
         Ok(Some(IndexDocument {
             item_id: item.id,
             title: item.title,
-            url: item.url,
+            url: indexed_url,
             quotes,
             note,
             body,
@@ -4137,6 +4223,7 @@ impl LibraryWorkspace {
         // parent — must never have its workspace-external target read into memory,
         // returned as the item body, or indexed into search.
         if self.is_safe_workspace_regular_file(&candidate) {
+            self.body_file_reads.set(self.body_file_reads.get() + 1);
             return Ok(fs::read_to_string(candidate)?);
         }
         Ok(String::new())

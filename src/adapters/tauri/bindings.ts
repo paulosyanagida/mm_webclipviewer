@@ -7,11 +7,12 @@ import {
   type CollectionNode,
   type ConflictResolution,
   type ConflictResolutionResult,
+  DEFAULT_LIST_PAGE_SIZE,
   type ExternalNoteChange,
   type IngestClipInput,
   type IngestClipResult,
   type ItemLinksData,
-  type ListEntry,
+  type ListPage,
   type ListQuery,
   type Marker,
   type NavCounts,
@@ -78,7 +79,7 @@ export interface TauriIpcBindings {
   createCollection(name: string, parentId?: string | null): Promise<CollectionNode>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
-  queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
+  queryItemsPage(query: ListQuery): Promise<ListPage>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
@@ -145,6 +146,30 @@ function assertNavCounts(val: unknown): NavCounts {
     throw new Error('[IPC-CONTRACT] Malformed NavCounts payload');
   }
   return val as NavCounts;
+}
+
+function assertListPage(val: unknown): ListPage {
+  if (!val || typeof val !== 'object') {
+    throw new Error('[IPC-CONTRACT] Expected ListPage object for query_items_page');
+  }
+  const obj = val as Record<string, unknown>;
+  const validReason =
+    obj.provisionalReason === undefined ||
+    obj.provisionalReason === 'index-rebuilding' ||
+    obj.provisionalReason === 'body-index-pending' ||
+    obj.provisionalReason === 'index-degraded';
+  if (
+    !Array.isArray(obj.items) ||
+    typeof obj.totalCount !== 'number' ||
+    typeof obj.offset !== 'number' ||
+    typeof obj.limit !== 'number' ||
+    typeof obj.hasMore !== 'boolean' ||
+    (obj.completeness !== 'final' && obj.completeness !== 'provisional') ||
+    !validReason
+  ) {
+    throw new Error('[IPC-CONTRACT] Malformed ListPage payload for query_items_page');
+  }
+  return val as ListPage;
 }
 
 function assertPatchReport(val: unknown): PatchApplyReport {
@@ -278,11 +303,13 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     async getNavCounts() {
       return assertNavCounts(await invoker<unknown>('get_nav_counts'));
     },
-    async queryItems(query: ListQuery) {
-      return assertArray<ListEntry>(
-        await invoker<unknown>('query_items', { query }),
-        'query_items',
-      );
+    async queryItemsPage(query: ListQuery) {
+      const boundedQuery: ListQuery = {
+        ...query,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? DEFAULT_LIST_PAGE_SIZE,
+      };
+      return assertListPage(await invoker<unknown>('query_items_page', { query: boundedQuery }));
     },
     async getItem(id: string) {
       const res = await invoker<ClipItem | null>('get_item', { id });

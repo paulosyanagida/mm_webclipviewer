@@ -13,12 +13,15 @@ import {
   type CollectionNode,
   type ConflictResolution,
   DEFAULT_APP_SETTINGS,
+  DEFAULT_LIST_PAGE_SIZE,
   type DocViewMode,
   type IngestClipInput,
   type IngestClipResult,
   type InspectorTab,
   type ItemLinksData,
   type ListEntry,
+  type ListPage,
+  type ListQuery,
   type ListViewMode,
   type Marker,
   type MarkerColor,
@@ -27,6 +30,8 @@ import {
   normalizeMarkerColor,
   type ParsedSearchQuery,
   type PatchApplyReport,
+  type ProvisionalReason,
+  type QueryCompleteness,
   type RuntimeCapabilities,
   type SortOption,
   type ThemeMode,
@@ -54,6 +59,39 @@ export const PANE_BOUNDS = {
 
 const PANE_STORAGE_KEY = 'mm-webclipviewer:pane-widths:v1';
 const LOADING_SKELETON_DELAY_MS = 400;
+const MAX_CONCURRENT_RANGE_PAGES = 4;
+
+/**
+ * Merges a fetched `ListPage` into the sparse index map while removing any stale slot
+ * holding a duplicate `item.id` so page-boundary overlap can never render duplicate rows.
+ */
+function mergePageIntoIndexMap(
+  prev: ReadonlyMap<number, ListEntry>,
+  page: ListPage,
+): Map<number, ListEntry> {
+  const next = new Map(prev);
+  const incomingIds = new Set(page.items.map((entry) => entry.item.id));
+  if (incomingIds.size > 0) {
+    for (const [idx, existing] of next) {
+      if (incomingIds.has(existing.item.id)) {
+        next.delete(idx);
+      }
+    }
+  }
+  for (let i = 0; i < page.items.length; i += 1) {
+    const entry = page.items[i];
+    if (entry) {
+      next.set(page.offset + i, entry);
+    }
+  }
+  // Drop any indices beyond the latest authoritative totalCount.
+  for (const idx of next.keys()) {
+    if (idx >= page.totalCount) {
+      next.delete(idx);
+    }
+  }
+  return next;
+}
 
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(val)));
@@ -161,6 +199,10 @@ export interface ViewerState {
   readonly knownTags: readonly string[];
   readonly navCounts: NavCounts | null;
   readonly entries: readonly ListEntry[];
+  readonly entriesByIndex: ReadonlyMap<number, ListEntry>;
+  readonly totalCount: number;
+  readonly queryCompleteness: QueryCompleteness;
+  readonly provisionalReason: ProvisionalReason | null;
   readonly selectedId: string | null;
   readonly selectedItem: ClipItem | null;
   readonly ingestNotice: IngestNotice | null;
@@ -221,6 +263,7 @@ export interface ViewerActions {
   readonly setPaletteOpen: (open: boolean) => void;
   readonly selectItem: (id: string, openMobileDoc?: boolean) => void;
   readonly selectRelative: (delta: -1 | 1) => void;
+  readonly ensureRangeLoaded: (startIndex: number, endIndex: number) => void;
   readonly openIngestedItem: (openMobileDoc?: boolean) => void;
   readonly dismissIngestNotice: () => void;
   readonly toggleBundleExpand: (bundleId: string) => Promise<boolean>;
@@ -356,7 +399,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [collections, setCollections] = useState<readonly CollectionNode[]>([]);
   const [knownTags, setKnownTags] = useState<readonly string[]>([]);
   const [navCounts, setNavCounts] = useState<NavCounts | null>(null);
-  const [entries, setEntries] = useState<readonly ListEntry[]>([]);
+  const [entriesByIndex, setEntriesByIndex] = useState<ReadonlyMap<number, ListEntry>>(
+    () => new Map(),
+  );
+  const [totalCount, setTotalCount] = useState(0);
+  const [queryCompleteness, setQueryCompleteness] = useState<QueryCompleteness>('final');
+  const [provisionalReason, setProvisionalReason] = useState<ProvisionalReason | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<ClipItem | null>(null);
   const [ingestNotice, setIngestNotice] = useState<IngestNotice | null>(null);
@@ -396,6 +444,17 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [undoCount, setUndoCount] = useState(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState('');
   const requestSeqRef = useRef(0);
+  const activeListSeqRef = useRef(0);
+  const lastQueryKeyRef = useRef('');
+  const loadedPagesRef = useRef<Set<number>>(new Set());
+  const inFlightPagesRef = useRef<Map<number, Promise<readonly ListEntry[]>>>(new Map());
+  const entriesByIndexRef = useRef<ReadonlyMap<number, ListEntry>>(new Map());
+  const totalCountRef = useRef(0);
+  const visiblePageWindowRef = useRef<{ startPage: number; endPage: number }>({
+    startPage: 0,
+    endPage: 0,
+  });
+  const relativeNavSeqRef = useRef(0);
   const detailRequestSeqRef = useRef(0);
   const undoStackRef = useRef<UndoStackState>(createUndoStack());
   const undoInFlightRef = useRef(false);
@@ -404,6 +463,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const loadedDetailItemIdRef = useRef<string | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const lastCheckedIdRef = useRef<string | null>(null);
+
+  const entries = useMemo<readonly ListEntry[]>(() => {
+    if (entriesByIndex.size === 0) return [];
+    return [...entriesByIndex.entries()].sort((a, b) => a[0] - b[0]).map(([, entry]) => entry);
+  }, [entriesByIndex]);
 
   const theme = settings.theme;
 
@@ -485,11 +549,76 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setOperationError(null);
   }, []);
 
+  const buildListQuery = useCallback(
+    (offset: number, limit = DEFAULT_LIST_PAGE_SIZE): ListQuery => ({
+      nav,
+      search: committedSearch,
+      sort,
+      ...(filterFormats.length > 0 ? { formats: filterFormats } : {}),
+      ...(filterTags.length > 0 ? { tags: filterTags } : {}),
+      ...(filterColors.length > 0 ? { colors: filterColors } : {}),
+      offset,
+      limit,
+    }),
+    [nav, committedSearch, sort, filterFormats, filterTags, filterColors],
+  );
+
+  const queryKey = useMemo(
+    () =>
+      JSON.stringify({
+        nav,
+        search: committedSearch,
+        sort,
+        formats: filterFormats,
+        tags: filterTags,
+        colors: filterColors,
+      }),
+    [nav, committedSearch, sort, filterFormats, filterTags, filterColors],
+  );
+
   const refreshList = useCallback(
-    async (options: { preserveSelection?: boolean } = {}) => {
+    async (
+      options: { preserveSelection?: boolean } = {},
+    ): Promise<
+      { readonly page: ListPage; readonly loadedEntries: readonly ListEntry[] } | undefined
+    > => {
       if (!backend) return undefined;
       const seq = ++requestSeqRef.current;
+      const queryChanged = lastQueryKeyRef.current !== queryKey;
+      lastQueryKeyRef.current = queryKey;
       setErrorMessage(null);
+
+      // Determine which pages to refresh: always page 0 (limit=50). On same-query mutations
+      // (e.g., fav/read/tag while scrolled to page 2), also refresh the selected item's page
+      // first plus the currently visible window so the viewport updates in place without
+      // jumping selection back to #0.
+      const pagesToFetch: number[] = [0];
+      if (queryChanged) {
+        visiblePageWindowRef.current = { startPage: 0, endPage: 0 };
+      } else {
+        const extra: number[] = [];
+        const addExtra = (p: number) => {
+          if (p > 0 && !extra.includes(p)) extra.push(p);
+        };
+        const currentSelected = selectedIdRef.current;
+        if (currentSelected) {
+          for (const [idx, entry] of entriesByIndexRef.current) {
+            if (entry.item.id === currentSelected) {
+              addExtra(Math.floor(idx / DEFAULT_LIST_PAGE_SIZE));
+              break;
+            }
+          }
+        }
+        const { startPage, endPage } = visiblePageWindowRef.current;
+        for (let p = startPage; p <= Math.min(endPage, startPage + 1); p += 1) {
+          addExtra(p);
+        }
+        for (const p of extra.slice(0, 3)) {
+          pagesToFetch.push(p);
+        }
+      }
+
+      inFlightPagesRef.current.clear();
 
       // REQ-LIST-06: Show SkeletonRow only when loading exceeds 400ms
       const timer = window.setTimeout(() => {
@@ -497,35 +626,65 @@ export function useViewerController(injectedBackend?: BackendPort): {
       }, LOADING_SKELETON_DELAY_MS);
 
       try {
-        const [cols, tags, counts, rows] = await Promise.all([
+        const [cols, tags, counts, ...pages] = await Promise.all([
           backend.listCollections(),
           backend.listKnownTags(),
           backend.getNavCounts(),
-          backend.queryItems({
-            nav,
-            search: committedSearch,
-            sort,
-            ...(filterFormats.length > 0 ? { formats: filterFormats } : {}),
-            ...(filterTags.length > 0 ? { tags: filterTags } : {}),
-            ...(filterColors.length > 0 ? { colors: filterColors } : {}),
-          }),
+          ...pagesToFetch.map((p) =>
+            backend.queryItemsPage(buildListQuery(p * DEFAULT_LIST_PAGE_SIZE)),
+          ),
         ]);
         window.clearTimeout(timer);
-        if (requestSeqRef.current !== seq) return;
+        if (requestSeqRef.current !== seq) return undefined;
+
+        const firstPage = pages[0];
+        if (!firstPage) return undefined;
+
+        let nextMap: Map<number, ListEntry> = new Map();
+        const loadedPageSet = new Set<number>();
+        for (let i = 0; i < pages.length; i += 1) {
+          const page = pages[i];
+          const pageIdx = pagesToFetch[i];
+          if (page && pageIdx !== undefined) {
+            nextMap = mergePageIntoIndexMap(nextMap, page);
+            if (page.offset < page.totalCount || pageIdx === 0) {
+              loadedPageSet.add(pageIdx);
+            }
+          }
+        }
+
+        activeListSeqRef.current = seq;
+        loadedPagesRef.current = loadedPageSet;
+        entriesByIndexRef.current = nextMap;
+        totalCountRef.current = firstPage.totalCount;
+
+        const loadedEntries = [...nextMap.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, entry]) => entry);
+
         setIsLoading(false);
         setCollections(cols);
         setKnownTags(tags);
         setNavCounts(counts);
-        setEntries(rows);
+        setTotalCount(firstPage.totalCount);
+        setQueryCompleteness(firstPage.completeness);
+        setProvisionalReason(firstPage.provisionalReason ?? null);
+        setEntriesByIndex(nextMap);
+
         setCheckedIds((prev) => {
           if (prev.length === 0) return prev;
-          const present = new Set(rows.map((r) => r.item.id));
-          const filtered = prev.filter((id) => present.has(id));
-          return filtered.length === prev.length ? prev : filtered;
+          if (firstPage.totalCount === 0) return [];
+          if (queryChanged || firstPage.totalCount <= loadedEntries.length) {
+            const present = new Set(loadedEntries.map((r) => r.item.id));
+            const filtered = prev.filter((id) => present.has(id));
+            return filtered.length === prev.length ? prev : filtered;
+          }
+          return prev;
         });
+
         setSelectedItem((prev) => {
           if (!prev) return prev;
-          const row = rows.find((r) => r.item.id === prev.id);
+          const row = loadedEntries.find((r) => r.item.id === prev.id);
           if (!row) return prev;
           return {
             ...row.item,
@@ -533,22 +692,101 @@ export function useViewerController(injectedBackend?: BackendPort): {
             ...(prev.originalHtml ? { originalHtml: prev.originalHtml } : {}),
           };
         });
+
         setSelectedId((prev) => {
-          if (prev && (options.preserveSelection || rows.some((r) => r.item.id === prev))) {
+          if (
+            prev &&
+            (options.preserveSelection || loadedEntries.some((r) => r.item.id === prev))
+          ) {
             return prev;
           }
-          return rows[0]?.item.id ?? null;
+          return loadedEntries[0]?.item.id ?? null;
         });
-        return rows;
+
+        return { page: firstPage, loadedEntries };
       } catch (err) {
         window.clearTimeout(timer);
-        if (requestSeqRef.current !== seq) return;
+        if (requestSeqRef.current !== seq) return undefined;
         setIsLoading(false);
         setErrorMessage(err instanceof Error ? err.message : String(err));
         return undefined;
       }
     },
-    [backend, nav, committedSearch, sort, filterFormats, filterTags, filterColors],
+    [backend, buildListQuery, queryKey],
+  );
+
+  const loadPage = useCallback(
+    async (pageIdx: number): Promise<readonly ListEntry[]> => {
+      if (!backend || pageIdx < 0) return [];
+      const seq = activeListSeqRef.current;
+      if (seq === 0 || requestSeqRef.current !== seq) return [];
+      const offset = pageIdx * DEFAULT_LIST_PAGE_SIZE;
+      if (offset >= totalCountRef.current) return [];
+
+      if (loadedPagesRef.current.has(pageIdx)) {
+        const cached: ListEntry[] = [];
+        for (let i = 0; i < DEFAULT_LIST_PAGE_SIZE; i += 1) {
+          const entry = entriesByIndexRef.current.get(offset + i);
+          if (entry) cached.push(entry);
+        }
+        return cached;
+      }
+
+      const existing = inFlightPagesRef.current.get(pageIdx);
+      if (existing) return existing;
+
+      const req = backend
+        .queryItemsPage(buildListQuery(offset, DEFAULT_LIST_PAGE_SIZE))
+        .then((page) => {
+          if (requestSeqRef.current !== seq || activeListSeqRef.current !== seq) {
+            return [];
+          }
+          inFlightPagesRef.current.delete(pageIdx);
+          loadedPagesRef.current.add(pageIdx);
+          const merged = mergePageIntoIndexMap(entriesByIndexRef.current, page);
+          entriesByIndexRef.current = merged;
+          totalCountRef.current = page.totalCount;
+          setTotalCount(page.totalCount);
+          setQueryCompleteness(page.completeness);
+          setProvisionalReason(page.provisionalReason ?? null);
+          setEntriesByIndex(merged);
+          return page.items;
+        })
+        .catch((err) => {
+          if (requestSeqRef.current === seq) {
+            inFlightPagesRef.current.delete(pageIdx);
+            reportOperationError('一覧ページの読み込み', err);
+          }
+          return [];
+        });
+
+      inFlightPagesRef.current.set(pageIdx, req);
+      return req;
+    },
+    [backend, buildListQuery, reportOperationError],
+  );
+
+  const ensureRangeLoaded = useCallback(
+    (startIndex: number, endIndex: number) => {
+      const total = totalCountRef.current;
+      if (!backend || total <= 0) return;
+      if (activeListSeqRef.current === 0 || requestSeqRef.current !== activeListSeqRef.current) {
+        return;
+      }
+      const clampedStart = Math.max(0, Math.min(total - 1, startIndex));
+      const clampedEnd = Math.max(clampedStart, Math.min(total - 1, endIndex));
+      const startPage = Math.floor(clampedStart / DEFAULT_LIST_PAGE_SIZE);
+      const endPage = Math.floor(clampedEnd / DEFAULT_LIST_PAGE_SIZE);
+      visiblePageWindowRef.current = { startPage, endPage };
+
+      const limitEnd = Math.min(endPage, startPage + MAX_CONCURRENT_RANGE_PAGES - 1);
+      for (let pageIdx = startPage; pageIdx <= limitEnd; pageIdx += 1) {
+        if (!loadedPagesRef.current.has(pageIdx) && !inFlightPagesRef.current.has(pageIdx)) {
+          void loadPage(pageIdx);
+        }
+      }
+    },
+    [backend, loadPage],
   );
 
   useEffect(() => {
@@ -848,6 +1086,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const clearColorFilters = useCallback(() => setFilterColors([]), []);
 
   const selectItem = useCallback((id: string, openMobileDoc = false) => {
+    relativeNavSeqRef.current += 1;
     setSelectedId(id);
     if (openMobileDoc) setMobilePane('doc');
   }, []);
@@ -868,13 +1107,48 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const selectRelative = useCallback(
     (delta: -1 | 1) => {
-      if (entries.length === 0) return;
-      const idx = entries.findIndex((e) => e.item.id === selectedId);
-      const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(entries.length - 1, idx + delta));
-      const nextEntry = entries[nextIdx];
-      if (nextEntry) setSelectedId(nextEntry.item.id);
+      const total = totalCountRef.current;
+      if (total <= 0) return;
+
+      let currentIndex = -1;
+      const curId = selectedIdRef.current;
+      if (curId) {
+        for (const [idx, entry] of entriesByIndexRef.current) {
+          if (entry.item.id === curId) {
+            currentIndex = idx;
+            break;
+          }
+        }
+      }
+
+      const nextIdx = currentIndex < 0 ? 0 : Math.max(0, Math.min(total - 1, currentIndex + delta));
+      const direct = entriesByIndexRef.current.get(nextIdx);
+      if (direct) {
+        relativeNavSeqRef.current += 1;
+        setSelectedId(direct.item.id);
+        return;
+      }
+
+      // Crossing into an unloaded page boundary: load that page on demand and commit only
+      // if neither the list query nor another selection action superseded this navigation.
+      const navSeq = ++relativeNavSeqRef.current;
+      const listSeq = activeListSeqRef.current;
+      const targetPage = Math.floor(nextIdx / DEFAULT_LIST_PAGE_SIZE);
+      void loadPage(targetPage).then(() => {
+        if (
+          requestSeqRef.current !== listSeq ||
+          activeListSeqRef.current !== listSeq ||
+          relativeNavSeqRef.current !== navSeq
+        ) {
+          return;
+        }
+        const loaded = entriesByIndexRef.current.get(nextIdx);
+        if (loaded) {
+          setSelectedId(loaded.item.id);
+        }
+      });
     },
-    [entries, selectedId],
+    [loadPage],
   );
 
   const toggleFav = useCallback(
@@ -1127,6 +1401,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const selectBundleChild = useCallback(
     (bundleId: string, childId: string, openMobileDoc = false) => {
+      relativeNavSeqRef.current += 1;
       setSelectedId(bundleId);
       setActiveBundleChild({ bundleId, childId });
       if (openMobileDoc) setMobilePane('doc');
@@ -1398,7 +1673,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (!backend) return;
       const cleaned = tag.trim().replace(/^#/, '');
       if (!cleaned) return;
-      const current = entries.find((e) => e.item.id === itemId)?.item;
+      const current =
+        entries.find((e) => e.item.id === itemId)?.item ??
+        (selectedItem?.id === itemId ? selectedItem : undefined);
       if (current?.tags.includes(cleaned)) return;
 
       await backend.addTagToItems([itemId], cleaned);
@@ -1412,7 +1689,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`タグ #${cleaned} を追加しました`);
     },
-    [backend, entries, pushUndo, refreshList],
+    [backend, entries, pushUndo, refreshList, selectedItem],
   );
 
   const removeItemTag = useCallback(
@@ -1438,7 +1715,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const moveItemCollection = useCallback(
     async (itemId: string, collectionNameOrId: string) => {
       if (!backend) return;
-      const current = entries.find((e) => e.item.id === itemId)?.item;
+      const current =
+        entries.find((e) => e.item.id === itemId)?.item ??
+        (selectedItem?.id === itemId ? selectedItem : undefined);
       const prevCol = current?.collection;
       if (!prevCol || prevCol === collectionNameOrId) return;
 
@@ -1453,14 +1732,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`コレクションを ${collectionNameOrId} に変更しました`);
     },
-    [backend, entries, pushUndo, refreshList],
+    [backend, entries, pushUndo, refreshList, selectedItem],
   );
 
   const updateItemUrl = useCallback(
     async (itemId: string, nextUrl: string) => {
       if (!backend) return;
       const trimmed = nextUrl.trim();
-      const current = entries.find((e) => e.item.id === itemId)?.item;
+      const current =
+        entries.find((e) => e.item.id === itemId)?.item ??
+        (selectedItem?.id === itemId ? selectedItem : undefined);
       const prevUrl = current?.url ?? '';
       if (!trimmed || trimmed === prevUrl) return;
 
@@ -1475,7 +1756,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement('URL を更新しました');
     },
-    [backend, entries, pushUndo, refreshList],
+    [backend, entries, pushUndo, refreshList, selectedItem],
   );
 
   const addItemLink = useCallback(
@@ -1529,8 +1810,18 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (!backend) return null;
       const result = await backend.ingestClip(input);
       if (result.status === 'created' || result.status === 'updated') {
-        const rows = await refreshList({ preserveSelection: true });
-        const visibleInCurrentList = rows?.some((row) => row.item.id === result.item.id) ?? false;
+        const refreshed = await refreshList({ preserveSelection: true });
+        const inLoaded =
+          refreshed?.loadedEntries.some((row) => row.item.id === result.item.id) ?? false;
+        const unfilteredAll =
+          nav === 'all' &&
+          !committedSearch.trim() &&
+          filterFormats.length === 0 &&
+          filterTags.length === 0 &&
+          filterColors.length === 0 &&
+          !result.item.trashedAt;
+        const visibleInCurrentList =
+          inLoaded || (unfilteredAll && (refreshed?.page.totalCount ?? 0) > 0);
         const verb = result.status === 'created' ? '取り込みました' : '本文を更新しました';
         const warn = result.warning ? `（${result.warning}）` : '';
         if (visibleInCurrentList) {
@@ -1551,7 +1842,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
       }
       return result;
     },
-    [backend, refreshList, reloadSelectedDetail],
+    [
+      backend,
+      committedSearch,
+      filterColors.length,
+      filterFormats.length,
+      filterTags.length,
+      nav,
+      refreshList,
+      reloadSelectedDetail,
+    ],
   );
 
   // Slice 1B: thin pass-throughs for the ingest probe/stage/discard lifecycle. Errors are
@@ -1738,6 +2038,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
       knownTags,
       navCounts,
       entries,
+      entriesByIndex,
+      totalCount,
+      queryCompleteness,
+      provisionalReason,
       selectedId,
       selectedItem,
       ingestNotice,
@@ -1797,6 +2101,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setPaletteOpen,
       selectItem,
       selectRelative,
+      ensureRangeLoaded,
       openIngestedItem,
       dismissIngestNotice,
       toggleBundleExpand: guardVoidAction(

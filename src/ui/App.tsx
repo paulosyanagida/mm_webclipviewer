@@ -439,6 +439,10 @@ export function App({ backend }: AppProps) {
           <>
             <ListPane
               entries={state.entries}
+              entriesByIndex={state.entriesByIndex}
+              totalCount={state.totalCount}
+              completeness={state.queryCompleteness}
+              provisionalReason={state.provisionalReason}
               collections={state.collections}
               selectedId={state.selectedId}
               expandedBundleIds={state.expandedBundleIds}
@@ -473,6 +477,7 @@ export function App({ backend }: AppProps) {
               onClearColors={actions.clearColorFilters}
               onSelectItem={(id) => actions.selectItem(id, isNarrow)}
               onSelectRelative={actions.selectRelative}
+              onEnsureRange={actions.ensureRangeLoaded}
               onToggleBundleExpand={(bundleId) => void actions.toggleBundleExpand(bundleId)}
               onSetBundleExpanded={(bundleId, open) =>
                 void actions.setBundleExpanded(bundleId, open)

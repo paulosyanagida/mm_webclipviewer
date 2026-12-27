@@ -1,16 +1,19 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use rusqlite::trace::{TraceEvent, TraceEventCodes};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::types::Value;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
 use crate::model::{
     AppSettings, BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, ItemLinkRef,
-    ItemLinksData, Marker, MarkerColor, NavCounts, format_duration_sec, format_size_bytes,
+    ItemLinksData, Marker, MarkerColor, NavCounts, SortOption, format_duration_sec,
+    format_size_bytes,
 };
+use crate::query::compare_natural;
 use crate::{CoreError, CoreResult};
 
 /// Diagnostic SQL statement counters (Slice 1C). Counting is disabled by default so the
@@ -107,6 +110,8 @@ CREATE TABLE IF NOT EXISTS items (
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_active_saved ON items(trashed_at, saved_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_saved_day_desc ON items(trashed_at, substr(saved_at, 1, 10) DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_saved_day_asc ON items(trashed_at, substr(saved_at, 1, 10) ASC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_collection ON items(collection_id) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_flags ON items(unread, fav, has_note) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url) WHERE trashed_at IS NULL AND canonical_url <> '';
@@ -1427,15 +1432,113 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         Ok(tags)
     }
 
-    /// Loads active items (optionally filtered to a candidate ID list) along with their tags,
-    /// collection ID, quote count, and `has_note` flag.
-    pub fn load_active_rows(
+    /// Lists all `(collection_id, name)` pairs for NFKC collection-operator resolution.
+    pub fn list_collection_id_names(&self) -> CoreResult<Vec<(String, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, name FROM collections")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Lists all tag names across the workspace (including tags referenced by trashed items)
+    /// for NFKC tag-operator resolution.
+    pub fn list_all_tag_names(&self) -> CoreResult<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT name FROM tags")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Bulk-loads tags for `item_ids` in chunked `IN (...)` queries (zero N+1 SQL).
+    pub fn load_tags_for_items(
         &self,
-        candidate_ids: Option<&[String]>,
+        item_ids: &[String],
+    ) -> CoreResult<HashMap<String, Vec<String>>> {
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        if item_ids.is_empty() {
+            return Ok(map);
+        }
+        for chunk in item_ids.chunks(SQL_IN_CHUNK) {
+            let placeholders = sql_placeholders(1, chunk.len());
+            let sql = format!(
+                "SELECT item_id, tag_name FROM item_tags WHERE item_id IN ({placeholders}) ORDER BY tag_name COLLATE NOCASE ASC"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (item_id, tag) = row?;
+                map.entry(item_id).or_default().push(tag);
+            }
+        }
+        Ok(map)
+    }
+
+    /// Bulk-loads markers for `item_ids` in chunked `IN (...)` queries (zero N+1 SQL).
+    pub fn load_markers_for_items(
+        &self,
+        item_ids: &[String],
+    ) -> CoreResult<HashMap<String, Vec<Marker>>> {
+        let mut grouped: HashMap<String, Vec<Marker>> = HashMap::new();
+        if item_ids.is_empty() {
+            return Ok(grouped);
+        }
+        for chunk in item_ids.chunks(SQL_IN_CHUNK) {
+            let placeholders = sql_placeholders(1, chunk.len());
+            let sql = format!(
+                "
+                SELECT id, item_id, child_id, sort_order, color, quote, note, anchor_label, created_at, manual
+                FROM markers
+                WHERE item_id IN ({placeholders})
+                ORDER BY item_id ASC, sort_order ASC, id ASC
+                "
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                let color_raw: String = r.get(4)?;
+                let note_raw: String = r.get(6)?;
+                let manual_i: i64 = r.get(9)?;
+                Ok(Marker {
+                    id: r.get(0)?,
+                    item_id: r.get(1)?,
+                    child_id: r.get(2)?,
+                    order: r.get(3)?,
+                    color: MarkerColor::normalize(&color_raw),
+                    quote: r.get(5)?,
+                    note: if note_raw.is_empty() {
+                        None
+                    } else {
+                        Some(note_raw)
+                    },
+                    anchor: r.get(7)?,
+                    created: r.get(8)?,
+                    manual: if manual_i == 1 { Some(true) } else { None },
+                })
+            })?;
+            for row in rows {
+                let m = row?;
+                grouped.entry(m.item_id.clone()).or_default().push(m);
+            }
+        }
+        Ok(grouped)
+    }
+
+    /// Bulk-loads `StoredItemRow` records (with tags) for `ordered_ids`, preserving the exact
+    /// caller-supplied ID sequence in O(chunks) SQL statements.
+    pub fn load_rows_by_ids_preserving_order(
+        &self,
+        ordered_ids: &[String],
     ) -> CoreResult<Vec<StoredItemRow>> {
-        let mut out = Vec::new();
-        if let Some(ids) = candidate_ids {
-            let mut stmt = self.conn.prepare_cached(
+        if ordered_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut by_id: HashMap<String, StoredItemRow> = HashMap::with_capacity(ordered_ids.len());
+        for chunk in ordered_ids.chunks(SQL_IN_CHUNK) {
+            let placeholders = sql_placeholders(1, chunk.len());
+            let sql = format!(
                 "
                 SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
                        c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
@@ -1444,16 +1547,259 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                        i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
                 FROM items i
                 JOIN collections c ON c.id = i.collection_id
-                WHERE i.id = ?1 AND i.trashed_at IS NULL
-                ",
-            )?;
+                WHERE i.id IN ({placeholders})
+                "
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+            let rows = stmt.query_map(params_from_iter(params.iter()), row_to_stored_item_row)?;
+            for row_res in rows {
+                let row = row_res?;
+                by_id.insert(row.item.id.clone(), row);
+            }
+        }
+        let mut tag_map = self.load_tags_for_items(ordered_ids)?;
+        let mut out = Vec::with_capacity(ordered_ids.len());
+        for id in ordered_ids {
+            if let Some(mut row) = by_id.remove(id) {
+                if let Some(tags) = tag_map.remove(id) {
+                    row.item.tags = tags;
+                }
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Evaluates structured filters (`nav`, toolbar filters, parsed search operators) combined
+    /// with optional free-text `candidate_ids`, returning `(total_count, page_rows)` in
+    /// deterministic order (`06-search-contract.md` §4 & §6) without N+1 SQL.
+    pub fn query_structured_page(
+        &self,
+        filter: &StructuredListFilter,
+        candidate_ids: Option<&HashSet<String>>,
+        sort: SortOption,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> CoreResult<(u64, Vec<StoredItemRow>)> {
+        if let Some(ids) = candidate_ids
+            && ids.is_empty()
+        {
+            return Ok((0, Vec::new()));
+        }
+
+        let (mut where_sql, mut params) = build_structured_where(filter);
+        let inline_candidates = candidate_ids.filter(|ids| ids.len() <= SQL_IN_CHUNK);
+        if let Some(ids) = inline_candidates {
+            let start = params.len() + 1;
+            let placeholders = sql_placeholders(start, ids.len());
+            where_sql.push_str(&format!(" AND i.id IN ({placeholders})"));
             for id in ids {
-                if let Some(mut row) = stmt
-                    .query_row(params![id], row_to_stored_item_row)
-                    .optional()?
+                params.push(Value::Text(id.clone()));
+            }
+        }
+
+        let collections_join = if filter.nav_collection_id_or_name.is_some() {
+            "JOIN collections c ON c.id = i.collection_id"
+        } else {
+            ""
+        };
+
+        match sort {
+            SortOption::SavedDesc | SortOption::SavedAsc => {
+                let dir = if matches!(sort, SortOption::SavedAsc) {
+                    "ASC"
+                } else {
+                    "DESC"
+                };
+
+                // Large candidate set (>500): stream ordered IDs once from SQLite and slice in Rust,
+                // then bulk-fetch full rows + tags only for the requested page.
+                if let Some(ids) = candidate_ids
+                    && inline_candidates.is_none()
                 {
-                    row.item.tags = self.get_item_tags(&row.item.id)?;
-                    out.push(row);
+                    let sql = format!(
+                        "
+                        SELECT i.id
+                        FROM items i
+                        {collections_join}
+                        WHERE {where_sql}
+                        ORDER BY substr(i.saved_at, 1, 10) {dir}, i.id DESC
+                        "
+                    );
+                    let mut stmt = self.conn.prepare(&sql)?;
+                    let rows =
+                        stmt.query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(0))?;
+                    let mut total_count = 0u64;
+                    let mut page_ids = Vec::with_capacity(limit.unwrap_or(64).min(256));
+                    let max_take = limit.unwrap_or(usize::MAX);
+                    for row_res in rows {
+                        let id = row_res?;
+                        if ids.contains(&id) {
+                            let idx = usize::try_from(total_count).unwrap_or(usize::MAX);
+                            if idx >= offset && page_ids.len() < max_take {
+                                page_ids.push(id);
+                            }
+                            total_count += 1;
+                        }
+                    }
+                    let page_rows = self.load_rows_by_ids_preserving_order(&page_ids)?;
+                    return Ok((total_count, page_rows));
+                }
+
+                // Direct SQL COUNT(*) + ORDER BY LIMIT/OFFSET + 1 bulk tag load for the page.
+                let count_sql = format!(
+                    "
+                    SELECT COUNT(*)
+                    FROM items i
+                    {collections_join}
+                    WHERE {where_sql}
+                    "
+                );
+                let total_i64: i64 =
+                    self.conn
+                        .query_row(&count_sql, params_from_iter(params.iter()), |r| r.get(0))?;
+                let total_count = u64::try_from(total_i64).unwrap_or(0);
+                if total_count == 0 || (offset as u64) >= total_count || matches!(limit, Some(0)) {
+                    return Ok((total_count, Vec::new()));
+                }
+
+                let limit_param_idx = params.len() + 1;
+                let offset_param_idx = params.len() + 2;
+                let limit_val = match limit {
+                    Some(l) => i64::try_from(l).unwrap_or(i64::MAX),
+                    None => -1,
+                };
+                let offset_val = i64::try_from(offset).unwrap_or(i64::MAX);
+                params.push(Value::Integer(limit_val));
+                params.push(Value::Integer(offset_val));
+
+                let page_sql = format!(
+                    "
+                    SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                           c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                           i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                           i.pages, i.duration_sec, i.dimensions, i.link_only,
+                           i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+                    FROM items i
+                    JOIN collections c ON c.id = i.collection_id
+                    WHERE {where_sql}
+                    ORDER BY substr(i.saved_at, 1, 10) {dir}, i.id DESC
+                    LIMIT ?{limit_param_idx} OFFSET ?{offset_param_idx}
+                    "
+                );
+                let mut stmt = self.conn.prepare(&page_sql)?;
+                let rows = stmt
+                    .query_map(params_from_iter(params.iter()), row_to_stored_item_row)?
+                    .collect::<Result<Vec<_>, _>>()?;
+                let page_ids: Vec<String> = rows.iter().map(|r| r.item.id.clone()).collect();
+                let mut tag_map = self.load_tags_for_items(&page_ids)?;
+                let mut out = rows;
+                for row in &mut out {
+                    if let Some(tags) = tag_map.remove(&row.item.id) {
+                        row.item.tags = tags;
+                    }
+                }
+                Ok((total_count, out))
+            }
+            SortOption::TitleAsc | SortOption::TitleDesc => {
+                // Japanese natural numeric order requires Rust's `compare_natural`. Load only
+                // lightweight `(id, title)` pairs, partition in O(N), and bulk-load only the page.
+                let sql = format!(
+                    "
+                    SELECT i.id, i.title
+                    FROM items i
+                    {collections_join}
+                    WHERE {where_sql}
+                    "
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                let filter_set = if inline_candidates.is_none() {
+                    candidate_ids
+                } else {
+                    None
+                };
+                let mut pairs: Vec<(String, String)> = Vec::new();
+                for row_res in rows {
+                    let pair = row_res?;
+                    if filter_set.is_none_or(|set| set.contains(&pair.0)) {
+                        pairs.push(pair);
+                    }
+                }
+                let total_count = u64::try_from(pairs.len()).unwrap_or(0);
+                if offset >= pairs.len() || matches!(limit, Some(0)) {
+                    return Ok((total_count, Vec::new()));
+                }
+
+                let cmp = |a: &(String, String), b: &(String, String)| {
+                    let primary = match sort {
+                        SortOption::TitleAsc => compare_natural(&a.1, &b.1),
+                        SortOption::TitleDesc => compare_natural(&b.1, &a.1),
+                        _ => unreachable!(),
+                    };
+                    primary.then_with(|| b.0.cmp(&a.0))
+                };
+
+                let take = limit
+                    .unwrap_or(pairs.len().saturating_sub(offset))
+                    .min(pairs.len().saturating_sub(offset));
+                if offset > 0 {
+                    pairs.select_nth_unstable_by(offset, cmp);
+                }
+                let tail = &mut pairs[offset..];
+                if take < tail.len() {
+                    tail.select_nth_unstable_by(take, cmp);
+                }
+                let page_slice = &mut tail[..take];
+                page_slice.sort_by(cmp);
+                let page_ids: Vec<String> = page_slice.iter().map(|(id, _)| id.clone()).collect();
+                let page_rows = self.load_rows_by_ids_preserving_order(&page_ids)?;
+                Ok((total_count, page_rows))
+            }
+        }
+    }
+
+    /// Loads active items (optionally filtered to a candidate ID list) along with their tags,
+    /// collection ID, quote count, and `has_note` flag in chunked bulk queries (zero N+1 SQL).
+    pub fn load_active_rows(
+        &self,
+        candidate_ids: Option<&[String]>,
+    ) -> CoreResult<Vec<StoredItemRow>> {
+        let mut out = Vec::new();
+        if let Some(ids) = candidate_ids {
+            if ids.is_empty() {
+                return Ok(out);
+            }
+            for chunk in ids.chunks(SQL_IN_CHUNK) {
+                let placeholders = sql_placeholders(1, chunk.len());
+                let sql = format!(
+                    "
+                    SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
+                           c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
+                           i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
+                           i.pages, i.duration_sec, i.dimensions, i.link_only,
+                           i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+                    FROM items i
+                    JOIN collections c ON c.id = i.collection_id
+                    WHERE i.id IN ({placeholders}) AND i.trashed_at IS NULL
+                    "
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
+                let params: Vec<Value> = chunk.iter().cloned().map(Value::Text).collect();
+                let rows =
+                    stmt.query_map(params_from_iter(params.iter()), row_to_stored_item_row)?;
+                for row_res in rows {
+                    out.push(row_res?);
+                }
+            }
+            let loaded_ids: Vec<String> = out.iter().map(|r| r.item.id.clone()).collect();
+            let mut tag_map = self.load_tags_for_items(&loaded_ids)?;
+            for row in &mut out {
+                if let Some(tags) = tag_map.remove(&row.item.id) {
+                    row.item.tags = tags;
                 }
             }
             return Ok(out);
@@ -1521,23 +1867,26 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             FROM items i
             JOIN collections c ON c.id = i.collection_id
             WHERE i.trashed_at IS NULL {where_extra}
-            ORDER BY i.saved_at {dir}, i.id DESC
+            ORDER BY substr(i.saved_at, 1, 10) {dir}, i.id DESC
             LIMIT ?1 OFFSET ?2
             "
         );
         let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(
-            params![
-                i64::try_from(limit).unwrap_or(100),
-                i64::try_from(offset).unwrap_or(0)
-            ],
-            row_to_stored_item_row,
-        )?;
-        let mut out = Vec::new();
-        for row_res in rows {
-            let mut row = row_res?;
-            row.item.tags = self.get_item_tags(&row.item.id)?;
-            out.push(row);
+        let mut out = stmt
+            .query_map(
+                params![
+                    i64::try_from(limit).unwrap_or(100),
+                    i64::try_from(offset).unwrap_or(0)
+                ],
+                row_to_stored_item_row,
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        let page_ids: Vec<String> = out.iter().map(|r| r.item.id.clone()).collect();
+        let mut tag_map = self.load_tags_for_items(&page_ids)?;
+        for row in &mut out {
+            if let Some(tags) = tag_map.remove(&row.item.id) {
+                row.item.tags = tags;
+            }
         }
         Ok(out)
     }
@@ -1789,6 +2138,159 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         )?;
         Ok(normalized)
     }
+}
+
+const SQL_IN_CHUNK: usize = 500;
+
+/// Structured filter clauses evaluated directly in SQLite by `StateStore::query_structured_page`.
+#[derive(Debug, Default)]
+pub struct StructuredListFilter {
+    pub trashed: bool,
+    pub unread_only: bool,
+    pub fav_only: bool,
+    pub noted_only: bool,
+    pub link_only: Option<bool>,
+    pub nav_collection_id_or_name: Option<String>,
+    pub nav_tag: Option<String>,
+    pub nav_color: Option<MarkerColor>,
+    pub toolbar_formats: Vec<ClipFormat>,
+    pub parsed_types: Vec<ClipFormat>,
+    pub toolbar_tags: Vec<String>,
+    pub toolbar_colors: Vec<MarkerColor>,
+    pub parsed_collection_ids: Option<Vec<String>>,
+    pub parsed_tag_groups: Vec<Vec<String>>,
+    pub saved_date_range: Option<(String, String)>,
+}
+
+fn sql_placeholders(start: usize, count: usize) -> String {
+    (start..start + count)
+        .map(|i| format!("?{i}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut params: Vec<Value> = Vec::new();
+
+    if filter.trashed {
+        clauses.push("i.trashed_at IS NOT NULL".into());
+    } else {
+        clauses.push("i.trashed_at IS NULL".into());
+    }
+
+    if filter.unread_only {
+        clauses.push("i.unread = 1".into());
+    }
+    if filter.fav_only {
+        clauses.push("i.fav = 1".into());
+    }
+    if filter.noted_only {
+        clauses.push("i.has_note = 1".into());
+    }
+    if let Some(link_only) = filter.link_only {
+        clauses.push(if link_only {
+            "i.link_only = 1".into()
+        } else {
+            "i.link_only = 0".into()
+        });
+    }
+
+    if let Some(col) = &filter.nav_collection_id_or_name {
+        let p1 = params.len() + 1;
+        let p2 = params.len() + 2;
+        clauses.push(format!("(i.collection_id = ?{p1} OR c.name = ?{p2})"));
+        params.push(Value::Text(col.clone()));
+        params.push(Value::Text(col.clone()));
+    }
+
+    if let Some(tag) = &filter.nav_tag {
+        let p1 = params.len() + 1;
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name = ?{p1} COLLATE NOCASE)"
+        ));
+        params.push(Value::Text(tag.clone()));
+    }
+
+    if let Some(color) = filter.nav_color {
+        let p1 = params.len() + 1;
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM markers m WHERE m.item_id = i.id AND m.color = ?{p1})"
+        ));
+        params.push(Value::Text(color.as_str().to_string()));
+    }
+
+    if !filter.toolbar_formats.is_empty() {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, filter.toolbar_formats.len());
+        clauses.push(format!("i.format IN ({ph})"));
+        for fmt in &filter.toolbar_formats {
+            params.push(Value::Text(fmt.as_str().to_string()));
+        }
+    }
+
+    if !filter.parsed_types.is_empty() {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, filter.parsed_types.len());
+        clauses.push(format!("i.format IN ({ph})"));
+        for fmt in &filter.parsed_types {
+            params.push(Value::Text(fmt.as_str().to_string()));
+        }
+    }
+
+    if !filter.toolbar_tags.is_empty() {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, filter.toolbar_tags.len());
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name COLLATE NOCASE IN ({ph}))"
+        ));
+        for tag in &filter.toolbar_tags {
+            params.push(Value::Text(tag.clone()));
+        }
+    }
+
+    if !filter.toolbar_colors.is_empty() {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, filter.toolbar_colors.len());
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM markers m WHERE m.item_id = i.id AND m.color IN ({ph}))"
+        ));
+        for color in &filter.toolbar_colors {
+            params.push(Value::Text(color.as_str().to_string()));
+        }
+    }
+
+    if let Some(col_ids) = &filter.parsed_collection_ids {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, col_ids.len());
+        clauses.push(format!("i.collection_id IN ({ph})"));
+        for col_id in col_ids {
+            params.push(Value::Text(col_id.clone()));
+        }
+    }
+
+    for group in &filter.parsed_tag_groups {
+        let start = params.len() + 1;
+        let ph = sql_placeholders(start, group.len());
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name IN ({ph}))"
+        ));
+        for tag in group {
+            params.push(Value::Text(tag.clone()));
+        }
+    }
+
+    if let Some((min_iso, max_iso)) = &filter.saved_date_range {
+        let p1 = params.len() + 1;
+        let p2 = params.len() + 2;
+        clauses.push(format!(
+            "substr(i.saved_at, 1, 10) >= ?{p1} AND substr(i.saved_at, 1, 10) <= ?{p2} AND substr(i.saved_at, 1, 10) GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'"
+        ));
+        params.push(Value::Text(min_iso.clone()));
+        params.push(Value::Text(max_iso.clone()));
+    }
+
+    (clauses.join(" AND "), params)
 }
 
 #[derive(Debug, Clone)]

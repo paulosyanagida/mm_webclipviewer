@@ -45,8 +45,15 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
               gray: 0,
             },
           } as T;
-        case 'query_items':
-          return [] as T;
+        case 'query_items_page':
+          return {
+            items: [],
+            totalCount: 0,
+            offset: 0,
+            limit: 50,
+            hasMore: false,
+            completeness: 'final',
+          } as T;
         case 'get_item':
           return null as T;
         case 'get_original_html':
@@ -212,7 +219,8 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       limit: 50,
       offset: 0,
     };
-    await backend.queryItems(query);
+    const page = await backend.queryItemsPage(query);
+    expect(page.completeness).toBe('final');
     await backend.getItem('wc-1');
     expect(await backend.getOriginalHtml('wc-1')).toBe('<article><p>Original</p></article>');
 
@@ -304,7 +312,7 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       'list_collections',
       'list_known_tags',
       'get_nav_counts',
-      'query_items',
+      'query_items_page',
       'get_item',
       'get_original_html',
       'get_markers',
@@ -352,7 +360,7 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     await expect(backend.exportBackup()).rejects.toThrow('sqlite write failed');
     await expect(backend.saveNote('wc-1', 'draft')).rejects.toThrow('sqlite write failed');
     await expect(
-      backend.queryItems({ nav: 'all', search: '', sort: 'saved-desc' }),
+      backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' }),
     ).rejects.toThrow('sqlite write failed');
   });
 
@@ -558,6 +566,9 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
 
     await expect(backend.listCollections()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNavCounts()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(
+      backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' }),
+    ).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNote('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getOriginalHtml('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getBundleChildren('wc-b')).rejects.toThrow('[IPC-CONTRACT]');
