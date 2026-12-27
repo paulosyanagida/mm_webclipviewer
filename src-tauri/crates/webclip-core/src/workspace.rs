@@ -16,15 +16,16 @@ use crate::index::{SearchIndex, normalize_search_text};
 use crate::model::{
     AppSettings, BackupResult, BundleChild, CatalogBundleChild, CatalogRecord, ClipFormat,
     ClipItem, CollectionNode, ConflictResolution, ConflictResolutionResult, DuplicatePolicy,
-    ExternalNoteChange, IndexDocument, IngestClipInput, IngestClipResult, ItemLinksData, ListEntry,
-    ListPage, ListQuery, Marker, MarkerColor, NavCounts, QueryCompleteness,
+    ExternalNoteChange, IndexDocument, IngestClipInput, IngestClipResult, ItemLinkRef,
+    ItemLinksData, ListEntry, ListPage, ListQuery, Marker, MarkerColor, NavCounts,
+    QueryCompleteness,
 };
 use crate::patch::{
     PatchApplyReport, PatchConflict, WebclipPatch, WebclipPatchOutOfScope, hash_text_deterministic,
 };
 use crate::query::{
-    compute_match_reason_and_snippet_lazy, days_to_iso_date, parse_iso_date_days,
-    parse_search_query,
+    ParsedSearchQuery, compute_match_reason_and_snippet_lazy, days_to_iso_date,
+    parse_iso_date_days, parse_search_query,
 };
 use crate::state::{StateStore, StructuredListFilter, normalize_canonical_url};
 use crate::{CoreError, CoreResult};
@@ -604,30 +605,13 @@ impl LibraryWorkspace {
         Ok(count)
     }
 
-    /// Queries items combining left nav, toolbar filters, structured operators, and Two-Tier
-    /// SQLite `SearchIndex` candidate narrowing, returning `(totalCount, page)` under identical
-    /// query conditions (Slice 2C / TD-07 / `06-search-contract.md` §6).
-    ///
-    /// - Off-page `article.md` / `_note.md` files are NEVER read from disk.
-    /// - Candidate rows, tags, and page markers are fetched in bulk (zero N+1 SQL).
-    /// - Slice 2C always returns `completeness: QueryCompleteness::Final`.
-    pub fn query_items_page(
+    fn matching_ids(
         &self,
         query: &ListQuery,
         reference_iso_date: &str,
-    ) -> CoreResult<ListPage> {
-        let offset = query.offset.unwrap_or(0);
-        let empty_page = || ListPage {
-            items: Vec::new(),
-            total_count: 0,
-            offset,
-            limit: query.limit.unwrap_or(0),
-            has_more: false,
-            completeness: QueryCompleteness::Final,
-            provisional_reason: None,
-        };
-
-        let parsed = parse_search_query(&query.search);
+        parsed: &ParsedSearchQuery,
+    ) -> CoreResult<(u64, Vec<String>)> {
+        let empty_page = || (0, Vec::new());
 
         // Build structured SQL filter clauses matching `06-search-contract.md` §1.
         let mut filter = StructuredListFilter {
@@ -762,13 +746,72 @@ impl LibraryWorkspace {
             Some(intersected.unwrap_or_default())
         };
 
-        let (total_count, page_rows) = self.state.query_structured_page(
+        self.state.query_structured_ids(
             &filter,
             candidate_ids.as_ref(),
             query.sort,
-            offset,
+            query.offset.unwrap_or(0),
             query.limit,
-        )?;
+        )
+    }
+
+    pub fn query_item_ids(&self, query: &ListQuery, date: &str) -> CoreResult<Vec<String>> {
+        self.matching_ids(query, date, &parse_search_query(&query.search))
+            .map(|(_, ids)| ids)
+    }
+
+    /// Positions are absolute and aligned with the input IDs, even for missing items.
+    pub fn find_item_positions_in_query(
+        &self,
+        query: &ListQuery,
+        date: &str,
+        ids: &[String],
+    ) -> CoreResult<Vec<Option<usize>>> {
+        let all = ListQuery {
+            offset: None,
+            limit: None,
+            ..query.clone()
+        };
+        let ordered = self.query_item_ids(&all, date)?;
+        let mut positions: HashMap<&str, Option<usize>> =
+            ids.iter().map(|id| (id.as_str(), None)).collect();
+        for (idx, id) in ordered.iter().enumerate() {
+            if let Some(pos) = positions.get_mut(id.as_str()) {
+                *pos = Some(idx);
+            }
+        }
+        Ok(ids.iter().map(|id| positions[id.as_str()]).collect())
+    }
+
+    pub fn get_items_by_ids(&self, ids: &[String]) -> CoreResult<Vec<ClipItem>> {
+        let rows = self.state.load_rows_by_ids_preserving_order(ids)?;
+        if rows.len() != ids.len() {
+            return Err(CoreError::InvalidInput(
+                "Missing or duplicate selection".into(),
+            ));
+        }
+        Ok(rows.into_iter().map(|row| row.item).collect())
+    }
+
+    pub fn search_link_candidates(
+        &self,
+        source_id: &str,
+        text: &str,
+    ) -> CoreResult<Vec<ItemLinkRef>> {
+        self.state.search_link_candidates(source_id, text)
+    }
+
+    /// Slice 2C: share count, filtering and sorting with ID-only selection. Never hydrate
+    /// body/note files outside the requested page (`06-search-contract.md` §6).
+    pub fn query_items_page(
+        &self,
+        query: &ListQuery,
+        reference_iso_date: &str,
+    ) -> CoreResult<ListPage> {
+        let offset = query.offset.unwrap_or(0);
+        let parsed = parse_search_query(&query.search);
+        let (total_count, page_ids) = self.matching_ids(query, reference_iso_date, &parsed)?;
+        let page_rows = self.state.load_rows_by_ids_preserving_order(&page_ids)?;
 
         // Hydrate match_reason / match_snippet ONLY for the returned page slice (<= limit).
         let markers_by_item: HashMap<String, Vec<Marker>> =
@@ -9728,6 +9771,37 @@ mod tests {
             .expect("search note");
         assert_eq!(note_hits.len(), 1);
         assert_eq!(ws.get_nav_counts().expect("counts").noted, 1);
+    }
+
+    #[test]
+    fn paged_tag_operator_includes_mixed_spellings() {
+        let dir = tempdir().expect("tempdir");
+        let records = ["wc-a", "wc-b"].map(|id| {
+            make_catalog_record(
+                id,
+                id,
+                "https://example.test",
+                ClipFormat::Html,
+                "",
+                id,
+                true,
+            )
+        });
+        write_catalog_jsonl_atomic(&dir.path().join("catalog.jsonl"), &records).expect("catalog");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        ws.add_tag_to_items(&["wc-a".into()], "Rust").expect("tag");
+        ws.add_tag_to_items(&["wc-b".into()], "rust").expect("tag");
+        let query = ListQuery {
+            nav: "all".into(),
+            search: "tag:rust".into(),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let page = ws
+            .query_items_page(&query, "2026-12-15")
+            .expect("REQ-LIST-01b");
+        assert_eq!(page.total_count, 2);
+        assert!(page.has_more);
     }
 
     #[test]

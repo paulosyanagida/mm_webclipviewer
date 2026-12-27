@@ -11,9 +11,11 @@ import {
   type ExternalNoteChange,
   type IngestClipInput,
   type IngestClipResult,
+  type ItemLinkRef,
   type ItemLinksData,
   type ListPage,
   type ListQuery,
+  MAX_LIST_PAGE_SIZE,
   type Marker,
   type NavCounts,
   normalizeMarkerColor,
@@ -80,6 +82,13 @@ export interface TauriIpcBindings {
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
   queryItemsPage(query: ListQuery): Promise<ListPage>;
+  queryItemIds(query: ListQuery): Promise<readonly string[]>;
+  findItemPositionsInQuery(
+    query: ListQuery,
+    ids: readonly string[],
+  ): Promise<readonly (number | null)[]>;
+  getItemsByIds(ids: readonly string[]): Promise<readonly ClipItem[]>;
+  searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
@@ -146,6 +155,35 @@ function assertNavCounts(val: unknown): NavCounts {
     throw new Error('[IPC-CONTRACT] Malformed NavCounts payload');
   }
   return val as NavCounts;
+}
+
+function isLinkRef(value: unknown): value is ItemLinkRef {
+  if (!value || typeof value !== 'object') return false;
+  const v = value as Record<string, unknown>;
+  return (
+    typeof v.id === 'string' &&
+    v.id.length > 0 &&
+    typeof v.title === 'string' &&
+    typeof v.host === 'string' &&
+    typeof v.format === 'string' &&
+    ['html', 'pdf', 'video', 'image', 'epub', 'bundle'].includes(v.format)
+  );
+}
+
+function isSelectionItem(value: unknown): value is ClipItem {
+  if (!isLinkRef(value)) return false;
+  const v = value as Partial<ClipItem>;
+  return (
+    [v.url, v.saved, v.updated, v.collection, v.path, v.excerpt, v.size].every(
+      (x) => typeof x === 'string',
+    ) &&
+    v.body === '' &&
+    typeof v.fav === 'boolean' &&
+    typeof v.unread === 'boolean' &&
+    Array.isArray(v.tags) &&
+    v.tags.every((t) => typeof t === 'string') &&
+    (v.trashedAt === undefined || typeof v.trashedAt === 'string')
+  );
 }
 
 function assertListPage(val: unknown): ListPage {
@@ -310,6 +348,60 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
         limit: query.limit ?? DEFAULT_LIST_PAGE_SIZE,
       };
       return assertListPage(await invoker<unknown>('query_items_page', { query: boundedQuery }));
+    },
+    async queryItemIds(query) {
+      const ids = assertArray<unknown>(
+        await invoker('query_item_ids', { query }),
+        'query_item_ids',
+      );
+      if (
+        ids.length > Math.min(query.limit ?? DEFAULT_LIST_PAGE_SIZE, MAX_LIST_PAGE_SIZE) ||
+        !ids.every((id): id is string => typeof id === 'string' && id.length > 0) ||
+        new Set(ids).size !== ids.length
+      )
+        throw new Error('[IPC-CONTRACT] Malformed query_item_ids');
+      return ids;
+    },
+    async findItemPositionsInQuery(query, ids) {
+      const positions = assertArray<unknown>(
+        await invoker('find_item_positions_in_query', { query, ids }),
+        'find_item_positions_in_query',
+      );
+      if (
+        positions.length !== ids.length ||
+        !positions.every(
+          (p): p is number | null =>
+            p === null || (typeof p === 'number' && Number.isSafeInteger(p) && p >= 0),
+        )
+      )
+        throw new Error('[IPC-CONTRACT] Malformed find_item_positions_in_query');
+      return positions;
+    },
+    async getItemsByIds(ids) {
+      const items = assertArray<unknown>(
+        await invoker('get_items_by_ids', { ids }),
+        'get_items_by_ids',
+      );
+      if (
+        items.length !== ids.length ||
+        !items.every(isSelectionItem) ||
+        items.some((it, i) => it.id !== ids[i])
+      )
+        throw new Error('[IPC-CONTRACT] Malformed get_items_by_ids');
+      return items;
+    },
+    async searchLinkCandidates(sourceId, text) {
+      const candidates = assertArray<unknown>(
+        await invoker('search_link_candidates', { sourceId, text }),
+        'search_link_candidates',
+      );
+      if (
+        candidates.length > 10 ||
+        !candidates.every(isLinkRef) ||
+        candidates.some((c) => c.id === sourceId)
+      )
+        throw new Error('[IPC-CONTRACT] Malformed search_link_candidates');
+      return candidates;
     },
     async getItem(id: string) {
       const res = await invoker<ClipItem | null>('get_item', { id });

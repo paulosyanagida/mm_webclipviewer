@@ -32,7 +32,7 @@ function renderInspector(overrides: Record<string, unknown> = {}) {
     item: clipItemFixture(),
     collections: [],
     knownTags: [],
-    allEntries: [],
+    searchLinkCandidates: async () => [],
     bundleChildren: [],
     markers: [],
     note: '',
@@ -282,19 +282,14 @@ describe('Slice 1D: quote memo editor retention (REQ-KBD-03)', () => {
 });
 
 describe('Slice 1D: link picker retention (REQ-KBD-03)', () => {
-  function linkEntries() {
-    return [
-      {
-        item: { ...clipItemFixture(), id: 'item-2', title: 'Candidate Target', host: 'other.test' },
-        quoteCount: 0,
-        hasNote: false,
-        matchReason: '',
-      },
-    ] as never;
-  }
-
   function renderLinks(onAddLink: (s: string, t: string) => Promise<boolean>) {
-    return renderInspector({ tab: 'links', allEntries: linkEntries(), onAddLink });
+    return renderInspector({
+      tab: 'links',
+      searchLinkCandidates: async () => [
+        { id: 'item-2', title: 'Candidate Target', host: 'other.test', format: 'html' },
+      ],
+      onAddLink,
+    });
   }
 
   it('keeps the link picker open with the query when adding the link fails', async () => {
@@ -304,6 +299,7 @@ describe('Slice 1D: link picker retention (REQ-KBD-03)', () => {
     fireEvent.click(screen.getByLabelText('リンクを追加'));
     const input = screen.getByLabelText('リンク先を検索') as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'Candidate' } });
+    await screen.findByRole('option', { name: /Candidate Target/ });
     fireEvent.keyDown(input, { key: 'Enter' });
 
     await waitFor(() => {
@@ -322,6 +318,7 @@ describe('Slice 1D: link picker retention (REQ-KBD-03)', () => {
     fireEvent.click(screen.getByLabelText('リンクを追加'));
     const input = screen.getByLabelText('リンク先を検索') as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'Candidate' } });
+    await screen.findByRole('option', { name: /Candidate Target/ });
     fireEvent.keyDown(input, { key: 'Enter' });
 
     await waitFor(() => {

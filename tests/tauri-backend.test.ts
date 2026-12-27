@@ -4,6 +4,57 @@ import { TauriBackend } from '../src/adapters/tauri/tauriBackend';
 import type { ListQuery, Marker } from '../src/core/types/clip';
 
 describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validation', () => {
+  it('validates paged selection metadata, positions and link candidates (REQ-LIST-05, REQ-INSP-05)', async () => {
+    const query: ListQuery = { nav: 'all', sort: 'title-asc', search: '', offset: 50, limit: 1 };
+    const ids = ['x'];
+    const item = {
+      id: 'x',
+      title: 'X',
+      host: 'example.com',
+      format: 'html',
+      tags: [],
+      unread: true,
+      collection: 'a',
+      body: '',
+      size: '1 KB',
+      fav: false,
+      url: '',
+      path: '',
+      excerpt: '',
+      saved: '',
+      updated: '',
+    };
+    const calls: unknown[] = [];
+    const responses: unknown[] = [
+      ids,
+      [50, null],
+      [item],
+      [item],
+      [5],
+      [-1],
+      [{ id: 'wrong' }],
+      [{}],
+    ];
+    const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown) => {
+      calls.push([cmd, args]);
+      return responses.shift() as T;
+    };
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+    expect(await backend.queryItemIds(query)).toEqual(ids);
+    expect(await backend.findItemPositionsInQuery(query, ['x', 'y'])).toEqual([50, null]);
+    expect(await backend.getItemsByIds(ids)).toEqual([item]);
+    expect(await backend.searchLinkCandidates('src', 'X')).toEqual([item]);
+    expect(calls).toEqual([
+      ['query_item_ids', { query }],
+      ['find_item_positions_in_query', { query, ids: ['x', 'y'] }],
+      ['get_items_by_ids', { ids }],
+      ['search_link_candidates', { sourceId: 'src', text: 'X' }],
+    ]);
+    await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.findItemPositionsInQuery(query, ids)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.getItemsByIds(ids)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.searchLinkCandidates('src', 'X')).rejects.toThrow('IPC-CONTRACT');
+  });
   it('invokes exact Rust command names with camelCase wire payloads and normalizes legacy colors', async () => {
     const calls: { cmd: string; args?: unknown }[] = [];
 

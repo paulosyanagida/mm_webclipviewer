@@ -18,11 +18,13 @@ import {
   type IngestClipInput,
   type IngestClipResult,
   type InspectorTab,
+  type ItemLinkRef,
   type ItemLinksData,
   type ListEntry,
   type ListPage,
   type ListQuery,
   type ListViewMode,
+  MAX_LIST_PAGE_SIZE,
   type Marker,
   type MarkerColor,
   type NavCounts,
@@ -199,6 +201,7 @@ export interface ViewerState {
   readonly knownTags: readonly string[];
   readonly navCounts: NavCounts | null;
   readonly entries: readonly ListEntry[];
+  readonly revealRow: { readonly index: number } | null;
   readonly entriesByIndex: ReadonlyMap<number, ListEntry>;
   readonly totalCount: number;
   readonly queryCompleteness: QueryCompleteness;
@@ -217,6 +220,7 @@ export interface ViewerState {
   readonly bundleChildrenById: Readonly<Record<string, readonly BundleChild[]>>;
   readonly activeBundleChildId: string | null;
   readonly checkedIds: readonly string[];
+  readonly selectionBusy: boolean;
   readonly purgeDialogItems: readonly ClipItem[] | null;
   readonly patchDialogOpen: boolean;
   readonly lastPatchReport: PatchApplyReport | null;
@@ -273,8 +277,12 @@ export interface ViewerActions {
     bundleId: string,
     nextChildIds: readonly string[],
   ) => Promise<boolean>;
-  readonly toggleCheckItem: (id: string, opts?: { shift?: boolean }) => void;
-  readonly selectAllChecked: () => void;
+  readonly toggleCheckItem: (id: string, opts?: { shift?: boolean }) => Promise<boolean>;
+  readonly selectAllChecked: () => Promise<boolean>;
+  readonly searchLinkCandidates: (
+    sourceId: string,
+    text: string,
+  ) => Promise<readonly ItemLinkRef[]>;
   readonly clearChecked: () => void;
   readonly bulkCreateBundle: (title?: string) => Promise<boolean>;
   readonly bulkAddTag: (tag: string) => Promise<boolean>;
@@ -294,7 +302,7 @@ export interface ViewerActions {
   readonly discardClipAsset: (token: string) => Promise<void>;
   readonly trashItems: (ids: readonly string[]) => Promise<boolean>;
   readonly restoreItems: (ids: readonly string[]) => Promise<boolean>;
-  readonly requestPurgeItems: (ids: readonly string[]) => void;
+  readonly requestPurgeItems: (ids: readonly string[]) => Promise<boolean>;
   readonly cancelPurge: () => void;
   readonly confirmPurgeItems: () => Promise<boolean>;
   readonly setPatchDialogOpen: (open: boolean) => void;
@@ -333,6 +341,20 @@ export interface ViewerActions {
   readonly dismissOperationError: () => void;
   readonly retry: () => void;
   readonly retryDetail: () => Promise<void>;
+}
+
+async function selectionBatches<T>(
+  ids: readonly string[],
+  fetch: (batch: readonly string[]) => Promise<readonly T[]>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let i = 0; i < ids.length; i += MAX_LIST_PAGE_SIZE) {
+    const batch = ids.slice(i, i + MAX_LIST_PAGE_SIZE);
+    const items = await fetch(batch);
+    if (items.length !== batch.length) throw new Error('選択した項目をすべて取得できませんでした');
+    rows.push(...items);
+  }
+  return rows;
 }
 
 function toggleInList<T>(prev: readonly T[], value: T): readonly T[] {
@@ -433,6 +455,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
     childId: string;
   } | null>(null);
   const [checkedIds, setCheckedIds] = useState<readonly string[]>([]);
+  const [revealRow, setRevealRow] = useState<{ index: number } | null>(null);
+  const pendingRevealRef = useRef<string | null>(null);
+  const checkedRef = useRef(checkedIds);
+  const checkSeqRef = useRef(0);
+  const [selectionBusy, setSelectionBusy] = useState(false);
+  const pendingRangeRef = useRef<number | null>(null);
+  useEffect(() => {
+    checkedRef.current = checkedIds;
+  }, [checkedIds]);
   const [purgeDialogItems, setPurgeDialogItems] = useState<readonly ClipItem[] | null>(null);
   const [patchDialogOpen, setPatchDialogOpen] = useState(false);
   const [lastPatchReport, setLastPatchReport] = useState<PatchApplyReport | null>(null);
@@ -576,14 +607,32 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [nav, committedSearch, sort, filterFormats, filterTags, filterColors],
   );
 
-  const refreshList = useCallback(
+  const searchLinkCandidates = useCallback(
+    async (sourceId: string, text: string) => {
+      if (!backend) return [];
+      try {
+        return await backend.searchLinkCandidates(sourceId, text);
+      } catch (err) {
+        reportOperationError('リンク候補検索', err);
+        return [];
+      }
+    },
+    [backend, reportOperationError],
+  );
+
+  const refreshQuery = useCallback(
     async (
-      options: { preserveSelection?: boolean } = {},
+      options: { preserveSelection?: boolean; revealId?: string } = {},
     ): Promise<
       { readonly page: ListPage; readonly loadedEntries: readonly ListEntry[] } | undefined
     > => {
       if (!backend) return undefined;
       const seq = ++requestSeqRef.current;
+      pendingRangeRef.current = null;
+      setSelectionBusy(true);
+      const revealId = options.revealId ?? pendingRevealRef.current;
+      pendingRevealRef.current = null;
+      setRevealRow(null);
       const queryChanged = lastQueryKeyRef.current !== queryKey;
       lastQueryKeyRef.current = queryKey;
       setErrorMessage(null);
@@ -634,7 +683,6 @@ export function useViewerController(injectedBackend?: BackendPort): {
             backend.queryItemsPage(buildListQuery(p * DEFAULT_LIST_PAGE_SIZE)),
           ),
         ]);
-        window.clearTimeout(timer);
         if (requestSeqRef.current !== seq) return undefined;
 
         const firstPage = pages[0];
@@ -653,6 +701,43 @@ export function useViewerController(injectedBackend?: BackendPort): {
           }
         }
 
+        const findIndex = (id: string) => {
+          for (const [idx, entry] of nextMap) if (entry.item.id === id) return idx;
+          return null;
+        };
+        let revealIndex = revealId ? findIndex(revealId) : null;
+        if (revealId && revealIndex === null && firstPage.totalCount > nextMap.size) {
+          const [pos] = await backend.findItemPositionsInQuery(buildListQuery(0), [revealId]);
+          if (requestSeqRef.current !== seq) return undefined;
+          if (pos != null) {
+            const pageIdx = Math.floor(pos / DEFAULT_LIST_PAGE_SIZE);
+            const page = await backend.queryItemsPage(
+              buildListQuery(pageIdx * DEFAULT_LIST_PAGE_SIZE),
+            );
+            if (requestSeqRef.current !== seq) return undefined;
+            nextMap = mergePageIntoIndexMap(nextMap, page);
+            loadedPageSet.add(pageIdx);
+            revealIndex = findIndex(revealId);
+            if (revealIndex === null) throw new Error('取り込んだ項目の表示位置が変わりました');
+          }
+        }
+
+        // A missing row may have left the filter or just fallen out of the sparse cache.
+        const present = new Set([...nextMap.values()].map((row) => row.item.id));
+        if (firstPage.totalCount > nextMap.size) {
+          const missing = checkedRef.current.filter((id) => !present.has(id));
+          const positions = await selectionBatches(missing, (ids) =>
+            backend.findItemPositionsInQuery(buildListQuery(0), ids),
+          );
+          if (requestSeqRef.current !== seq) return undefined;
+          missing.forEach((id, i) => {
+            if (positions[i] != null) present.add(id);
+          });
+        }
+        if (revealIndex !== null) {
+          setRevealRow({ index: revealIndex });
+          setIngestNotice((notice) => (notice?.itemId === revealId ? null : notice));
+        }
         activeListSeqRef.current = seq;
         loadedPagesRef.current = loadedPageSet;
         entriesByIndexRef.current = nextMap;
@@ -673,14 +758,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
         setCheckedIds((prev) => {
           if (prev.length === 0) return prev;
-          if (firstPage.totalCount === 0) return [];
-          if (queryChanged || firstPage.totalCount <= loadedEntries.length) {
-            const present = new Set(loadedEntries.map((r) => r.item.id));
-            const filtered = prev.filter((id) => present.has(id));
-            return filtered.length === prev.length ? prev : filtered;
-          }
-          return prev;
+          const filtered = prev.filter((id) => present.has(id));
+          return filtered.length === prev.length ? prev : filtered;
         });
+        if (lastCheckedIdRef.current && !present.has(lastCheckedIdRef.current))
+          lastCheckedIdRef.current = null;
 
         setSelectedItem((prev) => {
           if (!prev) return prev;
@@ -694,9 +776,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
         });
 
         setSelectedId((prev) => {
+          if (revealId && revealIndex !== null) return revealId;
           if (
             prev &&
-            (options.preserveSelection || loadedEntries.some((r) => r.item.id === prev))
+            ((options.preserveSelection && prev !== revealId) ||
+              loadedEntries.some((r) => r.item.id === prev))
           ) {
             return prev;
           }
@@ -705,11 +789,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
         return { page: firstPage, loadedEntries };
       } catch (err) {
-        window.clearTimeout(timer);
         if (requestSeqRef.current !== seq) return undefined;
+        setCheckedIds([]);
+        lastCheckedIdRef.current = null;
         setIsLoading(false);
         setErrorMessage(err instanceof Error ? err.message : String(err));
         return undefined;
+      } finally {
+        window.clearTimeout(timer);
+        if (requestSeqRef.current === seq) setSelectionBusy(false);
       }
     },
     [backend, buildListQuery, queryKey],
@@ -789,9 +877,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [backend, loadPage],
   );
 
+  // Undo entries and long-running mutations must refresh the current filter, not their captured one.
+  const currentRefresh = useRef(refreshQuery);
   useEffect(() => {
-    void refreshList();
-  }, [refreshList]);
+    currentRefresh.current = refreshQuery;
+    void refreshQuery();
+  }, [refreshQuery]);
+  const refreshList = useCallback<typeof refreshQuery>(
+    (options) => currentRefresh.current(options),
+    [],
+  );
 
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
@@ -989,6 +1084,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, [updateSettings, reportFailedSettingsSave]);
 
   const setNav = useCallback((nextNav: NavFilter) => {
+    checkSeqRef.current += 1;
     setNavState(nextNav);
     setNavDrawerOpen(false);
     setMobilePane('list');
@@ -1094,11 +1190,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const openIngestedItem = useCallback(
     (openMobileDoc = false) => {
       if (!ingestNotice) return;
+      pendingRevealRef.current = ingestNotice.itemId;
       clearAllFilters();
-      selectItem(ingestNotice.itemId, openMobileDoc);
-      setIngestNotice(null);
+      relativeNavSeqRef.current += 1;
+      if (openMobileDoc) setMobilePane('doc');
     },
-    [clearAllFilters, ingestNotice, selectItem],
+    [clearAllFilters, ingestNotice],
   );
 
   const dismissIngestNotice = useCallback(() => {
@@ -1436,43 +1533,100 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [backend, bundleChildrenById, pushUndo],
   );
 
-  const toggleCheckItem = useCallback(
-    (id: string, opts?: { shift?: boolean }) => {
-      if (opts?.shift && lastCheckedIdRef.current) {
-        const startIdx = entries.findIndex((e) => e.item.id === lastCheckedIdRef.current);
-        const endIdx = entries.findIndex((e) => e.item.id === id);
-        if (startIdx >= 0 && endIdx >= 0) {
-          const lo = Math.min(startIdx, endIdx);
-          const hi = Math.max(startIdx, endIdx);
-          const rangeIds = entries.slice(lo, hi + 1).map((e) => e.item.id);
-          setCheckedIds((prev) => [...new Set([...prev, ...rangeIds])]);
-          lastCheckedIdRef.current = id;
-          return;
+  const checkRange = useCallback(
+    async (endpoints?: readonly [string, string]) => {
+      if (!backend) return;
+      const generation = activeListSeqRef.current;
+      const seq = ++checkSeqRef.current;
+      const current = () => generation === requestSeqRef.current && seq === checkSeqRef.current;
+      if (!current()) return;
+      pendingRangeRef.current = seq;
+      setSelectionBusy(true);
+      try {
+        let start = 0;
+        let end = totalCountRef.current - 1;
+        if (endpoints) {
+          const [from, to] = await backend.findItemPositionsInQuery(buildListQuery(0), endpoints);
+          if (!current()) return;
+          if (from == null || to == null) throw new Error('選択範囲が変わりました');
+          start = Math.min(from, to);
+          end = Math.max(from, to);
+        }
+        const ids = new Set<string>();
+        for (let offset = start; offset <= end; offset += MAX_LIST_PAGE_SIZE) {
+          const limit = Math.min(MAX_LIST_PAGE_SIZE, end - offset + 1);
+          const batch = await backend.queryItemIds(buildListQuery(offset, limit));
+          if (!current()) return;
+          if (batch.length !== limit) throw new Error('選択範囲が変わりました');
+          for (const id of batch) ids.add(id);
+        }
+        if (ids.size !== end - start + 1 || endpoints?.some((id) => !ids.has(id)))
+          throw new Error('選択範囲が変わりました');
+        setCheckedIds((prev) => (endpoints ? [...new Set([...prev, ...ids])] : [...ids]));
+        lastCheckedIdRef.current = endpoints?.[1] ?? null;
+      } finally {
+        if (pendingRangeRef.current === seq) {
+          pendingRangeRef.current = null;
+          setSelectionBusy(false);
         }
       }
-      setCheckedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
-      lastCheckedIdRef.current = id;
     },
-    [entries],
+    [backend, buildListQuery],
   );
 
-  const selectAllChecked = useCallback(() => {
-    if (entries.length === 0) return;
-    setCheckedIds((prev) => (prev.length === entries.length ? [] : entries.map((e) => e.item.id)));
-  }, [entries]);
+  const toggleCheckItem = useCallback(
+    async (id: string, opts?: { shift?: boolean }) => {
+      if (opts?.shift && lastCheckedIdRef.current)
+        return checkRange([lastCheckedIdRef.current, id]);
+      checkSeqRef.current += 1;
+      setCheckedIds((prev) => toggleInList(prev, id));
+      lastCheckedIdRef.current = id;
+    },
+    [checkRange],
+  );
 
   const clearChecked = useCallback(() => {
+    checkSeqRef.current += 1;
     setCheckedIds([]);
     lastCheckedIdRef.current = null;
   }, []);
 
+  const selectAllChecked = useCallback(async () => {
+    if (checkedIds.length === totalCountRef.current) return clearChecked();
+    await checkRange();
+  }, [checkedIds, clearChecked, checkRange]);
+
+  const requireStableSelection = useCallback(() => {
+    if (pendingRangeRef.current !== null || requestSeqRef.current !== activeListSeqRef.current)
+      throw new Error('一覧または選択範囲を更新中です');
+  }, []);
+
+  const selectionItems = useCallback(
+    async (ids: readonly string[]) => {
+      requireStableSelection();
+      if (!backend) throw new Error('一覧が読み込まれていません');
+      const generation = requestSeqRef.current;
+      const seq = checkSeqRef.current;
+      const items = await selectionBatches(ids, (batch) => backend.getItemsByIds(batch));
+      if (
+        generation !== requestSeqRef.current ||
+        seq !== checkSeqRef.current ||
+        items.some((item, i) => item.id !== ids[i] || Boolean(item.trashedAt) !== (nav === 'trash'))
+      ) {
+        throw new Error('選択対象が変わりました');
+      }
+      return items;
+    },
+    [backend, nav, requireStableSelection],
+  );
+
   const bulkCreateBundle = useCallback(
     async (title?: string) => {
       if (!backend) return;
-      const eligible = entries
-        .filter((e) => checkedIds.includes(e.item.id) && e.item.format !== 'bundle')
-        .map((e) => e.item.id);
-      if (eligible.length < 2) return;
+      const eligible = (await selectionItems(checkedIds))
+        .filter((item) => item.format !== 'bundle')
+        .map((item) => item.id);
+      if (eligible.length < 2) throw new Error('バンドル以外の項目を2件以上選択してください');
 
       const created = await backend.createBundle(eligible, title);
       if (!created) return;
@@ -1489,7 +1643,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       );
       setStatusAnnouncement(`バンドルを作成しました: ${created.title}`);
     },
-    [backend, checkedIds, entries, refreshList],
+    [backend, checkedIds, selectionItems, refreshList],
   );
 
   const bulkAddTag = useCallback(
@@ -1498,13 +1652,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
       const cleaned = tag.trim();
       if (!cleaned) return;
 
-      const targets = [...checkedIds];
-      const addedOnly = entries
-        .filter((e) => targets.includes(e.item.id) && !e.item.tags.includes(cleaned))
-        .map((e) => e.item.id);
+      // Removal is case-insensitive: never include a pre-existing spelling in Undo.
+      const folded = cleaned.toLowerCase();
+      const addedOnly = (await selectionItems(checkedIds))
+        .filter((item) => !item.tags.some((t) => t.toLowerCase() === folded))
+        .map((item) => item.id);
 
-      await backend.addTagToItems(targets, cleaned);
       if (addedOnly.length > 0) {
+        await backend.addTagToItems(addedOnly, cleaned);
         pushUndo({
           label: `タグ #${cleaned} を追加`,
           undo: async () => {
@@ -1514,18 +1669,19 @@ export function useViewerController(injectedBackend?: BackendPort): {
         });
       }
       await refreshList();
-      setStatusAnnouncement(`#${cleaned} を ${targets.length} 件に追加しました`);
+      setStatusAnnouncement(`#${cleaned} を ${addedOnly.length} 件に追加しました`);
     },
-    [backend, checkedIds, entries, pushUndo, refreshList],
+    [backend, checkedIds, selectionItems, pushUndo, refreshList],
   );
 
   const bulkMoveCollection = useCallback(
     async (collectionNameOrId: string) => {
       if (!backend || checkedIds.length === 0) return;
       const targets = [...checkedIds];
-      const prevMap = entries
-        .filter((e) => targets.includes(e.item.id))
-        .map((e) => ({ id: e.item.id, collection: e.item.collection }));
+      const prevMap = (await selectionItems(targets)).map(({ id, collection }) => ({
+        id,
+        collection,
+      }));
 
       await backend.moveItemsToCollection(targets, collectionNameOrId);
       pushUndo({
@@ -1546,17 +1702,17 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`${targets.length} 件を移動しました`);
     },
-    [backend, checkedIds, entries, pushUndo, refreshList],
+    [backend, checkedIds, selectionItems, pushUndo, refreshList],
   );
 
   const bulkToggleRead = useCallback(async () => {
     if (!backend || checkedIds.length === 0) return;
     const targets = [...checkedIds];
-    const matched = entries.filter((e) => targets.includes(e.item.id));
+    const matched = await selectionItems(targets);
     if (matched.length === 0) return;
 
-    const prevStates = matched.map((e) => ({ id: e.item.id, unread: e.item.unread }));
-    const nextUnread = !matched.some((e) => e.item.unread);
+    const prevStates = matched.map(({ id, unread }) => ({ id, unread }));
+    const nextUnread = !matched.some((item) => item.unread);
     await backend.setItemsRead(targets, nextUnread);
     pushUndo({
       label: nextUnread ? '一括未読化' : '一括既読化',
@@ -1570,14 +1726,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
     });
     await refreshList();
     setStatusAnnouncement(`${targets.length} 件を${nextUnread ? '未読' : '既読'}にしました`);
-  }, [backend, checkedIds, entries, pushUndo, refreshList]);
+  }, [backend, checkedIds, selectionItems, pushUndo, refreshList]);
 
   const trashItems = useCallback(
     async (ids: readonly string[]) => {
       if (!backend || ids.length === 0) return;
+      requireStableSelection();
       const targets = [...ids];
       await backend.trashItems(targets);
-      setCheckedIds((prev) => prev.filter((id) => !targets.includes(id)));
+      const removed = new Set(targets);
+      setCheckedIds((prev) => prev.filter((id) => !removed.has(id)));
       pushUndo({
         label: 'ゴミ箱へ移動',
         undo: async () => {
@@ -1588,15 +1746,17 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`${targets.length} 件をゴミ箱へ移動しました`);
     },
-    [backend, pushUndo, refreshList],
+    [backend, pushUndo, refreshList, requireStableSelection],
   );
 
   const restoreItems = useCallback(
     async (ids: readonly string[]) => {
       if (!backend || ids.length === 0) return;
+      requireStableSelection();
       const targets = [...ids];
       await backend.restoreItems(targets);
-      setCheckedIds((prev) => prev.filter((id) => !targets.includes(id)));
+      const removed = new Set(targets);
+      setCheckedIds((prev) => prev.filter((id) => !removed.has(id)));
       pushUndo({
         label: 'ゴミ箱から復元',
         undo: async () => {
@@ -1607,18 +1767,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`${targets.length} 件を復元しました`);
     },
-    [backend, pushUndo, refreshList],
+    [backend, pushUndo, refreshList, requireStableSelection],
   );
 
   const requestPurgeItems = useCallback(
-    (ids: readonly string[]) => {
-      if (ids.length === 0) return;
-      const idSet = new Set(ids);
-      const targets = entries.filter((e) => idSet.has(e.item.id)).map((e) => e.item);
-      if (targets.length === 0) return;
-      setPurgeDialogItems(targets);
+    async (ids: readonly string[]) => {
+      if (ids.length === 0 || nav !== 'trash') return;
+      setPurgeDialogItems(await selectionItems(ids));
     },
-    [entries],
+    [selectionItems, nav],
   );
 
   const cancelPurge = useCallback(() => {
@@ -1810,23 +1967,15 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (!backend) return null;
       const result = await backend.ingestClip(input);
       if (result.status === 'created' || result.status === 'updated') {
-        const refreshed = await refreshList({ preserveSelection: true });
-        const inLoaded =
-          refreshed?.loadedEntries.some((row) => row.item.id === result.item.id) ?? false;
-        const unfilteredAll =
-          nav === 'all' &&
-          !committedSearch.trim() &&
-          filterFormats.length === 0 &&
-          filterTags.length === 0 &&
-          filterColors.length === 0 &&
-          !result.item.trashedAt;
-        const visibleInCurrentList =
-          inLoaded || (unfilteredAll && (refreshed?.page.totalCount ?? 0) > 0);
+        const refreshed = await refreshList({ preserveSelection: true, revealId: result.item.id });
+        if (!refreshed) return result;
+        const visibleInCurrentList = refreshed.loadedEntries.some(
+          (row) => row.item.id === result.item.id,
+        );
         const verb = result.status === 'created' ? '取り込みました' : '本文を更新しました';
         const warn = result.warning ? `（${result.warning}）` : '';
         if (visibleInCurrentList) {
           setIngestNotice(null);
-          setSelectedId(result.item.id);
           await reloadSelectedDetail(result.item.id);
           setStatusAnnouncement(`${result.item.title} を${verb}${warn}`);
         } else {
@@ -1842,16 +1991,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       }
       return result;
     },
-    [
-      backend,
-      committedSearch,
-      filterColors.length,
-      filterFormats.length,
-      filterTags.length,
-      nav,
-      refreshList,
-      reloadSelectedDetail,
-    ],
+    [backend, refreshList, reloadSelectedDetail],
   );
 
   // Slice 1B: thin pass-throughs for the ingest probe/stage/discard lifecycle. Errors are
@@ -2039,6 +2179,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       navCounts,
       entries,
       entriesByIndex,
+      revealRow,
       totalCount,
       queryCompleteness,
       provisionalReason,
@@ -2056,6 +2197,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       bundleChildrenById,
       activeBundleChildId: activeBundleChild?.childId ?? null,
       checkedIds,
+      selectionBusy,
       purgeDialogItems,
       patchDialogOpen,
       lastPatchReport,
@@ -2120,8 +2262,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
         reorderBundleChildren,
         reportOperationError,
       ),
-      toggleCheckItem,
-      selectAllChecked,
+      toggleCheckItem: guardVoidAction('範囲選択', toggleCheckItem, reportOperationError),
+      selectAllChecked: guardVoidAction('全選択', selectAllChecked, reportOperationError),
+      searchLinkCandidates,
       clearChecked,
       bulkCreateBundle: guardVoidAction('バンドル作成', bulkCreateBundle, reportOperationError),
       bulkAddTag: guardVoidAction('一括タグ追加', bulkAddTag, reportOperationError),
@@ -2147,7 +2290,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       discardClipAsset,
       trashItems: guardVoidAction('ゴミ箱への移動', trashItems, reportOperationError),
       restoreItems: guardVoidAction('ゴミ箱からの復元', restoreItems, reportOperationError),
-      requestPurgeItems,
+      requestPurgeItems: guardVoidAction('完全削除の準備', requestPurgeItems, reportOperationError),
       cancelPurge,
       confirmPurgeItems: guardVoidAction('完全削除', confirmPurgeItems, reportOperationError),
       setPatchDialogOpen,

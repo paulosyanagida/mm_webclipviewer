@@ -8,6 +8,7 @@ use rusqlite::trace::{TraceEvent, TraceEventCodes};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
 
+use crate::index::normalize_search_text;
 use crate::model::{
     AppSettings, BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, ItemLinkRef,
     ItemLinksData, Marker, MarkerColor, NavCounts, SortOption, format_duration_sec,
@@ -1572,16 +1573,16 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
     }
 
     /// Evaluates structured filters (`nav`, toolbar filters, parsed search operators) combined
-    /// with optional free-text `candidate_ids`, returning `(total_count, page_rows)` in
+    /// with optional free-text `candidate_ids`, returning `(total_count, page_ids)` in
     /// deterministic order (`06-search-contract.md` §4 & §6) without N+1 SQL.
-    pub fn query_structured_page(
+    pub fn query_structured_ids(
         &self,
         filter: &StructuredListFilter,
         candidate_ids: Option<&HashSet<String>>,
         sort: SortOption,
         offset: usize,
         limit: Option<usize>,
-    ) -> CoreResult<(u64, Vec<StoredItemRow>)> {
+    ) -> CoreResult<(u64, Vec<String>)> {
         if let Some(ids) = candidate_ids
             && ids.is_empty()
         {
@@ -1643,11 +1644,10 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                             total_count += 1;
                         }
                     }
-                    let page_rows = self.load_rows_by_ids_preserving_order(&page_ids)?;
-                    return Ok((total_count, page_rows));
+                    return Ok((total_count, page_ids));
                 }
 
-                // Direct SQL COUNT(*) + ORDER BY LIMIT/OFFSET + 1 bulk tag load for the page.
+                // Keep ID-only range selection independent of item and tag hydration.
                 let count_sql = format!(
                     "
                     SELECT COUNT(*)
@@ -1676,13 +1676,9 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
 
                 let page_sql = format!(
                     "
-                    SELECT i.id, i.title, i.host, i.url, i.format, i.saved_at, i.updated_at,
-                           c.name, i.unread, i.fav, i.path, i.file_stem, i.excerpt,
-                           i.cover_url, i.cover_path, i.thumb_path, i.size_bytes,
-                           i.pages, i.duration_sec, i.dimensions, i.link_only,
-                           i.trashed_at, i.trashed_by, i.collection_id, i.has_note, i.quote_count
+                    SELECT i.id
                     FROM items i
-                    JOIN collections c ON c.id = i.collection_id
+                    {collections_join}
                     WHERE {where_sql}
                     ORDER BY substr(i.saved_at, 1, 10) {dir}, i.id DESC
                     LIMIT ?{limit_param_idx} OFFSET ?{offset_param_idx}
@@ -1690,17 +1686,11 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 );
                 let mut stmt = self.conn.prepare(&page_sql)?;
                 let rows = stmt
-                    .query_map(params_from_iter(params.iter()), row_to_stored_item_row)?
+                    .query_map(params_from_iter(params.iter()), |row| {
+                        row.get::<_, String>(0)
+                    })?
                     .collect::<Result<Vec<_>, _>>()?;
-                let page_ids: Vec<String> = rows.iter().map(|r| r.item.id.clone()).collect();
-                let mut tag_map = self.load_tags_for_items(&page_ids)?;
-                let mut out = rows;
-                for row in &mut out {
-                    if let Some(tags) = tag_map.remove(&row.item.id) {
-                        row.item.tags = tags;
-                    }
-                }
-                Ok((total_count, out))
+                Ok((total_count, rows))
             }
             SortOption::TitleAsc | SortOption::TitleDesc => {
                 // Japanese natural numeric order requires Rust's `compare_natural`. Load only
@@ -1756,8 +1746,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 let page_slice = &mut tail[..take];
                 page_slice.sort_by(cmp);
                 let page_ids: Vec<String> = page_slice.iter().map(|(id, _)| id.clone()).collect();
-                let page_rows = self.load_rows_by_ids_preserving_order(&page_ids)?;
-                Ok((total_count, page_rows))
+                Ok((total_count, page_ids))
             }
         }
     }
@@ -1956,6 +1945,41 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         })
     }
 
+    pub fn search_link_candidates(
+        &self,
+        source_id: &str,
+        text: &str,
+    ) -> CoreResult<Vec<ItemLinkRef>> {
+        let needle = normalize_search_text(text.trim());
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, i.title, i.host, i.format FROM items i
+             WHERE i.trashed_at IS NULL AND i.id != ?1
+             AND NOT EXISTS (SELECT 1 FROM item_links l WHERE l.source_id=?1 AND l.target_id=i.id)
+             ORDER BY substr(i.saved_at,1,10) DESC, i.id DESC",
+        )?;
+        let mut rows = stmt.query(params![source_id])?;
+        let mut matches = Vec::new();
+        while let Some(r) = rows.next()? {
+            let title: String = r.get(1)?;
+            let host: String = r.get(2)?;
+            if !needle.is_empty()
+                && !normalize_search_text(&format!("{title} {host}")).contains(&needle)
+            {
+                continue;
+            }
+            matches.push(ItemLinkRef {
+                id: r.get(0)?,
+                title,
+                host,
+                format: ClipFormat::parse(&r.get::<_, String>(3)?).unwrap_or(ClipFormat::Html),
+            });
+            if matches.len() == 10 {
+                break;
+            }
+        }
+        Ok(matches)
+    }
+
     pub fn get_item_links(&self, item_id: &str) -> CoreResult<ItemLinksData> {
         let mut out_stmt = self.conn.prepare_cached(
             "
@@ -2142,7 +2166,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
 
 const SQL_IN_CHUNK: usize = 500;
 
-/// Structured filter clauses evaluated directly in SQLite by `StateStore::query_structured_page`.
+/// Structured filter clauses evaluated directly in SQLite by `StateStore::query_structured_ids`.
 #[derive(Debug, Default)]
 pub struct StructuredListFilter {
     pub trashed: bool,
@@ -2273,7 +2297,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
         let start = params.len() + 1;
         let ph = sql_placeholders(start, group.len());
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name IN ({ph}))"
+            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name COLLATE NOCASE IN ({ph}))"
         ));
         for tag in group {
             params.push(Value::Text(tag.clone()));

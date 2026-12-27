@@ -6,8 +6,8 @@ use tauri::State;
 use tauri::ipc::{InvokeBody, Request};
 use webclip_core::model::{
     AppSettings, BackupResult, BundleChild, ClipItem, CollectionNode, ConflictResolution,
-    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinksData,
-    ListPage, ListQuery, Marker, NavCounts,
+    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinkRef,
+    ItemLinksData, ListPage, ListQuery, Marker, NavCounts,
 };
 use webclip_core::patch::{PatchApplyReport, WebclipPatch};
 use webclip_core::workspace::LibraryWorkspace;
@@ -114,6 +114,62 @@ pub fn query_items_page(
     query.limit = Some(bounded_limit);
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
     ws.query_items_page(&query, &today_iso_date())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn query_item_ids(
+    state: State<'_, WorkspaceState>,
+    mut query: ListQuery,
+) -> Result<Vec<String>, String> {
+    query.limit = Some(
+        query
+            .limit
+            .unwrap_or(DEFAULT_IPC_PAGE_LIMIT)
+            .min(MAX_IPC_PAGE_LIMIT),
+    );
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.query_item_ids(&query, &today_iso_date())
+        .map_err(|e| e.to_string())
+}
+
+fn validate_batch(ids: &[String]) -> Result<(), String> {
+    if ids.len() > MAX_IPC_PAGE_LIMIT {
+        return Err("Selection batch exceeds IPC limit".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn find_item_positions_in_query(
+    state: State<'_, WorkspaceState>,
+    query: ListQuery,
+    ids: Vec<String>,
+) -> Result<Vec<Option<usize>>, String> {
+    validate_batch(&ids)?;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.find_item_positions_in_query(&query, &today_iso_date(), &ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_items_by_ids(
+    state: State<'_, WorkspaceState>,
+    ids: Vec<String>,
+) -> Result<Vec<ClipItem>, String> {
+    validate_batch(&ids)?;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.get_items_by_ids(&ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn search_link_candidates(
+    state: State<'_, WorkspaceState>,
+    source_id: String,
+    text: String,
+) -> Result<Vec<ItemLinkRef>, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.search_link_candidates(&source_id, &text)
         .map_err(|e| e.to_string())
 }
 
@@ -584,7 +640,8 @@ mod tests {
 
     use super::{
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
-        discard_ingest_asset, ingest_clip, query_items_page,
+        discard_ingest_asset, find_item_positions_in_query, get_items_by_ids, ingest_clip,
+        query_item_ids, query_items_page, search_link_candidates,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -731,7 +788,13 @@ mod tests {
         };
         let app = tauri::test::mock_builder()
             .manage(state)
-            .invoke_handler(tauri::generate_handler![query_items_page])
+            .invoke_handler(tauri::generate_handler![
+                query_items_page,
+                query_item_ids,
+                find_item_positions_in_query,
+                get_items_by_ids,
+                search_link_candidates
+            ])
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .expect("build mock app");
         let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
@@ -787,6 +850,49 @@ mod tests {
         assert_eq!(capped_page.total_count, 220);
         assert_eq!(capped_page.limit, 200);
         assert_eq!(capped_page.items.len(), 200);
+        let invoke =
+            |cmd, args| get_ipc_response(&webview, ipc_request(cmd, InvokeBody::Json(args)));
+        let ids: Vec<String> = invoke(
+            "query_item_ids",
+            serde_json::json!({"query":oversized_query}),
+        )
+        .expect("ids")
+        .deserialize()
+        .expect("strings");
+        assert_eq!(
+            ids,
+            capped_page
+                .items
+                .iter()
+                .map(|entry| entry.item.id.clone())
+                .collect::<Vec<_>>()
+        );
+        let positions: Vec<Option<usize>> = invoke(
+            "find_item_positions_in_query",
+            serde_json::json!({"query":default_query,"ids":[ids[125],"absent"]}),
+        )
+        .expect("positions")
+        .deserialize()
+        .expect("indexes");
+        assert_eq!(positions, [Some(125), None]);
+        let items: Vec<webclip_core::model::ClipItem> = invoke(
+            "get_items_by_ids",
+            serde_json::json!({"ids":[ids[125],ids[2]]}),
+        )
+        .expect("items")
+        .deserialize()
+        .expect("metadata");
+        assert_eq!(items[0].id, ids[125]);
+        assert!(items.iter().all(|it| it.body.is_empty()));
+        assert!(invoke("get_items_by_ids", serde_json::json!({"ids":vec!["x";201]})).is_err());
+        let links: Vec<webclip_core::model::ItemLinkRef> = invoke(
+            "search_link_candidates",
+            serde_json::json!({"sourceId":ids[0],"text":items[0].title}),
+        )
+        .expect("links")
+        .deserialize()
+        .expect("link refs");
+        assert_eq!(links[0].id, ids[125]);
         assert!(capped_page.has_more);
 
         // 3. Tail page sets has_more = false

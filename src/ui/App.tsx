@@ -371,7 +371,7 @@ export function App({ backend }: AppProps) {
           item: activeItem,
           collections: state.collections,
           knownTags: state.knownTags,
-          allEntries: state.entries,
+          searchLinkCandidates: actions.searchLinkCandidates,
           bundleChildren: activeBundleChildren,
           markers: state.selectedMarkers,
           note: state.selectedNote,
@@ -459,6 +459,7 @@ export function App({ backend }: AppProps) {
             <ListPane
               entries={state.entries}
               entriesByIndex={state.entriesByIndex}
+              revealRow={state.revealRow}
               totalCount={state.totalCount}
               completeness={state.queryCompleteness}
               provisionalReason={state.provisionalReason}
@@ -468,6 +469,7 @@ export function App({ backend }: AppProps) {
               bundleChildrenById={state.bundleChildrenById}
               activeBundleChildId={state.activeBundleChildId}
               checkedIds={state.checkedIds}
+              selectionBusy={state.selectionBusy}
               nav={state.nav}
               totalActiveCount={state.navCounts?.all ?? 0}
               searchInput={state.searchInput}

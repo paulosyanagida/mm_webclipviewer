@@ -11,8 +11,8 @@ import {
   type CollectionNode,
   type ConflictResolution,
   type InspectorTab,
+  type ItemLinkRef,
   type ItemLinksData,
-  type ListEntry,
   MARKER_COLORS,
   type Marker,
   type MarkerColor,
@@ -74,7 +74,10 @@ export interface InspectorPaneProps {
   readonly item: ClipItem;
   readonly collections: readonly CollectionNode[];
   readonly knownTags: readonly string[];
-  readonly allEntries: readonly ListEntry[];
+  readonly searchLinkCandidates: (
+    sourceId: string,
+    text: string,
+  ) => Promise<readonly ItemLinkRef[]>;
   readonly bundleChildren: readonly BundleChild[];
   readonly markers: readonly Marker[];
   readonly note: string;
@@ -275,7 +278,7 @@ export function InspectorPane({
   item,
   collections,
   knownTags,
-  allEntries,
+  searchLinkCandidates,
   bundleChildren,
   markers,
   note,
@@ -438,17 +441,19 @@ export function InspectorPane({
       .slice(0, 8);
   }, [item.tags, knownTags, tagQuery]);
 
-  const linkCandidates = useMemo(() => {
-    const excluded = new Set<string>([item.id, ...links.outgoing.map((r) => r.id)]);
-    const norm = normalizeSearchText(linkQuery.trim());
-    return allEntries
-      .filter((entry) => !excluded.has(entry.item.id) && !entry.item.trashedAt)
-      .filter(
-        (entry) =>
-          !norm || normalizeSearchText(`${entry.item.title} ${entry.item.host}`).includes(norm),
-      )
-      .slice(0, 10);
-  }, [allEntries, item.id, linkQuery, links.outgoing]);
+  const [linkCandidates, setLinkCandidates] = useState<readonly ItemLinkRef[]>([]);
+  const [linkComposing, setLinkComposing] = useState(false);
+  useEffect(() => {
+    setLinkCandidates([]);
+    if (!linkPickerOpen || linkComposing) return;
+    let active = true;
+    void searchLinkCandidates(item.id, linkQuery).then((candidates) => {
+      if (active) setLinkCandidates(candidates);
+    });
+    return () => {
+      active = false;
+    };
+  }, [item.id, linkQuery, linkPickerOpen, linkComposing, searchLinkCandidates]);
 
   const openInserterAt = (index: number) => {
     setInsertAt(index);
@@ -1159,14 +1164,18 @@ export function InspectorPane({
                   placeholder="記事タイトル・ホストで検索…"
                   value={linkQuery}
                   onChange={(e) => setLinkQuery(e.target.value)}
+                  onCompositionStart={() => setLinkComposing(true)}
+                  onCompositionEnd={() => setLinkComposing(false)}
+                  onBlur={() => setLinkComposing(false)}
                   onKeyDown={(e) => {
+                    if (e.nativeEvent.isComposing || linkComposing) return;
                     if (e.key === 'Escape') {
                       e.preventDefault();
                       setLinkPickerOpen(false);
                       setLinkQuery('');
                     } else if (e.key === 'Enter' && linkCandidates[0]) {
                       e.preventDefault();
-                      commitLink(linkCandidates[0].item.id);
+                      commitLink(linkCandidates[0].id);
                     }
                   }}
                 />
@@ -1174,15 +1183,15 @@ export function InspectorPane({
                   <div className="vw-combo-list" role="listbox" aria-label="リンク先候補">
                     {linkCandidates.map((entry) => (
                       <button
-                        key={entry.item.id}
+                        key={entry.id}
                         type="button"
                         role="option"
                         aria-selected={false}
                         className="vw-combo-item"
-                        onClick={() => commitLink(entry.item.id)}
+                        onClick={() => commitLink(entry.id)}
                       >
-                        <span className="vw-combo-title">{entry.item.title}</span>
-                        {entry.item.host && <span className="vw-combo-sub">{entry.item.host}</span>}
+                        <span className="vw-combo-title">{entry.title}</span>
+                        {entry.host && <span className="vw-combo-sub">{entry.host}</span>}
                       </button>
                     ))}
                   </div>

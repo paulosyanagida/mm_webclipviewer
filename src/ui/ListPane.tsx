@@ -119,12 +119,14 @@ export interface ListPaneProps {
   readonly provisionalReason?: ProvisionalReason | null;
   readonly entries: readonly ListEntry[];
   readonly entriesByIndex: ReadonlyMap<number, ListEntry>;
+  readonly revealRow: { readonly index: number } | null;
   readonly collections: readonly CollectionNode[];
   readonly selectedId: string | null;
   readonly expandedBundleIds: readonly string[];
   readonly bundleChildrenById: Readonly<Record<string, readonly BundleChild[]>>;
   readonly activeBundleChildId: string | null;
   readonly checkedIds: readonly string[];
+  readonly selectionBusy: boolean;
   readonly isLoading: boolean;
   readonly errorMessage: string | null;
   readonly searchInput: string;
@@ -186,12 +188,14 @@ export function ListPane({
   provisionalReason = null,
   entries,
   entriesByIndex,
+  revealRow,
   collections,
   selectedId,
   expandedBundleIds,
   bundleChildrenById,
   activeBundleChildId,
   checkedIds,
+  selectionBusy,
   isLoading,
   errorMessage,
   searchInput,
@@ -418,13 +422,33 @@ export function ListPane({
   })();
 
   useEffect(() => {
-    if (totalCount > 0 && firstVisibleItemIdx >= 0 && lastVisibleItemIdx >= firstVisibleItemIdx) {
+    if (
+      entriesByIndex.size > 0 &&
+      firstVisibleItemIdx >= 0 &&
+      lastVisibleItemIdx >= firstVisibleItemIdx
+    ) {
       onEnsureRange(firstVisibleItemIdx, lastVisibleItemIdx);
     }
-  }, [firstVisibleItemIdx, lastVisibleItemIdx, onEnsureRange, totalCount]);
+  }, [firstVisibleItemIdx, lastVisibleItemIdx, onEnsureRange, entriesByIndex]);
+
+  const lastReveal = useRef<typeof revealRow>(null);
+  useEffect(() => {
+    if (!revealRow || lastReveal.current === revealRow) return;
+    lastReveal.current = revealRow;
+    const index =
+      viewMode === 'card'
+        ? Math.floor(revealRow.index / cardCols)
+        : expandedBundles.reduce(
+            (idx, slot) => (slot.itemIndex < revealRow.index ? idx + slot.children.length : idx),
+            revealRow.index,
+          );
+    virtualizer.scrollToIndex(index, { align: 'auto' });
+  }, [revealRow, viewMode, cardCols, expandedBundles, virtualizer]);
 
   const eligibleForBundleCount = useMemo(
-    () => entries.filter((e) => checkedSet.has(e.item.id) && e.item.format !== 'bundle').length,
+    () =>
+      checkedSet.size -
+      entries.filter((e) => checkedSet.has(e.item.id) && e.item.format === 'bundle').length,
     [checkedSet, entries],
   );
 
@@ -721,7 +745,7 @@ export function ListPane({
     );
   };
 
-  const allChecked = entries.length > 0 && checkedIds.length === entries.length;
+  const allChecked = totalCount > 0 && checkedIds.length === totalCount;
 
   return (
     <section
@@ -1033,6 +1057,7 @@ export function ListPane({
             <input
               type="checkbox"
               checked={allChecked}
+              disabled={selectionBusy}
               aria-label="表示中をすべて選択"
               className={`vw-cb${allChecked ? ' is-checked' : ''}`}
               onChange={onSelectAllChecked}
@@ -1050,7 +1075,13 @@ export function ListPane({
             </button>
           </div>
 
-          <div className="vw-bulk-actions" role="toolbar" aria-label="一括操作ボタン">
+          <div
+            className="vw-bulk-actions"
+            role="toolbar"
+            aria-label="一括操作ボタン"
+            inert={selectionBusy}
+            aria-busy={selectionBusy}
+          >
             {nav === 'trash' ? (
               <>
                 <button

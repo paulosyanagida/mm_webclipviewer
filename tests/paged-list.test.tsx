@@ -1,4 +1,4 @@
-import { act, render, renderHook, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
 import type { BackendPort } from '../src/core/ports/backend';
@@ -58,6 +58,10 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     listKnownTags: () => base.listKnownTags(),
     getNavCounts: () => base.getNavCounts(),
     queryItemsPage: (q) => base.queryItemsPage(q),
+    queryItemIds: (q) => base.queryItemIds(q),
+    findItemPositionsInQuery: (q, ids) => base.findItemPositionsInQuery(q, ids),
+    getItemsByIds: (ids) => base.getItemsByIds(ids),
+    searchLinkCandidates: (id, text) => base.searchLinkCandidates(id, text),
     getItem: (id) => base.getItem(id),
     getOriginalHtml: (id) => base.getOriginalHtml(id),
     getMarkers: (id) => base.getMarkers(id),
@@ -99,6 +103,226 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     ...overrides,
   };
 }
+
+describe('REQ-LIST-05: selection across sparse pages', () => {
+  async function setup(count = 120) {
+    const base = new MemoryBackend(buildSnapshot(count));
+    const { result } = renderHook(() => useViewerController(base));
+    await waitFor(() => expect(result.current.state.totalCount).toBe(count));
+    function idAt(index: number) {
+      const entry = result.current.state.entriesByIndex.get(index);
+      if (!entry) throw new Error(`Expected loaded row ${index}`);
+      return entry.item.id;
+    }
+    return { result, base, idAt };
+  }
+
+  it('excludes already read items when trashing another unread item', async () => {
+    const { result, base, idAt } = await setup();
+    act(() => result.current.actions.setNav('unread'));
+    await waitFor(() => expect(result.current.state.totalCount).toBe(60));
+    const a = idAt(0);
+    await act(() => result.current.actions.toggleCheckItem(a));
+    await act(async () => {
+      await result.current.actions.bulkToggleRead();
+    });
+    await waitFor(() => expect(result.current.state.totalCount).toBe(59));
+    expect(result.current.state.entries.some((e) => e.item.id === a)).toBe(false);
+    const b = idAt(0);
+    await act(() => result.current.actions.toggleCheckItem(b));
+    await act(async () => {
+      await result.current.actions.trashItems(result.current.state.checkedIds);
+    });
+    expect((await base.getItem(b))?.trashedAt).toBeTruthy();
+    expect((await base.getItem(a))?.trashedAt).toBeFalsy();
+  });
+  it('checks all results and prepares a complete purge dialog (REQ-MGMT-02)', async () => {
+    const { result, base } = await setup(221);
+    const ids = buildSnapshot(221).items.map((i) => i.id);
+    await base.trashItems(ids);
+    act(() => result.current.actions.setNav('trash'));
+    await waitFor(() => expect(result.current.state.entries[0]?.item.trashedAt).toBeTruthy());
+    await act(async () => {
+      await result.current.actions.selectAllChecked();
+    });
+    expect(new Set(result.current.state.checkedIds)).toEqual(new Set(ids));
+    await act(async () => {
+      await result.current.actions.requestPurgeItems(result.current.state.checkedIds);
+    });
+    expect(result.current.state.purgeDialogItems?.map((i) => i.id)).toEqual(
+      result.current.state.checkedIds,
+    );
+    expect(result.current.state.entriesByIndex.size).toBe(50);
+  });
+  it('includes skipped pages in a Shift range', async () => {
+    const { result, idAt } = await setup();
+    await act(() => result.current.actions.toggleCheckItem(idAt(0)));
+    act(() => result.current.actions.ensureRangeLoaded(115, 119));
+    await waitFor(() => expect(result.current.state.entriesByIndex.has(119)).toBe(true));
+    await act(async () => {
+      await result.current.actions.toggleCheckItem(idAt(119), { shift: true });
+    });
+    expect(result.current.state.checkedIds.length).toBe(120);
+    expect(result.current.state.entriesByIndex.has(55)).toBe(false);
+  });
+  it('does not trash the old selection during a pending select-all or accept a stale result', async () => {
+    const { base, result, idAt } = await setup();
+    const a = idAt(0);
+    await act(() => result.current.actions.toggleCheckItem(a));
+    const original = await base.queryItemIds({
+      nav: 'all',
+      sort: 'saved-desc',
+      search: '',
+      limit: 120,
+    });
+    let release = () => {};
+    vi.spyOn(base, 'queryItemIds').mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve([...original]);
+        }),
+    );
+    let pending: Promise<boolean> | undefined;
+    act(() => {
+      pending = result.current.actions.selectAllChecked();
+    });
+    await act(async () => {
+      await result.current.actions.trashItems(result.current.state.checkedIds);
+    });
+    expect((await base.getItem(a))?.trashedAt).toBeFalsy();
+    act(() => result.current.actions.setNav('unread'));
+    await waitFor(() => expect(result.current.state.totalCount).toBe(60));
+    await act(async () => {
+      release();
+      await pending;
+    });
+    expect(result.current.state.checkedIds).toEqual([]);
+  });
+  it('undo after changing filters refreshes the current query, not the original one', async () => {
+    const { result, idAt } = await setup();
+    await act(() => result.current.actions.toggleCheckItem(idAt(0)));
+    await act(() => result.current.actions.bulkAddTag('test-bulk'));
+    act(() => result.current.actions.setNav('unread'));
+    await waitFor(() => expect(result.current.state.totalCount).toBe(60));
+    await act(() => result.current.actions.undo());
+    expect(result.current.state.totalCount).toBe(60);
+    expect(result.current.state.entries.every((entry) => entry.item.unread)).toBe(true);
+  });
+  it('undo removes added tag from both pages after cache eviction (REQ-KBD-02)', async () => {
+    const { result, base, idAt } = await setup();
+    const a = idAt(0);
+    act(() => result.current.actions.ensureRangeLoaded(50, 60));
+    await waitFor(() => expect(result.current.state.entriesByIndex.has(55)).toBe(true));
+    const b = idAt(55);
+    act(() => {
+      result.current.actions.toggleCheckItem(b);
+      result.current.actions.ensureRangeLoaded(0, 20);
+      result.current.actions.toggleCheckItem(a);
+    });
+    await act(async () => {
+      await result.current.actions.toggleFav(a);
+    });
+    expect(result.current.state.entriesByIndex.has(55)).toBe(false);
+    await act(async () => {
+      await result.current.actions.bulkAddTag('test-bulk');
+    });
+    expect((await base.getItem(b))?.tags).toContain('test-bulk');
+    await act(async () => {
+      await result.current.actions.undo();
+    });
+    expect((await base.getItem(a))?.tags).not.toContain('test-bulk');
+    expect((await base.getItem(b))?.tags).not.toContain('test-bulk');
+  });
+  it('keeps original tag spelling through a case-variant bulk add and undo', async () => {
+    const { base, result, idAt } = await setup();
+    const first = idAt(0);
+    await act(() => result.current.actions.selectAllChecked());
+    await act(() => result.current.actions.bulkAddTag('TAG-9'));
+    await act(() => result.current.actions.undo());
+    expect((await base.getItem(first))?.tags).toEqual(['tag-9']);
+  });
+  it('waits for the target page before selecting a filtered-out import from its notice', async () => {
+    const { result } = await setup();
+    act(() => {
+      result.current.actions.setSort('title-asc');
+      result.current.actions.setNav('unread');
+    });
+    await waitFor(() => expect(result.current.state.totalCount).toBe(60));
+    const item = buildSnapshot(120).items[119];
+    if (!item) throw new Error('Missing fixture');
+    await act(async () => {
+      await result.current.actions.ingestClip({
+        url: item.url,
+        title: item.title,
+        format: 'html',
+        body: 'updated',
+        duplicatePolicy: 'update',
+      });
+    });
+    expect(result.current.state.ingestNotice?.itemId).toBe(item.id);
+    act(() => result.current.actions.openIngestedItem());
+    expect(result.current.state.selectedId).not.toBe(item.id);
+    await waitFor(() => expect(result.current.state.selectedId).toBe(item.id));
+    expect(result.current.state.entriesByIndex.get(119)?.item.id).toBe(item.id);
+  });
+  it.each(['all', 'unread'] as const)(
+    'reveals matching off-page update in %s (REQ-INGEST-02)',
+    async (nav) => {
+      const { result } = await setup();
+      act(() => {
+        result.current.actions.setSort('title-asc');
+        result.current.actions.setNav(nav);
+      });
+      await waitFor(() =>
+        expect(result.current.state.entries[0]?.item.title).toBe('Paged Article #0000'),
+      );
+      const item = buildSnapshot(120).items[118];
+      if (!item) throw new Error('Missing fixture');
+      await act(async () => {
+        await result.current.actions.ingestClip({
+          url: item.url,
+          title: item.title,
+          format: 'html',
+          body: 'updated',
+          duplicatePolicy: 'update',
+        });
+      });
+      expect(result.current.state.selectedId).toBe(item.id);
+      expect(result.current.state.entriesByIndex.get(nav === 'all' ? 118 : 59)?.item.id).toBe(
+        item.id,
+      );
+      expect(result.current.state.ingestNotice).toBeNull();
+    },
+  );
+  it('finds a link candidate from an unloaded page (REQ-INSP-05)', async () => {
+    render(<App backend={new MemoryBackend(buildSnapshot(120))} />);
+    fireEvent.click(await screen.findByRole('button', { name: 'リンクタブ' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'リンクを追加' }));
+    fireEvent.change(screen.getByRole('textbox', { name: 'リンク先を検索' }), {
+      target: { value: 'Article #0000' },
+    });
+    expect(await screen.findByRole('option', { name: /Paged Article #0000/ })).toBeInTheDocument();
+  });
+  it('reloads the same visible range after sorting (REQ-LIST-01a)', async () => {
+    const base = new MemoryBackend(buildSnapshot(180));
+    const query = vi.spyOn(base, 'queryItemsPage');
+    render(<App backend={base} />);
+    await screen.findByRole('option', { name: /Paged Article #0179/ });
+    const list = screen.getByRole('listbox', { name: 'アイテム一覧' });
+    fireEvent.scroll(list, { target: { scrollTop: 76 * 75 } });
+    await waitFor(() =>
+      expect(query).toHaveBeenCalledWith(expect.objectContaining({ offset: 50 })),
+    );
+    fireEvent.click(screen.getByRole('button', { name: '並び替え' }));
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'タイトル A→Z' }));
+    await waitFor(() =>
+      expect(query).toHaveBeenCalledWith(
+        expect.objectContaining({ offset: 50, sort: 'title-asc' }),
+      ),
+    );
+    expect(await screen.findByRole('option', { name: /Paged Article #0075/ })).toBeInTheDocument();
+  });
+});
 
 describe('Slice 2C: Paged list fetch, sparse virtual cache, and provisional contract (TD-07)', () => {
   it('fetches only the initial 50-item page while displaying exact totalCount (120)', async () => {

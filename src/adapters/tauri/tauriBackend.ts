@@ -71,6 +71,19 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.queryItemsPage(query));
   }
 
+  queryItemIds(query: ListQuery) {
+    return this.callIpc(() => this.ipc.queryItemIds(query));
+  }
+  findItemPositionsInQuery(query: ListQuery, ids: readonly string[]) {
+    return this.callIpc(() => this.ipc.findItemPositionsInQuery(query, ids));
+  }
+  getItemsByIds(ids: readonly string[]) {
+    return this.callIpc(() => this.ipc.getItemsByIds(ids));
+  }
+  searchLinkCandidates(sourceId: string, text: string) {
+    return this.callIpc(() => this.ipc.searchLinkCandidates(sourceId, text));
+  }
+
   async getItem(id: string): Promise<ClipItem | null> {
     return this.callIpc(() => this.ipc.getItem(id));
   }

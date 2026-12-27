@@ -410,9 +410,13 @@ impl SearchIndex {
                 FROM doc_meta_fts
                 JOIN doc_meta m ON m.doc_rowid = doc_meta_fts.rowid
                 WHERE doc_meta_fts MATCH ?1
+                  AND (instr(m.title, ?2) OR instr(m.url, ?2) OR instr(m.quotes, ?2)
+                       OR instr(m.note, ?2) OR instr(m.tags, ?2) OR instr(m.excerpt, ?2))
                 ",
             )?;
-            let rows = stmt.query_map(params![fts_phrase], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![fts_phrase, normalized], |row| {
+                row.get::<_, String>(0)
+            })?;
             for row in rows {
                 matched.insert(row?);
             }
@@ -423,10 +427,13 @@ impl SearchIndex {
                 SELECT m.item_id
                 FROM doc_body_fts
                 JOIN doc_meta m ON m.doc_rowid = doc_body_fts.rowid
-                WHERE doc_body_fts MATCH ?1
+                JOIN doc_body b ON b.doc_rowid = doc_body_fts.rowid
+                WHERE doc_body_fts MATCH ?1 AND instr(b.body, ?2)
                 ",
             )?;
-            let rows = stmt.query_map(params![fts_phrase], |row| row.get::<_, String>(0))?;
+            let rows = stmt.query_map(params![fts_phrase, normalized], |row| {
+                row.get::<_, String>(0)
+            })?;
             for row in rows {
                 matched.insert(row?);
             }
@@ -658,6 +665,28 @@ mod tests {
             .expect("note search");
         assert_eq!(hits_note.len(), 1);
         assert_eq!(hits_note[0].item_id, "wc-1");
+    }
+
+    #[test]
+    fn paged_matching_verifies_normalized_substrings_before_counting() {
+        let mut idx = SearchIndex::open_in_memory().expect("open index");
+        for (id, title, body) in [
+            ("a", "abς", ""),
+            ("b", "", "abς"),
+            ("c", "abσ", ""),
+            ("d", "", "abσ"),
+        ] {
+            idx.upsert_document(&sample_doc(id, title, body, ""))
+                .expect("index");
+        }
+        // REQ-LIST-01b: trigram case folding merges final and medial sigma.
+        let mut ids: Vec<_> = idx
+            .search_matching_item_ids("abσ")
+            .expect("search")
+            .into_iter()
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["c", "d"]);
     }
 
     #[test]

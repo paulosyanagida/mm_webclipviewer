@@ -13,7 +13,12 @@ import {
   type SnapshotBaseline,
 } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
-import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
+import {
+  matchClipItem,
+  normalizeSearchText,
+  parseSearchQuery,
+  sortClipItems,
+} from '../../core/query/search';
 import {
   type AppSettings,
   type BackupResult,
@@ -33,6 +38,7 @@ import {
   type ListPage,
   type ListQuery,
   MARKER_COLORS,
+  MAX_LIST_PAGE_SIZE,
   type Marker,
   type MarkerColor,
   type NavCounts,
@@ -264,7 +270,7 @@ export class MemoryBackend implements BackendPort {
     };
   }
 
-  async queryItemsPage(query: ListQuery): Promise<ListPage> {
+  private matchingEntries(query: ListQuery): ListEntry[] {
     let list =
       query.nav === 'trash' ? this.items.filter((i) => Boolean(i.trashedAt)) : this.activeItems();
 
@@ -324,7 +330,52 @@ export class MemoryBackend implements BackendPort {
       }
     }
 
-    const sorted = sortClipItems(entries, query.sort);
+    return sortClipItems(entries, query.sort);
+  }
+
+  async queryItemIds(query: ListQuery) {
+    const offset = query.offset ?? 0;
+    const limit = Math.min(query.limit ?? DEFAULT_LIST_PAGE_SIZE, MAX_LIST_PAGE_SIZE);
+    return this.matchingEntries(query)
+      .slice(offset, offset + limit)
+      .map((e) => e.item.id);
+  }
+
+  async findItemPositionsInQuery(query: ListQuery, ids: readonly string[]) {
+    const byId = new Map(this.matchingEntries(query).map((entry, i) => [entry.item.id, i]));
+    return ids.map((id) => byId.get(id) ?? null);
+  }
+
+  async getItemsByIds(ids: readonly string[]) {
+    const wanted = new Set(ids);
+    if (wanted.size !== ids.length) throw new Error('Duplicate selection');
+    const byId = new Map(this.items.filter((i) => wanted.has(i.id)).map((item) => [item.id, item]));
+    return ids.map((id) => {
+      const item = byId.get(id);
+      if (!item) throw new Error('Missing selection');
+      const { originalHtml: _, ...metadata } = item;
+      return { ...metadata, body: '' };
+    });
+  }
+
+  async searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]> {
+    const needle = normalizeSearchText(text.trim());
+    const candidates = this.activeItems().filter(
+      (i) =>
+        i.id !== sourceId &&
+        !this.links.has(`${sourceId}\t${i.id}`) &&
+        (!needle || normalizeSearchText(`${i.title} ${i.host}`).includes(needle)),
+    );
+    return sortClipItems(
+      candidates.map((item) => ({ item })),
+      'saved-desc',
+    )
+      .slice(0, 10)
+      .map(({ item: { id, title, host, format } }) => ({ id, title, host, format }));
+  }
+
+  async queryItemsPage(query: ListQuery): Promise<ListPage> {
+    const sorted = this.matchingEntries(query);
     const totalCount = sorted.length;
     const offset = Math.max(0, query.offset ?? 0);
     const limit = query.limit !== undefined ? Math.max(0, query.limit) : DEFAULT_LIST_PAGE_SIZE;

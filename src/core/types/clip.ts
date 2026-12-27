@@ -135,6 +135,7 @@ export interface ListQuery {
 }
 
 export const DEFAULT_LIST_PAGE_SIZE = 50;
+export const MAX_LIST_PAGE_SIZE = 200;
 
 export type QueryCompleteness = 'final' | 'provisional';
 
