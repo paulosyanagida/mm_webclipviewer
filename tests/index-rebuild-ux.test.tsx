@@ -282,4 +282,138 @@ describe('Slice 2D (TD-10): Non-blocking Two-Phase index.db rebuild UX, provisio
     });
     expect(dialog).toHaveTextContent('同期済み（100 件）');
   });
+
+  it('does not synthesize a fake rebuild failure banner on transient boot getIndexRebuildStatus IPC error', async () => {
+    const base = new MemoryBackend();
+    let calls = 0;
+    const startIndexRebuild = vi.fn(async () => ({
+      phase: 'ready' as const,
+      generation: 1,
+      totalItems: 6,
+      metaIndexed: 6,
+      bodyIndexed: 6,
+      degradedItems: 0,
+      canRetry: true,
+    }));
+    const getIndexRebuildStatus = vi.fn(async (): Promise<IndexRebuildStatus> => {
+      calls += 1;
+      if (calls === 1) {
+        throw new Error('transient IPC bridge hiccup');
+      }
+      return {
+        phase: 'idle',
+        generation: 0,
+        totalItems: 6,
+        metaIndexed: 6,
+        bodyIndexed: 6,
+        degradedItems: 0,
+        canRetry: true,
+      };
+    });
+
+    const backend = backendWithOverrides(base, {
+      capabilities: () => ({ ...base.capabilities(), runtime: 'tauri' }),
+      getIndexRebuildStatus,
+      startIndexRebuild,
+    });
+
+    render(<App backend={backend} />);
+
+    // First call failed transiently — must NEVER display a fake rebuild failure alert or wipe index.
+    await waitFor(() => {
+      expect(getIndexRebuildStatus).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText(/検索索引の再構築に失敗しました/)).toBeNull();
+
+    // Backoff retry picks up the real healthy `idle` status automatically.
+    await waitFor(
+      () => {
+        expect(getIndexRebuildStatus.mock.calls.length).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 2500 },
+    );
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(startIndexRebuild).not.toHaveBeenCalled();
+  });
+
+  it('keeps active rebuild polling alive across a transient IPC error and auto-requeries to final once backend finishes', async () => {
+    const base = new MemoryBackend();
+    let pollCount = 0;
+    let settled = false;
+
+    const getIndexRebuildStatus = vi.fn(async (): Promise<IndexRebuildStatus> => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        return {
+          phase: 'phase-a-meta',
+          generation: 1,
+          totalItems: 30000,
+          metaIndexed: 10000,
+          bodyIndexed: 0,
+          degradedItems: 0,
+          canRetry: true,
+        };
+      }
+      if (pollCount === 2) {
+        throw new Error('temporary IPC timeout');
+      }
+      settled = true;
+      return {
+        phase: 'ready',
+        generation: 1,
+        totalItems: 30000,
+        metaIndexed: 30000,
+        bodyIndexed: 30000,
+        degradedItems: 0,
+        canRetry: true,
+      };
+    });
+
+    const backend = backendWithOverrides(base, {
+      capabilities: () => ({ ...base.capabilities(), runtime: 'tauri' }),
+      getIndexRebuildStatus,
+      queryItemsPage: async (query) => {
+        const page = await base.queryItemsPage(query);
+        if (!query.search.trim()) return page;
+        if (!settled) {
+          return {
+            ...page,
+            items: [],
+            totalCount: 0,
+            hasMore: false,
+            completeness: 'provisional',
+            provisionalReason: 'index-rebuilding',
+          };
+        }
+        return { ...page, completeness: 'final' };
+      },
+    });
+
+    render(<App backend={backend} />);
+
+    // Phase A progress banner appears on poll 1.
+    expect(
+      await screen.findByText('検索索引を再構築中（1/2 メタデータ）: 10,000 / 30,000 件'),
+    ).toBeInTheDocument();
+
+    const searchInput = screen.getByRole('searchbox', { name: '検索' });
+    fireEvent.change(searchInput, { target: { value: 'trigram' } });
+    fireEvent.keyDown(searchInput, { key: 'Enter' });
+
+    // Confirm the provisional empty state rendered before waiting for recovery.
+    expect(
+      await screen.findByText('検索索引を再構築しているため暫定結果を表示しています'),
+    ).toBeInTheDocument();
+
+    // Poll 2 throws transiently — must NOT show a fake failure alert, must keep polling with backoff,
+    // pick up poll 3 (`ready`), clear banner, and auto-requery the search to Final!
+    expect(
+      await screen.findByRole('option', { name: /SQLite FTS5 trigram/ }, { timeout: 3500 }),
+    ).toBeInTheDocument();
+    expect(getIndexRebuildStatus.mock.calls.length).toBeGreaterThanOrEqual(3);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.queryByText('暫定')).toBeNull();
+    expect(screen.queryByRole('progressbar', { name: '検索索引の再構築進捗' })).toBeNull();
+  });
 });

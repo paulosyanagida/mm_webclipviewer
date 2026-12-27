@@ -587,6 +587,215 @@ fn unreadable_note_degrades_single_item_and_retry_after_fix_reaches_final() {
 }
 
 #[test]
+fn empty_snapshot_rebuild_reconciles_concurrent_ingest_before_ready() {
+    let dir = tempdir().expect("tempdir empty race");
+    // Open an empty workspace with deferred index rebuild.
+    let ws = LibraryWorkspace::open_deferred_index_rebuild(dir.path()).expect("open empty");
+    let ws_arc = Arc::new(Mutex::new(ws));
+
+    // Pause deterministically AFTER load_rebuild_sources() returns [] and BEFORE
+    // begin_rebuild_clear() wipes index.db (exact race window from PR #12 Codex P2 5066845489).
+    let pre_clear_enter = Arc::new(Barrier::new(2));
+    let pre_clear_release = Arc::new(Barrier::new(2));
+    let hit_pre_clear = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let pre_clear_enter = Arc::clone(&pre_clear_enter);
+        let pre_clear_release = Arc::clone(&pre_clear_release);
+        let hit_pre_clear = Arc::clone(&hit_pre_clear);
+        Arc::new(move |status: &IndexRebuildStatus| {
+            if status.phase == IndexRebuildPhase::Queued
+                && !hit_pre_clear.swap(true, Ordering::SeqCst)
+            {
+                pre_clear_enter.wait();
+                pre_clear_release.wait();
+            }
+            Ok(())
+        })
+    };
+
+    let coord = IndexRebuildCoordinator::with_options(
+        Arc::clone(&ws_arc),
+        RebuildOptions {
+            batch_hook: Some(hook),
+            ..RebuildOptions::default()
+        },
+    );
+
+    let started = coord.start();
+    assert_eq!(started.phase, IndexRebuildPhase::Queued);
+
+    // Worker has loaded an empty snapshot and is paused right before begin_rebuild_clear().
+    pre_clear_enter.wait();
+    let live_id = {
+        let mut ws = ws_arc.lock().expect("lock ws for concurrent ingest");
+        ingest_article(
+            &mut ws,
+            "https://empty-race.test/first",
+            "空再構築レース記事 empty_race_title_2d",
+            "empty_race_body_canary_2d 本文",
+            T1,
+        )
+    };
+    pre_clear_release.wait();
+
+    // Worker now runs begin_rebuild_clear() (wiping the live write) and completes.
+    let settled = coord.wait_until_settled();
+    assert_eq!(settled.phase, IndexRebuildPhase::Ready);
+    assert_eq!(settled.degraded_items, 0);
+    assert!(settled.error.is_none());
+
+    // Final free-text search MUST find the concurrently ingested clip (both title and body).
+    let ws = ws_arc.lock().expect("lock ws after empty rebuild");
+    let title_page = ws
+        .query_items_page(&free_text_query("all", "empty_race_title_2d"), TODAY)
+        .expect("title search after empty rebuild");
+    assert_eq!(title_page.completeness, QueryCompleteness::Final);
+    assert!(title_page.provisional_reason.is_none());
+    assert_eq!(
+        title_page.total_count, 1,
+        "concurrently ingested item must be reconciled before empty rebuild marks Ready"
+    );
+    assert_eq!(title_page.items[0].item.id, live_id);
+
+    let body_page = ws
+        .query_items_page(&free_text_query("all", "empty_race_body_canary_2d"), TODAY)
+        .expect("body search after empty rebuild");
+    assert_eq!(body_page.completeness, QueryCompleteness::Final);
+    assert_eq!(body_page.total_count, 1);
+    assert_eq!(body_page.items[0].item.id, live_id);
+}
+
+#[cfg(unix)]
+#[test]
+fn reconcile_degrades_single_dirty_item_on_unreadable_note_without_failing_rebuild() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct PermGuard(std::path::PathBuf);
+    impl Drop for PermGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    let dir = tempdir().expect("tempdir reconcile degrade");
+    let id_ok;
+    let id_dirty;
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("seed open");
+        id_ok = ingest_article(
+            &mut ws,
+            "https://reconcile-degrade.test/ok",
+            "正常記事 reconcile_ok_2d",
+            "reconcile_ok_body_2d",
+            T1,
+        );
+        id_dirty = ingest_article(
+            &mut ws,
+            "https://reconcile-degrade.test/dirty",
+            "更新対象記事 reconcile_dirty_title_2d",
+            "reconcile_dirty_body_2d",
+            T2,
+        );
+    }
+    delete_index_files(dir.path());
+
+    let ws = LibraryWorkspace::open_deferred_index_rebuild(dir.path()).expect("deferred open");
+    let ws_arc = Arc::new(Mutex::new(ws));
+
+    let phase_a_enter = Arc::new(Barrier::new(2));
+    let phase_a_release = Arc::new(Barrier::new(2));
+    let hit_a = Arc::new(AtomicBool::new(false));
+    let hook = {
+        let phase_a_enter = Arc::clone(&phase_a_enter);
+        let phase_a_release = Arc::clone(&phase_a_release);
+        let hit_a = Arc::clone(&hit_a);
+        Arc::new(move |status: &IndexRebuildStatus| {
+            if status.phase == IndexRebuildPhase::PhaseAMeta
+                && status.meta_indexed == 0
+                && !hit_a.swap(true, Ordering::SeqCst)
+            {
+                phase_a_enter.wait();
+                phase_a_release.wait();
+            }
+            Ok(())
+        })
+    };
+
+    let coord = IndexRebuildCoordinator::with_options(
+        Arc::clone(&ws_arc),
+        RebuildOptions {
+            meta_batch_size: 1,
+            body_batch_items: 1,
+            body_batch_bytes: 1024,
+            batch_hook: Some(hook),
+        },
+    );
+    coord.start_if_needed();
+
+    phase_a_enter.wait();
+    let note_path = {
+        let mut ws = ws_arc.lock().expect("lock ws during phase a");
+        ws.save_note(&id_dirty, "reconcile_unreadable_note_canary_2d")
+            .expect("concurrent save_note");
+        let item = ws.get_item(&id_dirty).expect("get_item").expect("exists");
+        let stem = item.file_stem.as_deref().unwrap_or(&item.id);
+        dir.path().join(&item.path).join(format!("{stem}_note.md"))
+    };
+    fs::set_permissions(&note_path, fs::Permissions::from_mode(0o000)).expect("chmod 000");
+    let guard = PermGuard(note_path.clone());
+    assert!(
+        fs::read(&note_path).is_err(),
+        "chmod 000 must block reads (non-root vacuity guard)"
+    );
+    phase_a_release.wait();
+
+    // Must complete with Ready + single-item degradation (NOT abort entire rebuild as Failed).
+    let settled = coord.wait_until_settled();
+    assert_eq!(settled.phase, IndexRebuildPhase::Ready);
+    assert_eq!(settled.degraded_items, 1);
+    assert!(settled.error.is_none());
+
+    {
+        let ws = ws_arc.lock().expect("lock ws after degraded reconcile");
+        let ok_page = ws
+            .query_items_page(&free_text_query("all", "reconcile_ok_body_2d"), TODAY)
+            .expect("healthy item searchable");
+        assert_eq!(ok_page.total_count, 1);
+        assert_eq!(ok_page.items[0].item.id, id_ok);
+        assert_eq!(ok_page.completeness, QueryCompleteness::Provisional);
+        assert_eq!(
+            ok_page.provisional_reason,
+            Some(ProvisionalReason::IndexDegraded)
+        );
+        // Dirty item's title/body were still reconciled and has_note was preserved.
+        let dirty_body_page = ws
+            .query_items_page(&free_text_query("all", "reconcile_dirty_body_2d"), TODAY)
+            .expect("dirty item body searchable");
+        assert_eq!(dirty_body_page.total_count, 1);
+        assert_eq!(dirty_body_page.items[0].item.id, id_dirty);
+        assert_eq!(ws.get_nav_counts().expect("counts").noted, 1);
+    }
+
+    // Restore permissions and retry -> degraded_items drops to 0 and note search reaches Final.
+    drop(guard);
+    coord.start();
+    let recovered = coord.wait_until_settled();
+    assert_eq!(recovered.phase, IndexRebuildPhase::Ready);
+    assert_eq!(recovered.degraded_items, 0);
+
+    let ws = ws_arc.lock().expect("lock ws after recovery");
+    let note_page = ws
+        .query_items_page(
+            &free_text_query("all", "reconcile_unreadable_note_canary_2d"),
+            TODAY,
+        )
+        .expect("recovered note search");
+    assert_eq!(note_page.completeness, QueryCompleteness::Final);
+    assert_eq!(note_page.total_count, 1);
+    assert_eq!(note_page.items[0].item.id, id_dirty);
+}
+
+#[test]
 fn thirty_thousand_items_non_blocking_staged_rebuild_and_concurrent_queries() {
     let dir = tempdir().expect("tempdir 30k");
 

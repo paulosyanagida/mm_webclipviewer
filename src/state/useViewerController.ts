@@ -348,6 +348,16 @@ export interface ViewerActions {
 }
 
 const INDEX_REBUILD_POLL_MS = 250;
+const INDEX_REBUILD_POLL_MAX_BACKOFF_MS = 4000;
+const INDEX_REBUILD_BOOT_MAX_RETRIES = 3;
+
+function computeIndexRebuildPollDelayMs(consecutiveErrors: number): number {
+  if (consecutiveErrors <= 0) return INDEX_REBUILD_POLL_MS;
+  return Math.min(
+    INDEX_REBUILD_POLL_MS * 2 ** Math.min(consecutiveErrors, 4),
+    INDEX_REBUILD_POLL_MAX_BACKOFF_MS,
+  );
+}
 
 function isIndexRebuildActive(phase: IndexRebuildPhase): boolean {
   return phase === 'queued' || phase === 'phase-a-meta' || phase === 'phase-b-body';
@@ -457,6 +467,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const indexRebuildStatusRef = useRef<IndexRebuildStatus | null>(null);
   const prevRebuildRef = useRef<{ phase: IndexRebuildPhase; generation: number } | null>(null);
   const rebuildSyncSeqRef = useRef(0);
+  const rebuildSyncErrorCountRef = useRef(0);
   const syncIndexRebuildRef = useRef<() => void>(() => {});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<ClipItem | null>(null);
@@ -965,27 +976,22 @@ export function useViewerController(injectedBackend?: BackendPort): {
     [refreshList],
   );
 
-  const syncIndexRebuildStatus = useCallback(async () => {
-    if (!backend) return;
+  const syncIndexRebuildStatus = useCallback(async (): Promise<boolean> => {
+    if (!backend) return true;
     const seq = ++rebuildSyncSeqRef.current;
     try {
       const next = await backend.getIndexRebuildStatus();
-      if (rebuildSyncSeqRef.current !== seq) return;
+      if (rebuildSyncSeqRef.current !== seq) return true;
+      rebuildSyncErrorCountRef.current = 0;
       applyIndexRebuildStatus(next);
-    } catch (err) {
-      if (rebuildSyncSeqRef.current !== seq) return;
-      const prev = indexRebuildStatusRef.current;
-      const failed: IndexRebuildStatus = {
-        phase: 'failed',
-        generation: prev?.generation ?? 0,
-        totalItems: prev?.totalItems ?? 0,
-        metaIndexed: prev?.metaIndexed ?? 0,
-        bodyIndexed: prev?.bodyIndexed ?? 0,
-        degradedItems: prev?.degradedItems ?? 0,
-        error: err instanceof Error ? err.message : String(err),
-        canRetry: true,
-      };
-      applyIndexRebuildStatus(failed);
+      return true;
+    } catch {
+      if (rebuildSyncSeqRef.current !== seq) return true;
+      // Never synthesize a backend `phase: 'failed'` rebuild state from a transient IPC read
+      // error: doing so would display a false failure alert and encourage wiping a healthy index.
+      // Keep the last known status and let bounded backoff retries re-sync cleanly.
+      rebuildSyncErrorCountRef.current += 1;
+      return false;
     }
   }, [applyIndexRebuildStatus, backend]);
 
@@ -995,10 +1001,32 @@ export function useViewerController(injectedBackend?: BackendPort): {
     };
   }, [syncIndexRebuildStatus]);
 
-  // Initial status fetch once backend boots (zero timers when idle).
+  // Initial status fetch once backend boots (zero timers when idle; bounded backoff only on IPC error).
   useEffect(() => {
     if (!backend) return;
-    void syncIndexRebuildStatus();
+    let cancelled = false;
+    let retryTimer: number | null = null;
+    let attempts = 0;
+    rebuildSyncErrorCountRef.current = 0;
+
+    const run = () => {
+      void syncIndexRebuildStatus().then((ok) => {
+        if (cancelled || ok) return;
+        if (indexRebuildStatusRef.current !== null) return;
+        if (attempts >= INDEX_REBUILD_BOOT_MAX_RETRIES) return;
+        attempts += 1;
+        const delayMs = computeIndexRebuildPollDelayMs(attempts);
+        retryTimer = window.setTimeout(() => {
+          if (!cancelled) run();
+        }, delayMs);
+      });
+    };
+
+    run();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
   }, [backend, syncIndexRebuildStatus]);
 
   // Poll ONLY while a background Two-Phase rebuild is actively running (Slice 2D / TD-10).
@@ -1010,6 +1038,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     let timer: number | null = null;
 
     const schedule = () => {
+      const delayMs = computeIndexRebuildPollDelayMs(rebuildSyncErrorCountRef.current);
       timer = window.setTimeout(() => {
         if (cancelled) return;
         void syncIndexRebuildStatus().finally(() => {
@@ -1021,7 +1050,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
             schedule();
           }
         });
-      }, INDEX_REBUILD_POLL_MS);
+      }, delayMs);
     };
 
     schedule();
@@ -1036,6 +1065,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     const seq = ++rebuildSyncSeqRef.current;
     const next = await backend.startIndexRebuild();
     if (rebuildSyncSeqRef.current !== seq) return;
+    rebuildSyncErrorCountRef.current = 0;
     applyIndexRebuildStatus(next);
     if (next.phase === 'ready') {
       await refreshList({ preserveSelection: true });

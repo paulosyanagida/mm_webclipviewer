@@ -489,12 +489,41 @@ impl LibraryWorkspace {
         Ok(())
     }
 
-    pub(crate) fn sync_item_index_reconcile(&mut self, item_id: &str) -> CoreResult<()> {
-        let Some(doc) = self.build_index_document(item_id)? else {
-            return Ok(());
+    /// Reconciles a single item into `index.db` during background rebuild.
+    /// Matches the batch rebuild degradation contract: single-file I/O read errors on
+    /// `_note.md` or `article.md` degrade only this item (`Ok(true)`) without clobbering
+    /// `has_note` or aborting the entire rebuild, while non-I/O errors still propagate.
+    pub(crate) fn sync_item_index_reconcile(&mut self, item_id: &str) -> CoreResult<bool> {
+        let Some(item) = self.state.get_item_including_trashed(item_id)? else {
+            return Ok(false);
         };
+        let mut degraded = false;
+        let note = match self.read_note_for_item(&item) {
+            Ok(note) => note,
+            Err(CoreError::Io(err)) => {
+                eprintln!(
+                    "webclip-core: rebuild reconcile: note unreadable for item {item_id} ({err}); indexing without note"
+                );
+                degraded = true;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let body = match self.read_item_body(&item) {
+            Ok(body) => body,
+            Err(CoreError::Io(err)) => {
+                eprintln!(
+                    "webclip-core: rebuild reconcile: body unreadable for item {item_id} ({err}); indexing without body"
+                );
+                degraded = true;
+                String::new()
+            }
+            Err(err) => return Err(err),
+        };
+        let doc = self.build_index_document_for_item(item, note, body)?;
         let _write_guard = self.index_rebuild.lock_index_write();
-        self.index.upsert_document(&doc)
+        self.index.upsert_document(&doc)?;
+        Ok(degraded)
     }
 
     pub(crate) fn delete_item_from_index_reconcile(&mut self, item_id: &str) -> CoreResult<()> {
@@ -4267,7 +4296,17 @@ impl LibraryWorkspace {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(None);
         };
-        let markers = self.state.get_markers(item_id)?;
+        let body = self.read_item_body(&item).unwrap_or_default();
+        Ok(Some(self.build_index_document_for_item(item, note, body)?))
+    }
+
+    fn build_index_document_for_item(
+        &self,
+        item: ClipItem,
+        note: String,
+        body: String,
+    ) -> CoreResult<IndexDocument> {
+        let markers = self.state.get_markers(&item.id)?;
         let quotes = markers
             .iter()
             .map(|m| match m.note.as_deref() {
@@ -4276,7 +4315,6 @@ impl LibraryWorkspace {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let body = self.read_item_body(&item).unwrap_or_default();
         let indexed_url = if item.host.is_empty()
             || normalize_search_text(&item.url).contains(&normalize_search_text(&item.host))
         {
@@ -4284,7 +4322,7 @@ impl LibraryWorkspace {
         } else {
             format!("{} {}", item.host, item.url)
         };
-        Ok(Some(IndexDocument {
+        Ok(IndexDocument {
             item_id: item.id,
             title: item.title,
             url: indexed_url,
@@ -4294,7 +4332,7 @@ impl LibraryWorkspace {
             tags: item.tags.join(" "),
             excerpt: item.excerpt,
             content_hash: format!("v2a-{}-{}", item.updated, markers.len()),
-        }))
+        })
     }
 
     fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {

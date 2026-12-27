@@ -325,7 +325,7 @@ pub(crate) fn rebuild_index_sync(
 ) -> CoreResult<(u64, u64)> {
     let sources = state.load_rebuild_sources()?;
     let total = u64::try_from(sources.len()).unwrap_or(0);
-    let mut degraded_items: u64 = 0;
+    let mut degraded_item_ids: HashSet<String> = HashSet::new();
 
     {
         let _write_guard = handle.lock_index_write();
@@ -357,7 +357,7 @@ pub(crate) fn rebuild_index_sync(
                         "webclip-core: rebuild_index: note unreadable for item {} ({err}); indexing without note",
                         src.id
                     );
-                    degraded_items = degraded_items.saturating_add(1);
+                    degraded_item_ids.insert(src.id.clone());
                     String::new()
                 }
             };
@@ -372,6 +372,7 @@ pub(crate) fn rebuild_index_sync(
     }
 
     {
+        let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
         let _write_guard = handle.lock_index_write();
         index.set_rebuild_persisted_state(REBUILD_STATE_PHASE_B, degraded_items)?;
     }
@@ -388,7 +389,7 @@ pub(crate) fn rebuild_index_sync(
                     "webclip-core: rebuild_index: body unreadable for item {} ({err}); indexing without body",
                     src.id
                 );
-                degraded_items = degraded_items.saturating_add(1);
+                degraded_item_ids.insert(src.id.clone());
                 String::new()
             }
         };
@@ -409,6 +410,7 @@ pub(crate) fn rebuild_index_sync(
         index.bulk_upsert_prepared_body(&body_batch)?;
     }
 
+    let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
     {
         let _write_guard = handle.lock_index_write();
         index.set_rebuild_persisted_state(REBUILD_STATE_READY, degraded_items)?;
@@ -493,6 +495,18 @@ fn execute_background_rebuild(
     drop(state_ro);
 
     let total = u64::try_from(sources.len()).unwrap_or(0);
+    let pre_clear_status = handle.update_status(|state| {
+        if state.status.generation == generation {
+            state.status.total_items = total;
+        }
+    });
+    if let Some(hook) = options.batch_hook.as_ref() {
+        hook(&pre_clear_status)?;
+    }
+    if handle.is_cancel_requested() {
+        return Ok(BackgroundOutcome::Cancelled);
+    }
+
     let mut idx = SearchIndex::open_file(&root.join("index.db"))?;
     {
         let _write_guard = handle.lock_index_write();
@@ -514,158 +528,168 @@ fn execute_background_rebuild(
         hook(&phase_a_start)?;
     }
 
-    if sources.is_empty() {
-        let Some(idx) = index_conn.as_mut() else {
-            return Ok(BackgroundOutcome::Completed);
-        };
-        let _write_guard = handle.lock_index_write();
-        idx.set_rebuild_persisted_state(REBUILD_STATE_READY, 0)?;
-        handle.update_status(|state| {
-            if state.status.generation == generation {
-                state.status.phase = IndexRebuildPhase::Ready;
-                state.status.total_items = 0;
-                state.status.meta_indexed = 0;
-                state.status.body_indexed = 0;
-                state.status.degraded_items = 0;
-                state.status.error = None;
-                state.status.can_retry = true;
+    let mut degraded_item_ids: HashSet<String> = HashSet::new();
+
+    if !sources.is_empty() {
+        let meta_batch_size = options.meta_batch_size.max(1);
+        let body_batch_items = options.body_batch_items.max(1);
+        let body_batch_bytes_cap = options.body_batch_bytes.max(1024);
+
+        let mut meta_indexed: u64 = 0;
+        let mut has_note_drifts: Vec<(String, bool)> = Vec::new();
+
+        // Phase A: Metadata + 2-gram index in short lock-free-IO / brief-commit batches
+        for chunk in sources.chunks(meta_batch_size) {
+            if handle.is_cancel_requested() {
+                return Ok(BackgroundOutcome::Cancelled);
             }
-        });
-        return Ok(BackgroundOutcome::Completed);
-    }
 
-    let meta_batch_size = options.meta_batch_size.max(1);
-    let body_batch_items = options.body_batch_items.max(1);
-    let body_batch_bytes_cap = options.body_batch_bytes.max(1024);
+            let mut prepared = Vec::with_capacity(chunk.len());
+            for src in chunk {
+                let note = match read_note_safe(root, src) {
+                    Ok(Some(note_text)) => {
+                        let actual_has_note = !note_text.trim().is_empty();
+                        if actual_has_note != src.has_note {
+                            has_note_drifts.push((src.id.clone(), actual_has_note));
+                        }
+                        note_text
+                    }
+                    Ok(None) => {
+                        if src.has_note {
+                            has_note_drifts.push((src.id.clone(), false));
+                        }
+                        String::new()
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "webclip-core: background rebuild: note unreadable for item {} ({err}); indexing without note",
+                            src.id
+                        );
+                        degraded_item_ids.insert(src.id.clone());
+                        String::new()
+                    }
+                };
+                prepared.push(build_prepared_meta(src, &note));
+            }
 
-    let mut degraded_items: u64 = 0;
-    let mut meta_indexed: u64 = 0;
-    let mut has_note_drifts: Vec<(String, bool)> = Vec::new();
+            {
+                let _write_guard = handle.lock_index_write();
+                let filtered: Vec<PreparedMetaDoc> = prepared
+                    .into_iter()
+                    .filter(|doc| !handle.is_skipped(&doc.item_id))
+                    .collect();
+                if let Some(idx) = index_conn.as_mut() {
+                    idx.bulk_upsert_prepared_meta(&filtered)?;
+                }
+            }
 
-    // Phase A: Metadata + 2-gram index in short lock-free-IO / brief-commit batches
-    for chunk in sources.chunks(meta_batch_size) {
+            let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
+            meta_indexed = meta_indexed.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
+            let status = handle.update_status(|state| {
+                if state.status.generation == generation {
+                    state.status.meta_indexed = meta_indexed.min(total);
+                    state.status.degraded_items = degraded_items;
+                }
+            });
+            if let Some(hook) = options.batch_hook.as_ref() {
+                hook(&status)?;
+            }
+            thread::yield_now();
+        }
+
         if handle.is_cancel_requested() {
             return Ok(BackgroundOutcome::Cancelled);
         }
 
-        let mut prepared = Vec::with_capacity(chunk.len());
-        for src in chunk {
-            let note = match read_note_safe(root, src) {
-                Ok(Some(note_text)) => {
-                    let actual_has_note = !note_text.trim().is_empty();
-                    if actual_has_note != src.has_note {
-                        has_note_drifts.push((src.id.clone(), actual_has_note));
-                    }
-                    note_text
+        // Apply any detected external `_note.md` has_note drifts and ensure items mutated before
+        // `begin_rebuild_clear()` are already searchable before entering Phase B.
+        let (dirty_after_a, _) = handle.snapshot_dirty_and_purged();
+        if !has_note_drifts.is_empty() || !dirty_after_a.is_empty() {
+            let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+            for (item_id, actual_has_note) in has_note_drifts {
+                if !handle.is_skipped(&item_id) {
+                    ws.set_item_has_note_if_present(&item_id, actual_has_note)?;
                 }
-                Ok(None) => {
-                    if src.has_note {
-                        has_note_drifts.push((src.id.clone(), false));
-                    }
-                    String::new()
+            }
+            for item_id in dirty_after_a {
+                if ws.sync_item_index_reconcile(&item_id)? {
+                    degraded_item_ids.insert(item_id);
+                } else {
+                    degraded_item_ids.remove(&item_id);
                 }
-                Err(err) => {
-                    eprintln!(
-                        "webclip-core: background rebuild: note unreadable for item {} ({err}); indexing without note",
-                        src.id
-                    );
-                    degraded_items = degraded_items.saturating_add(1);
-                    String::new()
-                }
-            };
-            prepared.push(build_prepared_meta(src, &note));
-        }
-
-        {
-            let _write_guard = handle.lock_index_write();
-            let filtered: Vec<PreparedMetaDoc> = prepared
-                .into_iter()
-                .filter(|doc| !handle.is_skipped(&doc.item_id))
-                .collect();
-            if let Some(idx) = index_conn.as_mut() {
-                idx.bulk_upsert_prepared_meta(&filtered)?;
             }
         }
 
-        meta_indexed = meta_indexed.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-        let status = handle.update_status(|state| {
+        let degraded_after_a = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
+        {
+            let _write_guard = handle.lock_index_write();
+            if let Some(idx) = index_conn.as_mut() {
+                idx.set_rebuild_persisted_state(REBUILD_STATE_PHASE_B, degraded_after_a)?;
+            }
+        }
+
+        let phase_b_start = handle.update_status(|state| {
             if state.status.generation == generation {
-                state.status.meta_indexed = meta_indexed.min(total);
-                state.status.degraded_items = degraded_items;
+                state.status.phase = IndexRebuildPhase::PhaseBBody;
+                state.status.meta_indexed = total;
+                state.status.degraded_items = degraded_after_a;
             }
         });
         if let Some(hook) = options.batch_hook.as_ref() {
-            hook(&status)?;
+            hook(&phase_b_start)?;
         }
-        thread::yield_now();
-    }
 
-    if handle.is_cancel_requested() {
-        return Ok(BackgroundOutcome::Cancelled);
-    }
+        // Phase B: Full-body streaming in bounded item-count and byte-budget batches
+        let mut body_indexed: u64 = 0;
+        let mut batch: Vec<PreparedBodyDoc> = Vec::with_capacity(body_batch_items);
+        let mut batch_bytes: usize = 0;
+        let mut batch_processed: u64 = 0;
 
-    // Apply any detected external `_note.md` has_note drifts and ensure items mutated before
-    // `begin_rebuild_clear()` are already searchable before entering Phase B.
-    let (dirty_after_a, _) = handle.snapshot_dirty_and_purged();
-    if !has_note_drifts.is_empty() || !dirty_after_a.is_empty() {
-        let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
-        for (item_id, actual_has_note) in has_note_drifts {
-            if !handle.is_skipped(&item_id) {
-                ws.set_item_has_note_if_present(&item_id, actual_has_note)?;
+        for src in &sources {
+            if handle.is_cancel_requested() {
+                return Ok(BackgroundOutcome::Cancelled);
+            }
+
+            let body = match read_body_safe(root, src) {
+                Ok(Some(body_text)) => body_text,
+                Ok(None) => String::new(),
+                Err(err) => {
+                    eprintln!(
+                        "webclip-core: background rebuild: body unreadable for item {} ({err}); indexing without body",
+                        src.id
+                    );
+                    degraded_item_ids.insert(src.id.clone());
+                    String::new()
+                }
+            };
+            let doc = prepare_body_doc(src.id.clone(), &body);
+            batch_bytes = batch_bytes.saturating_add(doc.body.len());
+            batch.push(doc);
+            batch_processed = batch_processed.saturating_add(1);
+
+            if batch.len() >= body_batch_items || batch_bytes >= body_batch_bytes_cap {
+                let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
+                commit_body_batch(
+                    index_conn,
+                    handle,
+                    &mut batch,
+                    &mut batch_bytes,
+                    &mut batch_processed,
+                    &mut body_indexed,
+                    total,
+                    degraded_items,
+                    generation,
+                    options,
+                )?;
+                thread::yield_now();
             }
         }
-        for item_id in dirty_after_a {
-            ws.sync_item_index_reconcile(&item_id)?;
-        }
-    }
 
-    {
-        let _write_guard = handle.lock_index_write();
-        if let Some(idx) = index_conn.as_mut() {
-            idx.set_rebuild_persisted_state(REBUILD_STATE_PHASE_B, degraded_items)?;
-        }
-    }
-
-    let phase_b_start = handle.update_status(|state| {
-        if state.status.generation == generation {
-            state.status.phase = IndexRebuildPhase::PhaseBBody;
-            state.status.meta_indexed = total;
-            state.status.degraded_items = degraded_items;
-        }
-    });
-    if let Some(hook) = options.batch_hook.as_ref() {
-        hook(&phase_b_start)?;
-    }
-
-    // Phase B: Full-body streaming in bounded item-count and byte-budget batches
-    let mut body_indexed: u64 = 0;
-    let mut batch: Vec<PreparedBodyDoc> = Vec::with_capacity(body_batch_items);
-    let mut batch_bytes: usize = 0;
-    let mut batch_processed: u64 = 0;
-
-    for src in &sources {
-        if handle.is_cancel_requested() {
-            return Ok(BackgroundOutcome::Cancelled);
-        }
-
-        let body = match read_body_safe(root, src) {
-            Ok(Some(body_text)) => body_text,
-            Ok(None) => String::new(),
-            Err(err) => {
-                eprintln!(
-                    "webclip-core: background rebuild: body unreadable for item {} ({err}); indexing without body",
-                    src.id
-                );
-                degraded_items = degraded_items.saturating_add(1);
-                String::new()
+        if batch_processed > 0 {
+            if handle.is_cancel_requested() {
+                return Ok(BackgroundOutcome::Cancelled);
             }
-        };
-        let doc = prepare_body_doc(src.id.clone(), &body);
-        batch_bytes = batch_bytes.saturating_add(doc.body.len());
-        batch.push(doc);
-        batch_processed = batch_processed.saturating_add(1);
-
-        if batch.len() >= body_batch_items || batch_bytes >= body_batch_bytes_cap {
+            let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
             commit_body_batch(
                 index_conn,
                 handle,
@@ -678,26 +702,7 @@ fn execute_background_rebuild(
                 generation,
                 options,
             )?;
-            thread::yield_now();
         }
-    }
-
-    if batch_processed > 0 {
-        if handle.is_cancel_requested() {
-            return Ok(BackgroundOutcome::Cancelled);
-        }
-        commit_body_batch(
-            index_conn,
-            handle,
-            &mut batch,
-            &mut batch_bytes,
-            &mut batch_processed,
-            &mut body_indexed,
-            total,
-            degraded_items,
-            generation,
-            options,
-        )?;
     }
 
     if handle.is_cancel_requested() {
@@ -705,16 +710,23 @@ fn execute_background_rebuild(
     }
 
     // Final atomic reconciliation under strict lock order `workspace (1) -> index_write_lock (2) -> shared (3)`
-    // so zero concurrent edits or purges can race with the Ready transition.
+    // so zero concurrent edits, ingests, or purges can race with the Ready transition —
+    // including when the initial snapshot was empty (PR #12 Codex P2 5066845489).
     {
         let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
         let (dirty_ids, purged_ids) = handle.snapshot_dirty_and_purged();
         for purged_id in &purged_ids {
             ws.delete_item_from_index_reconcile(purged_id)?;
+            degraded_item_ids.remove(purged_id);
         }
         for dirty_id in &dirty_ids {
-            ws.sync_item_index_reconcile(dirty_id)?;
+            if ws.sync_item_index_reconcile(dirty_id)? {
+                degraded_item_ids.insert(dirty_id.clone());
+            } else {
+                degraded_item_ids.remove(dirty_id);
+            }
         }
+        let degraded_items = u64::try_from(degraded_item_ids.len()).unwrap_or(0);
         {
             let _write_guard = handle.lock_index_write();
             if let Some(idx) = index_conn.as_mut() {
