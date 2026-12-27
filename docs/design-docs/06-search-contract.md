@@ -101,3 +101,11 @@ Single-HTML（TypeScript 検索）と Desktop（Rust / SQLite FTS5 検索）の�
 - 全選択・Shift 範囲選択は一覧と同じ検索条件・順序の `queryItemIds` から ID を取得する。`findItemPositionsInQuery` はページ指定を無視し、各 ID の絶対位置（対象外は `null`）を入力順で返す。一覧更新後も条件に合うチェックだけを保持し、取り込み対象は該当行の取得後に選択する。
 - Undo 用の変更前情報と完全削除の確認には `getItemsByIds` を使い、本文・原文 HTML を含まないメタデータを入力順に取得する。これらの ID・位置・メタデータ取得は IPC 1 メッセージにつき最大 200 件。200 件を超える範囲も検索評価は 1 回とし、Desktop は `stream_item_ids` で ID 列を分割送信する。全対象が確定するまで一括変更しない。
 - `searchLinkCandidates` は一覧の絞り込み・ページとは独立に、タイトルとホストを正規化して部分一致で検索する。自分自身・ゴミ箱・リンク済みの送信先を除き、保存日降順で最大 10 件を返す。
+
+### 2 段階バックグラウンド再構築と `provisional → final` 遷移契約（Slice 2D / TD-10）
+
+- **起動非阻害**：Desktop 起動経路（`LibraryWorkspace::open_deferred_index_rebuild` / `WorkspaceState::open_at`）は `index.db` 欠損・空・中断マーカー（`index_meta.rebuild_state` が `in_progress_phase_a` / `in_progress_phase_b` / `failed`）を検知しても同期再構築で起動を止めず、`IndexRebuildPhase::Queued` で即時起動してバックグラウンド 2 段階ワーカー（`IndexRebuildCoordinator`）を開始する。
+- **2 段階と検索完全性**：
+  - **Phase A（`phase-a-meta`）**：3 本のバルク SQL でメタデータスナップショットを取得し、ロック外で `_note.md` 読込・NFKC 正規化・2-gram 抽出を行って `doc_meta` / `doc_meta_fts` / `doc_bigrams` をバッチ確定する。この間の自由語検索は `completeness: 'provisional'`・`provisionalReason: 'index-rebuilding'`、自由語なしの一覧・ソート・絞り込みは `state.db` のみで完結するため常に `completeness: 'final'`。
+  - **Phase B（`phase-b-body`）**：Phase A 完了時点で全件のメタデータ＋2 文字検索が利用可能となり、本文（`article.md`）を件数・バイト上限（256 KiB）付きバッチで `doc_body` / `doc_body_fts` へストリーミング反映する。この間の自由語検索は `provisionalReason: 'body-index-pending'`。
+  - **完了・失敗・部分縮退**：Phase B 完了後に再構築中の同時更新・完全削除を原子的に調停して `ready` へ遷移し、UI は自動再クエリで `final` へ切り替える。致命エラー時は `failed`（`canRetry: true`・自由語検索は `index-degraded`）を表示し、利用者の明示的な「再試行」操作で新世代の再構築を開始できる。単一ファイルの I/O 読取失敗は全体中断せず `degradedItems` へ計上して残りを継続する。

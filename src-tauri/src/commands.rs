@@ -1,33 +1,47 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use tauri::State;
 use tauri::ipc::{InvokeBody, Request};
 use webclip_core::model::{
     AppSettings, BackupResult, BundleChild, ClipItem, CollectionNode, ConflictResolution,
-    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinkRef,
-    ItemLinksData, ListPage, ListQuery, Marker, NavCounts,
+    ConflictResolutionResult, ExternalNoteChange, IndexRebuildStatus, IngestClipInput,
+    IngestClipResult, ItemLinkRef, ItemLinksData, ListPage, ListQuery, Marker, NavCounts,
 };
 use webclip_core::patch::{PatchApplyReport, WebclipPatch};
+use webclip_core::rebuild::IndexRebuildCoordinator;
 use webclip_core::workspace::LibraryWorkspace;
 
 const DEFAULT_IPC_PAGE_LIMIT: usize = 50;
 const MAX_IPC_PAGE_LIMIT: usize = 200;
 
-/// Managed Tauri state wrapping `LibraryWorkspace` (pure Rust domain core).
+/// Managed Tauri state wrapping `LibraryWorkspace` and its non-blocking `IndexRebuildCoordinator`.
 /// Zero business logic lives here — every command delegates directly to `webclip_core`.
 pub struct WorkspaceState {
-    pub workspace: Mutex<LibraryWorkspace>,
+    pub workspace: Arc<Mutex<LibraryWorkspace>>,
+    pub rebuilder: IndexRebuildCoordinator,
 }
 
 impl WorkspaceState {
     pub fn open_default() -> Result<Self, String> {
-        let root = resolve_workspace_root();
-        let ws = LibraryWorkspace::open(&root).map_err(|e| e.to_string())?;
-        Ok(Self {
-            workspace: Mutex::new(ws),
-        })
+        Self::open_at(&resolve_workspace_root())
+    }
+
+    pub fn open_at(root: &Path) -> Result<Self, String> {
+        let ws = LibraryWorkspace::open_deferred_index_rebuild(root).map_err(|e| e.to_string())?;
+        let state = Self::from_workspace(ws);
+        state.rebuilder.start_if_needed();
+        Ok(state)
+    }
+
+    pub fn from_workspace(ws: LibraryWorkspace) -> Self {
+        let workspace = Arc::new(Mutex::new(ws));
+        let rebuilder = IndexRebuildCoordinator::new(Arc::clone(&workspace));
+        Self {
+            workspace,
+            rebuilder,
+        }
     }
 }
 
@@ -563,6 +577,18 @@ pub fn clear_cache(state: State<'_, WorkspaceState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn get_index_rebuild_status(
+    state: State<'_, WorkspaceState>,
+) -> Result<IndexRebuildStatus, String> {
+    Ok(state.rebuilder.status())
+}
+
+#[tauri::command]
+pub fn start_index_rebuild(state: State<'_, WorkspaceState>) -> Result<IndexRebuildStatus, String> {
+    Ok(state.rebuilder.start())
+}
+
+#[tauri::command]
 pub fn open_in_external_editor(
     state: State<'_, WorkspaceState>,
     item_id: String,
@@ -652,7 +678,6 @@ pub fn reveal_in_file_manager(
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::sync::Mutex;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use tauri::ipc::{CallbackFn, InvokeBody};
@@ -660,14 +685,15 @@ mod tests {
     use tauri::webview::InvokeRequest;
     use webclip_core::catalog::write_catalog_jsonl_atomic;
     use webclip_core::model::{
-        CatalogRecord, ClipFormat, DuplicatePolicy, IngestClipInput, IngestClipResult, ListPage,
-        ListQuery, QueryCompleteness, SortOption,
+        CatalogRecord, ClipFormat, DuplicatePolicy, IndexRebuildPhase, IndexRebuildStatus,
+        IngestClipInput, IngestClipResult, ListPage, ListQuery, QueryCompleteness, SortOption,
     };
 
     use super::{
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
-        discard_ingest_asset, find_item_positions_in_query, get_items_by_ids, ingest_clip,
-        query_item_ids, query_items_page, search_link_candidates,
+        discard_ingest_asset, find_item_positions_in_query, get_index_rebuild_status,
+        get_items_by_ids, ingest_clip, query_item_ids, query_items_page, search_link_candidates,
+        start_index_rebuild,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -698,9 +724,7 @@ mod tests {
         let root = unique_temp_root();
         fs::create_dir_all(&root).expect("create temp root");
         let workspace = LibraryWorkspace::open(&root).expect("open workspace");
-        let state = WorkspaceState {
-            workspace: Mutex::new(workspace),
-        };
+        let state = WorkspaceState::from_workspace(workspace);
         let app = tauri::test::mock_builder()
             .manage(state)
             .invoke_handler(tauri::generate_handler![
@@ -772,6 +796,8 @@ mod tests {
             fs::read(root.join(&result.item.path).join("original.pdf")).expect("original pdf"),
             pdf_bytes
         );
+        drop(webview);
+        drop(app);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -809,9 +835,7 @@ mod tests {
         write_catalog_jsonl_atomic(&root.join("catalog.jsonl"), &records).expect("write catalog");
 
         let workspace = LibraryWorkspace::open(&root).expect("open workspace");
-        let state = WorkspaceState {
-            workspace: Mutex::new(workspace),
-        };
+        let state = WorkspaceState::from_workspace(workspace);
         let app = tauri::test::mock_builder()
             .manage(state)
             .invoke_handler(tauri::generate_handler![
@@ -961,6 +985,124 @@ mod tests {
         assert_eq!(tail_page.items.len(), 20);
         assert!(!tail_page.has_more);
 
+        drop(webview);
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_missing_index_rebuilds_via_ipc_and_reaches_final_search() {
+        let root = unique_temp_root();
+        fs::create_dir_all(&root).expect("create temp root");
+        {
+            let mut ws = LibraryWorkspace::open(&root).expect("seed workspace");
+            ws.ingest_clip(
+                &IngestClipInput {
+                    title: "Deferred Rebuild Alpha".into(),
+                    url: "https://rebuild.example.dev/alpha".into(),
+                    format: ClipFormat::Html,
+                    collection: None,
+                    tags: None,
+                    body: Some("unique_deferred_body_canary_token_2d".into()),
+                    original_html: None,
+                    excerpt: Some("alpha excerpt".into()),
+                    size_bytes: None,
+                    file_name: None,
+                    asset_token: None,
+                    link_only: None,
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::CreateNew,
+                },
+                "2026-12-27T00:00:00Z",
+            )
+            .expect("seed ingest");
+        }
+        // Delete derived index.db (plus WAL/SHM if any) before opening via WorkspaceState::open_at
+        for suffix in ["index.db", "index.db-wal", "index.db-shm"] {
+            let _ = fs::remove_file(root.join(suffix));
+        }
+
+        let state = WorkspaceState::open_at(&root).expect("open deferred workspace");
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                query_items_page,
+                get_index_rebuild_status,
+                start_index_rebuild
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // Wait for background worker to settle via managed state handle (no sleeps)
+        let settled = {
+            use tauri::Manager;
+            app.state::<WorkspaceState>().rebuilder.wait_until_settled()
+        };
+        assert_eq!(settled.phase, IndexRebuildPhase::Ready);
+        assert_eq!(settled.total_items, 1);
+        assert_eq!(settled.meta_indexed, 1);
+        assert_eq!(settled.body_indexed, 1);
+
+        let status: IndexRebuildStatus = get_ipc_response(
+            &webview,
+            ipc_request(
+                "get_index_rebuild_status",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("get_index_rebuild_status IPC")
+        .deserialize()
+        .expect("deserialize rebuild status");
+        assert_eq!(status.phase, IndexRebuildPhase::Ready);
+        assert_eq!(status.body_indexed, 1);
+
+        // Manual re-trigger via IPC also succeeds and bumps generation
+        let restarted: IndexRebuildStatus = get_ipc_response(
+            &webview,
+            ipc_request(
+                "start_index_rebuild",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("start_index_rebuild IPC")
+        .deserialize()
+        .expect("deserialize restarted status");
+        assert!(restarted.generation > status.generation);
+
+        let settled2 = {
+            use tauri::Manager;
+            app.state::<WorkspaceState>().rebuilder.wait_until_settled()
+        };
+        assert_eq!(settled2.phase, IndexRebuildPhase::Ready);
+
+        let search_query = ListQuery {
+            nav: "all".into(),
+            search: "unique_deferred_body_canary_token_2d".into(),
+            sort: SortOption::SavedDesc,
+            limit: Some(50),
+            offset: Some(0),
+            ..Default::default()
+        };
+        let page: ListPage = get_ipc_response(
+            &webview,
+            ipc_request(
+                "query_items_page",
+                InvokeBody::Json(serde_json::json!({ "query": search_query })),
+            ),
+        )
+        .expect("search after rebuild")
+        .deserialize()
+        .expect("deserialize search page");
+        assert_eq!(page.completeness, QueryCompleteness::Final);
+        assert!(page.provisional_reason.is_none());
+        assert_eq!(page.total_count, 1);
+        assert_eq!(page.items[0].item.title, "Deferred Rebuild Alpha");
+
+        drop(webview);
+        drop(app);
         let _ = fs::remove_dir_all(&root);
     }
 }

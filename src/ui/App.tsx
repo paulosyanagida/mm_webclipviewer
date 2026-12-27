@@ -463,6 +463,8 @@ export function App({ backend }: AppProps) {
               totalCount={state.totalCount}
               completeness={state.queryCompleteness}
               provisionalReason={state.provisionalReason}
+              indexRebuildStatus={state.indexRebuildStatus}
+              onRetryIndexRebuild={() => void actions.startIndexRebuild()}
               collections={state.collections}
               selectedId={state.selectedId}
               expandedBundleIds={state.expandedBundleIds}
@@ -721,10 +723,12 @@ export function App({ backend }: AppProps) {
         settings={state.settings}
         capabilities={state.capabilities}
         lastBackup={state.lastBackup}
+        indexRebuildStatus={state.indexRebuildStatus}
         onClose={() => actions.setSettingsOpen(false)}
         onUpdateSettings={actions.updateSettings}
         onExportBackup={actions.exportBackup}
         onClearCache={actions.clearCache}
+        onStartIndexRebuild={actions.startIndexRebuild}
         onOpenImportDialog={() => {
           setDroppedFile(null);
           actions.setImportDialogOpen(true);

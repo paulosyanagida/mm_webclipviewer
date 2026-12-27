@@ -325,6 +325,86 @@ pub struct ListPage {
     pub provisional_reason: Option<ProvisionalReason>,
 }
 
+/// Lifecycle phase of staged `index.db` rebuilding (Slice 2D / TD-10 / 06-search-contract.md §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum IndexRebuildPhase {
+    #[default]
+    Idle,
+    Queued,
+    PhaseAMeta,
+    PhaseBBody,
+    Ready,
+    Failed,
+}
+
+/// Progress, failure, and retry state for non-blocking Two-Phase `index.db` rebuilds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRebuildStatus {
+    pub phase: IndexRebuildPhase,
+    pub generation: u64,
+    pub total_items: u64,
+    pub meta_indexed: u64,
+    pub body_indexed: u64,
+    pub degraded_items: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub can_retry: bool,
+}
+
+impl IndexRebuildStatus {
+    pub fn idle(total_items: u64, degraded_items: u64) -> Self {
+        Self {
+            phase: IndexRebuildPhase::Idle,
+            generation: 0,
+            total_items,
+            meta_indexed: total_items,
+            body_indexed: total_items,
+            degraded_items,
+            error: None,
+            can_retry: true,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(
+            self.phase,
+            IndexRebuildPhase::Queued
+                | IndexRebuildPhase::PhaseAMeta
+                | IndexRebuildPhase::PhaseBBody
+        )
+    }
+
+    /// Maps the current rebuild state to `06-search-contract.md` §6 completeness for free-text queries.
+    pub fn free_text_completeness(&self) -> (QueryCompleteness, Option<ProvisionalReason>) {
+        match self.phase {
+            IndexRebuildPhase::Queued | IndexRebuildPhase::PhaseAMeta => (
+                QueryCompleteness::Provisional,
+                Some(ProvisionalReason::IndexRebuilding),
+            ),
+            IndexRebuildPhase::PhaseBBody => (
+                QueryCompleteness::Provisional,
+                Some(ProvisionalReason::BodyIndexPending),
+            ),
+            IndexRebuildPhase::Failed => (
+                QueryCompleteness::Provisional,
+                Some(ProvisionalReason::IndexDegraded),
+            ),
+            IndexRebuildPhase::Idle | IndexRebuildPhase::Ready => {
+                if self.degraded_items > 0 {
+                    (
+                        QueryCompleteness::Provisional,
+                        Some(ProvisionalReason::IndexDegraded),
+                    )
+                } else {
+                    (QueryCompleteness::Final, None)
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavCounts {

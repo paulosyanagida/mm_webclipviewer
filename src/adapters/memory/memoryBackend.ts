@@ -30,6 +30,7 @@ import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_LIST_PAGE_SIZE,
   type ExternalNoteChange,
+  type IndexRebuildStatus,
   type IngestClipInput,
   type IngestClipResult,
   type ItemLinkRef,
@@ -992,6 +993,32 @@ export class MemoryBackend implements BackendPort {
 
   async clearCache(): Promise<void> {
     // Disposable UI cache reset (never mutates items, notes, or markers)
+  }
+
+  async getIndexRebuildStatus(): Promise<IndexRebuildStatus> {
+    const total = this.items.length;
+    return {
+      phase: 'idle',
+      generation: 0,
+      totalItems: total,
+      metaIndexed: total,
+      bodyIndexed: total,
+      degradedItems: 0,
+      canRetry: false,
+    };
+  }
+
+  async startIndexRebuild(): Promise<IndexRebuildStatus> {
+    const total = this.items.length;
+    return {
+      phase: 'ready',
+      generation: 1,
+      totalItems: total,
+      metaIndexed: total,
+      bodyIndexed: total,
+      degradedItems: 0,
+      canRetry: false,
+    };
   }
 
   async openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string> {

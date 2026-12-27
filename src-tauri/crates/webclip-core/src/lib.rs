@@ -4,6 +4,7 @@ pub mod index;
 pub mod model;
 pub mod patch;
 pub mod query;
+pub mod rebuild;
 pub mod state;
 pub mod svg;
 pub mod workspace;

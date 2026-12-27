@@ -7,6 +7,7 @@ import type {
   ConflictResolution,
   ConflictResolutionResult,
   ExternalNoteChange,
+  IndexRebuildStatus,
   IngestClipInput,
   IngestClipResult,
   ItemLinkRef,
@@ -83,6 +84,10 @@ export interface BackendPort {
   saveAppSettings(settings: AppSettings): Promise<AppSettings>;
   exportBackup(): Promise<BackupResult>;
   clearCache(): Promise<void>;
+  /** Non-blocking Two-Phase `index.db` rebuild progress, failure, and retry status (Slice 2D / TD-10). */
+  getIndexRebuildStatus(): Promise<IndexRebuildStatus>;
+  /** Triggers or retries non-blocking Two-Phase `index.db` rebuild (idempotent while active). */
+  startIndexRebuild(): Promise<IndexRebuildStatus>;
   openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
   revealInFileManager(itemId: string): Promise<string>;
 }

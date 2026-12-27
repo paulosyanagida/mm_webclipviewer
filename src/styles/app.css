@@ -566,6 +566,66 @@ button {
   line-height: 1.4;
 }
 
+.vw-rebuild-banner {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--surface-raised);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.4;
+}
+
+.vw-rebuild-banner.is-warn {
+  background: var(--state-bg-warning);
+  color: var(--status-warning);
+}
+
+.vw-rebuild-banner.is-error {
+  background: var(--state-bg-error);
+  color: var(--status-error);
+}
+
+.vw-rebuild-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.vw-rebuild-banner-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.vw-rebuild-banner-detail {
+  color: var(--text-muted);
+  font-size: var(--typescale-ui-caption-size, 11px);
+  overflow-wrap: anywhere;
+}
+
+.vw-rebuild-banner.is-error .vw-rebuild-banner-detail {
+  color: var(--status-error);
+}
+
+.vw-rebuild-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: var(--radius-full, 999px);
+  background: var(--border-subtle);
+  overflow: hidden;
+}
+
+.vw-rebuild-progress-fill {
+  height: 100%;
+  border-radius: var(--radius-full, 999px);
+  background: var(--accent);
+  transition: width var(--motion-duration-small, 120ms) var(--motion-easing-progress, linear);
+}
+
 .vw-row-placeholder {
   min-height: 76px;
   padding: 12px;
@@ -3210,7 +3270,8 @@ dialog.vw-alert-dialog::backdrop {
     padding-block: 13px;
   }
 
-  .vw-detail-error > .vw-btn {
+  .vw-detail-error > .vw-btn,
+  .vw-rebuild-banner .vw-btn {
     min-block-size: 44px;
     min-inline-size: 44px;
   }

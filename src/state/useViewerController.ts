@@ -15,6 +15,8 @@ import {
   DEFAULT_APP_SETTINGS,
   DEFAULT_LIST_PAGE_SIZE,
   type DocViewMode,
+  type IndexRebuildPhase,
+  type IndexRebuildStatus,
   type IngestClipInput,
   type IngestClipResult,
   type InspectorTab,
@@ -206,6 +208,7 @@ export interface ViewerState {
   readonly totalCount: number;
   readonly queryCompleteness: QueryCompleteness;
   readonly provisionalReason: ProvisionalReason | null;
+  readonly indexRebuildStatus: IndexRebuildStatus | null;
   readonly selectedId: string | null;
   readonly selectedItem: ClipItem | null;
   readonly ingestNotice: IngestNotice | null;
@@ -333,6 +336,7 @@ export interface ViewerActions {
   readonly dismissExternalConflict: () => void;
   readonly exportBackup: () => Promise<BackupResult | null>;
   readonly clearCache: () => Promise<void>;
+  readonly startIndexRebuild: () => Promise<boolean>;
   readonly openExternalEditor: (itemId: string, kind: 'note' | 'quotation') => Promise<void>;
   readonly revealInFinder: (itemId: string) => Promise<void>;
   readonly undo: () => Promise<boolean>;
@@ -341,6 +345,12 @@ export interface ViewerActions {
   readonly dismissOperationError: () => void;
   readonly retry: () => void;
   readonly retryDetail: () => Promise<void>;
+}
+
+const INDEX_REBUILD_POLL_MS = 250;
+
+function isIndexRebuildActive(phase: IndexRebuildPhase): boolean {
+  return phase === 'queued' || phase === 'phase-a-meta' || phase === 'phase-b-body';
 }
 
 async function selectionPositions(
@@ -443,6 +453,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [totalCount, setTotalCount] = useState(0);
   const [queryCompleteness, setQueryCompleteness] = useState<QueryCompleteness>('final');
   const [provisionalReason, setProvisionalReason] = useState<ProvisionalReason | null>(null);
+  const [indexRebuildStatus, setIndexRebuildStatus] = useState<IndexRebuildStatus | null>(null);
+  const indexRebuildStatusRef = useRef<IndexRebuildStatus | null>(null);
+  const prevRebuildRef = useRef<{ phase: IndexRebuildPhase; generation: number } | null>(null);
+  const rebuildSyncSeqRef = useRef(0);
+  const syncIndexRebuildRef = useRef<() => void>(() => {});
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedItem, setSelectedItem] = useState<ClipItem | null>(null);
   const [ingestNotice, setIngestNotice] = useState<IngestNotice | null>(null);
@@ -774,6 +789,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
         setQueryCompleteness(firstPage.completeness);
         setProvisionalReason(firstPage.provisionalReason ?? null);
         setEntriesByIndex(nextMap);
+        if (
+          firstPage.completeness === 'provisional' &&
+          (!indexRebuildStatusRef.current ||
+            !isIndexRebuildActive(indexRebuildStatusRef.current.phase))
+        ) {
+          syncIndexRebuildRef.current();
+        }
 
         setCheckedIds((prev) => {
           if (prev.length === 0) return prev;
@@ -905,6 +927,123 @@ export function useViewerController(injectedBackend?: BackendPort): {
     (options) => currentRefresh.current(options),
     [],
   );
+
+  const queryCompletenessRef = useRef<QueryCompleteness>(queryCompleteness);
+  useEffect(() => {
+    queryCompletenessRef.current = queryCompleteness;
+  }, [queryCompleteness]);
+
+  const applyIndexRebuildStatus = useCallback(
+    (next: IndexRebuildStatus) => {
+      const prev = prevRebuildRef.current;
+      prevRebuildRef.current = { phase: next.phase, generation: next.generation };
+      indexRebuildStatusRef.current = next;
+      setIndexRebuildStatus(next);
+
+      const wasActive = prev !== null && isIndexRebuildActive(prev.phase);
+      const enteredPhaseB =
+        (prev?.phase === 'queued' || prev?.phase === 'phase-a-meta') &&
+        next.phase === 'phase-b-body';
+      const settledReadyFromProvisional =
+        next.phase === 'ready' && (wasActive || queryCompletenessRef.current === 'provisional');
+      const settledFailed = next.phase === 'failed' && wasActive;
+
+      if (enteredPhaseB) {
+        void refreshList({ preserveSelection: true });
+      } else if (settledReadyFromProvisional) {
+        void refreshList({ preserveSelection: true });
+        setStatusAnnouncement(
+          next.degradedItems > 0
+            ? `検索索引の再構築が完了しましたが、${next.degradedItems} 件を索引化できませんでした`
+            : '検索索引の再構築が完了しました',
+        );
+      } else if (settledFailed) {
+        void refreshList({ preserveSelection: true });
+        setStatusAnnouncement('検索索引の再構築に失敗しました。再試行できます');
+      }
+    },
+    [refreshList],
+  );
+
+  const syncIndexRebuildStatus = useCallback(async () => {
+    if (!backend) return;
+    const seq = ++rebuildSyncSeqRef.current;
+    try {
+      const next = await backend.getIndexRebuildStatus();
+      if (rebuildSyncSeqRef.current !== seq) return;
+      applyIndexRebuildStatus(next);
+    } catch (err) {
+      if (rebuildSyncSeqRef.current !== seq) return;
+      const prev = indexRebuildStatusRef.current;
+      const failed: IndexRebuildStatus = {
+        phase: 'failed',
+        generation: prev?.generation ?? 0,
+        totalItems: prev?.totalItems ?? 0,
+        metaIndexed: prev?.metaIndexed ?? 0,
+        bodyIndexed: prev?.bodyIndexed ?? 0,
+        degradedItems: prev?.degradedItems ?? 0,
+        error: err instanceof Error ? err.message : String(err),
+        canRetry: true,
+      };
+      applyIndexRebuildStatus(failed);
+    }
+  }, [applyIndexRebuildStatus, backend]);
+
+  useEffect(() => {
+    syncIndexRebuildRef.current = () => {
+      void syncIndexRebuildStatus();
+    };
+  }, [syncIndexRebuildStatus]);
+
+  // Initial status fetch once backend boots (zero timers when idle).
+  useEffect(() => {
+    if (!backend) return;
+    void syncIndexRebuildStatus();
+  }, [backend, syncIndexRebuildStatus]);
+
+  // Poll ONLY while a background Two-Phase rebuild is actively running (Slice 2D / TD-10).
+  const isRebuildPolling =
+    indexRebuildStatus !== null && isIndexRebuildActive(indexRebuildStatus.phase);
+  useEffect(() => {
+    if (!backend || !isRebuildPolling) return;
+    let cancelled = false;
+    let timer: number | null = null;
+
+    const schedule = () => {
+      timer = window.setTimeout(() => {
+        if (cancelled) return;
+        void syncIndexRebuildStatus().finally(() => {
+          if (
+            !cancelled &&
+            indexRebuildStatusRef.current &&
+            isIndexRebuildActive(indexRebuildStatusRef.current.phase)
+          ) {
+            schedule();
+          }
+        });
+      }, INDEX_REBUILD_POLL_MS);
+    };
+
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [backend, isRebuildPolling, syncIndexRebuildStatus]);
+
+  const startIndexRebuild = useCallback(async () => {
+    if (!backend) return;
+    const seq = ++rebuildSyncSeqRef.current;
+    const next = await backend.startIndexRebuild();
+    if (rebuildSyncSeqRef.current !== seq) return;
+    applyIndexRebuildStatus(next);
+    if (next.phase === 'ready') {
+      await refreshList({ preserveSelection: true });
+      setStatusAnnouncement('検索索引を再構築しました');
+    } else if (isIndexRebuildActive(next.phase)) {
+      setStatusAnnouncement('検索索引の再構築を開始しました');
+    }
+  }, [applyIndexRebuildStatus, backend, refreshList]);
 
   const reloadSelectedDetail = useCallback(
     async (itemId: string) => {
@@ -2215,6 +2354,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       totalCount,
       queryCompleteness,
       provisionalReason,
+      indexRebuildStatus,
       selectedId,
       selectedItem,
       ingestNotice,
@@ -2349,6 +2489,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
       dismissExternalConflict,
       exportBackup,
       clearCache,
+      startIndexRebuild: guardVoidAction(
+        '検索索引の再構築',
+        startIndexRebuild,
+        reportOperationError,
+      ),
       openExternalEditor,
       revealInFinder,
       undo: guardVoidAction('操作の取り消し', undo, reportOperationError),
