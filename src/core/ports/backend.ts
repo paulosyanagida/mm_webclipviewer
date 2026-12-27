@@ -9,8 +9,9 @@ import type {
   ExternalNoteChange,
   IngestClipInput,
   IngestClipResult,
+  ItemLinkRef,
   ItemLinksData,
-  ListEntry,
+  ListPage,
   ListQuery,
   Marker,
   NavCounts,
@@ -28,7 +29,17 @@ export interface BackendPort {
   createCollection(name: string, parentId?: string | null): Promise<CollectionNode>;
   listKnownTags(): Promise<readonly string[]>;
   getNavCounts(): Promise<NavCounts>;
-  queryItems(query: ListQuery): Promise<readonly ListEntry[]>;
+  queryItemsPage(query: ListQuery): Promise<ListPage>;
+  /** Evaluate one ordered selection range; desktop streams at most 200 IDs per message. */
+  queryItemIds(query: ListQuery): Promise<readonly string[]>;
+  /** Absolute positions in the full result, aligned with ids; null means outside the query. */
+  findItemPositionsInQuery(
+    query: ListQuery,
+    ids: readonly string[],
+  ): Promise<readonly (number | null)[]>;
+  /** Ordered, complete selection metadata without article bodies. */
+  getItemsByIds(ids: readonly string[]): Promise<readonly ClipItem[]>;
+  searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;

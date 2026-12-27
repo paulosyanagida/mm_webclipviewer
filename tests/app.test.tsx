@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MemoryBackend } from '../src/adapters/memory/memoryBackend';
 import type { BackendPort } from '../src/core/ports/backend';
-import type { ListEntry, ListQuery, PortableSnapshot } from '../src/core/types/clip';
+import type { ListPage, ListQuery, PortableSnapshot } from '../src/core/types/clip';
 import { App } from '../src/ui/App';
 
 function setViewportWidth(width: number): void {
@@ -21,7 +21,11 @@ function wrapBackend(base: MemoryBackend, overrides: Partial<BackendPort>): Back
     createCollection: (name, parentId) => base.createCollection(name, parentId),
     listKnownTags: () => base.listKnownTags(),
     getNavCounts: () => base.getNavCounts(),
-    queryItems: (q) => base.queryItems(q),
+    queryItemsPage: (q) => base.queryItemsPage(q),
+    queryItemIds: (q) => base.queryItemIds(q),
+    findItemPositionsInQuery: (q, ids) => base.findItemPositionsInQuery(q, ids),
+    getItemsByIds: (ids) => base.getItemsByIds(ids),
+    searchLinkCandidates: (id, text) => base.searchLinkCandidates(id, text),
     getItem: (id) => base.getItem(id),
     getOriginalHtml: (id) => base.getOriginalHtml(id),
     getMarkers: (id) => base.getMarkers(id),
@@ -378,11 +382,11 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     const base = new MemoryBackend();
     let shouldFail = true;
     const flakyBackend = wrapBackend(base, {
-      queryItems: async (query: ListQuery): Promise<readonly ListEntry[]> => {
+      queryItemsPage: async (query: ListQuery): Promise<ListPage> => {
         if (shouldFail) {
           throw new Error('simulated storage timeout');
         }
-        return base.queryItems(query);
+        return base.queryItemsPage(query);
       },
     });
 
@@ -405,10 +409,10 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     vi.useFakeTimers();
     try {
       const base = new MemoryBackend();
-      let resolveQuery: ((res: readonly ListEntry[]) => void) | null = null;
+      let resolveQuery: ((res: ListPage) => void) | null = null;
       const slowBackend = wrapBackend(base, {
-        queryItems: () =>
-          new Promise<readonly ListEntry[]>((resolve) => {
+        queryItemsPage: () =>
+          new Promise<ListPage>((resolve) => {
             resolveQuery = resolve;
           }),
       });
@@ -428,7 +432,11 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
       expect(screen.getByRole('status', { name: '読み込み中' })).toBeInTheDocument();
 
       // Resolve query -> skeleton disappears and items render
-      const realResult = await base.queryItems({ nav: 'all', search: '', sort: 'saved-desc' });
+      const realResult = await base.queryItemsPage({
+        nav: 'all',
+        search: '',
+        sort: 'saved-desc',
+      });
       await act(async () => {
         resolveQuery?.(realResult);
         await Promise.resolve();
@@ -769,7 +777,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
 
     // Click permanent delete -> native <dialog role="alertdialog" closedby="closerequest">
     fireEvent.click(await screen.findByRole('button', { name: '完全削除' }));
-    const alertDialog = screen.getByRole('alertdialog');
+    const alertDialog = await screen.findByRole('alertdialog');
     expect(alertDialog.tagName).toBe('DIALOG');
     expect(alertDialog).toHaveAttribute('closedby', 'closerequest');
     expect(alertDialog).toHaveTextContent(
@@ -912,7 +920,7 @@ describe('Phase 3 (v1.0 MVP): 5-Tab Inspector, ADR-09 External Conflict, Manual 
     fireEvent.click(screen.getByRole('button', { name: 'リンクを追加' }));
     const linkSearch = screen.getByRole('textbox', { name: 'リンク先を検索' });
     fireEvent.change(linkSearch, { target: { value: 'Designing Calm' } });
-    const linkOptions = screen.getByRole('listbox', { name: 'リンク先候補' });
+    const linkOptions = await screen.findByRole('listbox', { name: 'リンク先候補' });
     fireEvent.click(within(linkOptions).getByRole('option', { name: /Designing Calm Interfaces/ }));
     await screen.findByText('リンク 2');
 
@@ -1084,12 +1092,15 @@ describe('Phase 3 (v1.0 MVP): 5-Tab Inspector, ADR-09 External Conflict, Manual 
     const base = new MemoryBackend();
     const getItemSpy = vi.fn((id: string) => base.getItem(id));
     const backend = wrapBackend(base, {
-      queryItems: async (query) => {
-        const rows = await base.queryItems(query);
-        return rows.map((entry) => ({
-          ...entry,
-          item: { ...entry.item, body: '' },
-        }));
+      queryItemsPage: async (query) => {
+        const page = await base.queryItemsPage(query);
+        return {
+          ...page,
+          items: page.items.map((entry) => ({
+            ...entry,
+            item: { ...entry.item, body: '' },
+          })),
+        };
       },
       getItem: getItemSpy,
     });

@@ -11,7 +11,7 @@ import type {
   IngestClipInput,
   IngestClipResult,
   ItemLinksData,
-  ListEntry,
+  ListPage,
   ListQuery,
   Marker,
   NavCounts,
@@ -67,8 +67,21 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.getNavCounts());
   }
 
-  async queryItems(query: ListQuery): Promise<readonly ListEntry[]> {
-    return this.callIpc(() => this.ipc.queryItems(query));
+  async queryItemsPage(query: ListQuery): Promise<ListPage> {
+    return this.callIpc(() => this.ipc.queryItemsPage(query));
+  }
+
+  queryItemIds(query: ListQuery) {
+    return this.callIpc(() => this.ipc.queryItemIds(query));
+  }
+  findItemPositionsInQuery(query: ListQuery, ids: readonly string[]) {
+    return this.callIpc(() => this.ipc.findItemPositionsInQuery(query, ids));
+  }
+  getItemsByIds(ids: readonly string[]) {
+    return this.callIpc(() => this.ipc.getItemsByIds(ids));
+  }
+  searchLinkCandidates(sourceId: string, text: string) {
+    return this.callIpc(() => this.ipc.searchLinkCandidates(sourceId, text));
   }
 
   async getItem(id: string): Promise<ClipItem | null> {

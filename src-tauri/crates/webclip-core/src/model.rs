@@ -292,6 +292,39 @@ pub struct ListQuery {
     pub offset: Option<usize>,
 }
 
+/// Shared Slice 2C / 2D completeness semantics (06-search-contract.md §6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum QueryCompleteness {
+    #[default]
+    Final,
+    Provisional,
+}
+
+/// Optional reason explaining why a `ListPage` is provisional (populated by Slice 2D).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProvisionalReason {
+    IndexRebuilding,
+    BodyIndexPending,
+    IndexDegraded,
+}
+
+/// Paginated list/search response returning both `total_count` and the requested slice
+/// under identical query conditions (TD-07 / 06-search-contract.md §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListPage {
+    pub items: Vec<ListEntry>,
+    pub total_count: u64,
+    pub offset: usize,
+    pub limit: usize,
+    pub has_more: bool,
+    pub completeness: QueryCompleteness,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provisional_reason: Option<ProvisionalReason>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NavCounts {

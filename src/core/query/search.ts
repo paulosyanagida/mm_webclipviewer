@@ -197,14 +197,18 @@ function buildSnippet(source: string, matchIdx: number): string {
   return `${prefix}${normalized.slice(start, start + 72)}`;
 }
 
+function compareCodePoints(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export function sortClipItems<T extends { readonly item: ClipItem }>(
   entries: readonly T[],
   sort: SortOption,
 ): T[] {
   const copy = [...entries];
-  const tieBreak = (a: T, b: T) => b.item.id.localeCompare(a.item.id);
+  const tieBreak = (a: T, b: T) => compareCodePoints(b.item.id, a.item.id);
   if (sort === 'saved-asc') {
-    copy.sort((a, b) => a.item.saved.localeCompare(b.item.saved) || tieBreak(a, b));
+    copy.sort((a, b) => compareCodePoints(a.item.saved, b.item.saved) || tieBreak(a, b));
   } else if (sort === 'title-asc') {
     copy.sort(
       (a, b) => a.item.title.localeCompare(b.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
@@ -214,7 +218,7 @@ export function sortClipItems<T extends { readonly item: ClipItem }>(
       (a, b) => b.item.title.localeCompare(a.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
     );
   } else {
-    copy.sort((a, b) => b.item.saved.localeCompare(a.item.saved) || tieBreak(a, b));
+    copy.sort((a, b) => compareCodePoints(b.item.saved, a.item.saved) || tieBreak(a, b));
   }
   return copy;
 }

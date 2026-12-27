@@ -1,9 +1,84 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { IpcInvokeFn } from '../src/adapters/tauri/bindings';
 import { TauriBackend } from '../src/adapters/tauri/tauriBackend';
 import type { ListQuery, Marker } from '../src/core/types/clip';
 
 describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validation', () => {
+  it('receives one selection in ordered, bounded IPC messages even after the invoke resolves', async () => {
+    const query: ListQuery = { nav: 'all', search: 'body', sort: 'saved-desc', limit: 201 };
+    const ids = Array.from({ length: 201 }, (_, i) => `item-${i}`);
+    vi.stubGlobal('__TAURI_INTERNALS__', { transformCallback: () => 1 });
+    try {
+      let batches = [ids.slice(0, 200), ids.slice(200), []];
+      const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown) => {
+        expect(cmd).toBe('stream_item_ids');
+        const { channel } = args as { channel: { onmessage: (batch: string[]) => void } };
+        setTimeout(() => {
+          for (const batch of batches) channel.onmessage(batch);
+        }, 0);
+        return undefined as T;
+      };
+      const backend = new TauriBackend({ invoker, strictIpc: true });
+      expect(await backend.queryItemIds(query)).toEqual(ids);
+      batches = [ids, []];
+      await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+      batches = [['x'], ['x'], []];
+      await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+  it('validates paged selection metadata, positions and link candidates (REQ-LIST-05, REQ-INSP-05)', async () => {
+    const query: ListQuery = { nav: 'all', sort: 'title-asc', search: '', offset: 50, limit: 1 };
+    const ids = ['x'];
+    const item = {
+      id: 'x',
+      title: 'X',
+      host: 'example.com',
+      format: 'html',
+      tags: [],
+      unread: true,
+      collection: 'a',
+      body: '',
+      size: '1 KB',
+      fav: false,
+      url: '',
+      path: '',
+      excerpt: '',
+      saved: '',
+      updated: '',
+    };
+    const calls: unknown[] = [];
+    const responses: unknown[] = [
+      ids,
+      [50, null],
+      [item],
+      [item],
+      [5],
+      [-1],
+      [{ id: 'wrong' }],
+      [{}],
+    ];
+    const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown) => {
+      calls.push([cmd, args]);
+      return responses.shift() as T;
+    };
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+    expect(await backend.queryItemIds(query)).toEqual(ids);
+    expect(await backend.findItemPositionsInQuery(query, ['x', 'y'])).toEqual([50, null]);
+    expect(await backend.getItemsByIds(ids)).toEqual([item]);
+    expect(await backend.searchLinkCandidates('src', 'X')).toEqual([item]);
+    expect(calls).toEqual([
+      ['query_item_ids', { query }],
+      ['find_item_positions_in_query', { query, ids: ['x', 'y'] }],
+      ['get_items_by_ids', { ids }],
+      ['search_link_candidates', { sourceId: 'src', text: 'X' }],
+    ]);
+    await expect(backend.queryItemIds(query)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.findItemPositionsInQuery(query, ids)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.getItemsByIds(ids)).rejects.toThrow('IPC-CONTRACT');
+    await expect(backend.searchLinkCandidates('src', 'X')).rejects.toThrow('IPC-CONTRACT');
+  });
   it('invokes exact Rust command names with camelCase wire payloads and normalizes legacy colors', async () => {
     const calls: { cmd: string; args?: unknown }[] = [];
 
@@ -45,8 +120,15 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
               gray: 0,
             },
           } as T;
-        case 'query_items':
-          return [] as T;
+        case 'query_items_page':
+          return {
+            items: [],
+            totalCount: 0,
+            offset: 0,
+            limit: 50,
+            hasMore: false,
+            completeness: 'final',
+          } as T;
         case 'get_item':
           return null as T;
         case 'get_original_html':
@@ -212,7 +294,8 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       limit: 50,
       offset: 0,
     };
-    await backend.queryItems(query);
+    const page = await backend.queryItemsPage(query);
+    expect(page.completeness).toBe('final');
     await backend.getItem('wc-1');
     expect(await backend.getOriginalHtml('wc-1')).toBe('<article><p>Original</p></article>');
 
@@ -304,7 +387,7 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
       'list_collections',
       'list_known_tags',
       'get_nav_counts',
-      'query_items',
+      'query_items_page',
       'get_item',
       'get_original_html',
       'get_markers',
@@ -352,7 +435,7 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     await expect(backend.exportBackup()).rejects.toThrow('sqlite write failed');
     await expect(backend.saveNote('wc-1', 'draft')).rejects.toThrow('sqlite write failed');
     await expect(
-      backend.queryItems({ nav: 'all', search: '', sort: 'saved-desc' }),
+      backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' }),
     ).rejects.toThrow('sqlite write failed');
   });
 
@@ -558,6 +641,9 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
 
     await expect(backend.listCollections()).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNavCounts()).rejects.toThrow('[IPC-CONTRACT]');
+    await expect(
+      backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' }),
+    ).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getNote('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getOriginalHtml('wc-1')).rejects.toThrow('[IPC-CONTRACT]');
     await expect(backend.getBundleChildren('wc-b')).rejects.toThrow('[IPC-CONTRACT]');

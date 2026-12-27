@@ -13,7 +13,12 @@ import {
   type SnapshotBaseline,
 } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
-import { matchClipItem, parseSearchQuery, sortClipItems } from '../../core/query/search';
+import {
+  matchClipItem,
+  normalizeSearchText,
+  parseSearchQuery,
+  sortClipItems,
+} from '../../core/query/search';
 import {
   type AppSettings,
   type BackupResult,
@@ -23,12 +28,14 @@ import {
   type ConflictResolution,
   type ConflictResolutionResult,
   DEFAULT_APP_SETTINGS,
+  DEFAULT_LIST_PAGE_SIZE,
   type ExternalNoteChange,
   type IngestClipInput,
   type IngestClipResult,
   type ItemLinkRef,
   type ItemLinksData,
   type ListEntry,
+  type ListPage,
   type ListQuery,
   MARKER_COLORS,
   type Marker,
@@ -262,7 +269,7 @@ export class MemoryBackend implements BackendPort {
     };
   }
 
-  async queryItems(query: ListQuery): Promise<readonly ListEntry[]> {
+  private matchingEntries(query: ListQuery): ListEntry[] {
     let list =
       query.nav === 'trash' ? this.items.filter((i) => Boolean(i.trashedAt)) : this.activeItems();
 
@@ -278,8 +285,8 @@ export class MemoryBackend implements BackendPort {
       const targetName = col?.name ?? colId;
       list = list.filter((i) => i.collection === targetName);
     } else if (query.nav.startsWith('tag-')) {
-      const tag = query.nav.slice(4);
-      list = list.filter((i) => i.tags.includes(tag));
+      const tag = query.nav.slice(4).toLowerCase();
+      list = list.filter((i) => i.tags.some((t) => t.toLowerCase() === tag));
     } else if (query.nav.startsWith('color-')) {
       const color = normalizeMarkerColor(query.nav.slice(6));
       list = list.filter((i) =>
@@ -292,8 +299,8 @@ export class MemoryBackend implements BackendPort {
       list = list.filter((i) => allowed.has(i.format));
     }
     if (query.tags && query.tags.length > 0) {
-      const allowed = new Set(query.tags);
-      list = list.filter((i) => i.tags.some((t) => allowed.has(t)));
+      const allowed = new Set(query.tags.map((t) => t.toLowerCase()));
+      list = list.filter((i) => i.tags.some((t) => allowed.has(t.toLowerCase())));
     }
     if (query.colors && query.colors.length > 0) {
       const allowed = new Set(query.colors.map((c) => normalizeMarkerColor(c)));
@@ -322,11 +329,64 @@ export class MemoryBackend implements BackendPort {
       }
     }
 
-    const sorted = sortClipItems(entries, query.sort);
-    const start = query.offset ?? 0;
-    return query.limit !== undefined
-      ? sorted.slice(start, start + query.limit)
-      : sorted.slice(start);
+    return sortClipItems(entries, query.sort);
+  }
+
+  async queryItemIds(query: ListQuery) {
+    const offset = query.offset ?? 0;
+    const limit = query.limit ?? DEFAULT_LIST_PAGE_SIZE;
+    return this.matchingEntries(query)
+      .slice(offset, offset + limit)
+      .map((e) => e.item.id);
+  }
+
+  async findItemPositionsInQuery(query: ListQuery, ids: readonly string[]) {
+    const byId = new Map(this.matchingEntries(query).map((entry, i) => [entry.item.id, i]));
+    return ids.map((id) => byId.get(id) ?? null);
+  }
+
+  async getItemsByIds(ids: readonly string[]) {
+    const wanted = new Set(ids);
+    if (wanted.size !== ids.length) throw new Error('Duplicate selection');
+    const byId = new Map(this.items.filter((i) => wanted.has(i.id)).map((item) => [item.id, item]));
+    return ids.map((id) => {
+      const item = byId.get(id);
+      if (!item) throw new Error('Missing selection');
+      const { originalHtml: _, ...metadata } = item;
+      return { ...metadata, body: '' };
+    });
+  }
+
+  async searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]> {
+    const needle = normalizeSearchText(text.trim());
+    const candidates = this.activeItems().filter(
+      (i) =>
+        i.id !== sourceId &&
+        !this.links.has(`${sourceId}\t${i.id}`) &&
+        (!needle || normalizeSearchText(`${i.title} ${i.host}`).includes(needle)),
+    );
+    return sortClipItems(
+      candidates.map((item) => ({ item })),
+      'saved-desc',
+    )
+      .slice(0, 10)
+      .map(({ item: { id, title, host, format } }) => ({ id, title, host, format }));
+  }
+
+  async queryItemsPage(query: ListQuery): Promise<ListPage> {
+    const sorted = this.matchingEntries(query);
+    const totalCount = sorted.length;
+    const offset = Math.max(0, query.offset ?? 0);
+    const limit = query.limit !== undefined ? Math.max(0, query.limit) : DEFAULT_LIST_PAGE_SIZE;
+    const items = limit === 0 ? [] : sorted.slice(offset, offset + limit);
+    return {
+      items,
+      totalCount,
+      offset,
+      limit,
+      hasMore: offset + items.length < totalCount,
+      completeness: 'final',
+    };
   }
 
   async getItem(id: string): Promise<ClipItem | null> {

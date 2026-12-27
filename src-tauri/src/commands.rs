@@ -6,11 +6,14 @@ use tauri::State;
 use tauri::ipc::{InvokeBody, Request};
 use webclip_core::model::{
     AppSettings, BackupResult, BundleChild, ClipItem, CollectionNode, ConflictResolution,
-    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinksData,
-    ListEntry, ListQuery, Marker, NavCounts,
+    ConflictResolutionResult, ExternalNoteChange, IngestClipInput, IngestClipResult, ItemLinkRef,
+    ItemLinksData, ListPage, ListQuery, Marker, NavCounts,
 };
 use webclip_core::patch::{PatchApplyReport, WebclipPatch};
 use webclip_core::workspace::LibraryWorkspace;
+
+const DEFAULT_IPC_PAGE_LIMIT: usize = 50;
+const MAX_IPC_PAGE_LIMIT: usize = 200;
 
 /// Managed Tauri state wrapping `LibraryWorkspace` (pure Rust domain core).
 /// Zero business logic lives here — every command delegates directly to `webclip_core`.
@@ -99,12 +102,100 @@ pub fn get_nav_counts(state: State<'_, WorkspaceState>) -> Result<NavCounts, Str
 }
 
 #[tauri::command]
-pub fn query_items(
+pub fn query_items_page(
+    state: State<'_, WorkspaceState>,
+    mut query: ListQuery,
+) -> Result<ListPage, String> {
+    // Hard IPC page cap: full-list transfers across the Tauri bridge are structurally disallowed (TD-07).
+    let bounded_limit = query
+        .limit
+        .unwrap_or(DEFAULT_IPC_PAGE_LIMIT)
+        .min(MAX_IPC_PAGE_LIMIT);
+    query.limit = Some(bounded_limit);
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.query_items_page(&query, &today_iso_date())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn query_item_ids(
+    state: State<'_, WorkspaceState>,
+    mut query: ListQuery,
+) -> Result<Vec<String>, String> {
+    query.limit = Some(
+        query
+            .limit
+            .unwrap_or(DEFAULT_IPC_PAGE_LIMIT)
+            .min(MAX_IPC_PAGE_LIMIT),
+    );
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.query_item_ids(&query, &today_iso_date())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn stream_item_ids(
+    state: State<'_, WorkspaceState>,
+    mut query: ListQuery,
+    channel: tauri::ipc::Channel<Vec<String>>,
+) -> Result<(), String> {
+    query.limit.get_or_insert(DEFAULT_IPC_PAGE_LIMIT);
+    let ids = {
+        let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+        ws.query_item_ids(&query, &today_iso_date())
+            .map_err(|e| e.to_string())?
+    };
+    send_id_batches(&ids, &channel)
+}
+
+fn send_id_batches(
+    ids: &[String],
+    channel: &tauri::ipc::Channel<Vec<String>>,
+) -> Result<(), String> {
+    for batch in ids.chunks(MAX_IPC_PAGE_LIMIT) {
+        channel.send(batch.to_vec()).map_err(|e| e.to_string())?;
+    }
+    // Ordered end marker: the invoke response may arrive before the last batch.
+    channel.send(Vec::new()).map_err(|e| e.to_string())
+}
+
+fn validate_batch(ids: &[String]) -> Result<(), String> {
+    if ids.len() > MAX_IPC_PAGE_LIMIT {
+        return Err("Selection batch exceeds IPC limit".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn find_item_positions_in_query(
     state: State<'_, WorkspaceState>,
     query: ListQuery,
-) -> Result<Vec<ListEntry>, String> {
+    ids: Vec<String>,
+) -> Result<Vec<Option<usize>>, String> {
+    validate_batch(&ids)?;
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
-    ws.query_items(&query, &today_iso_date())
+    ws.find_item_positions_in_query(&query, &today_iso_date(), &ids)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_items_by_ids(
+    state: State<'_, WorkspaceState>,
+    ids: Vec<String>,
+) -> Result<Vec<ClipItem>, String> {
+    validate_batch(&ids)?;
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.get_items_by_ids(&ids).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn search_link_candidates(
+    state: State<'_, WorkspaceState>,
+    source_id: String,
+    text: String,
+) -> Result<Vec<ItemLinkRef>, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    ws.search_link_candidates(&source_id, &text)
         .map_err(|e| e.to_string())
 }
 
@@ -567,11 +658,16 @@ mod tests {
     use tauri::ipc::{CallbackFn, InvokeBody};
     use tauri::test::get_ipc_response;
     use tauri::webview::InvokeRequest;
-    use webclip_core::model::{ClipFormat, DuplicatePolicy, IngestClipInput, IngestClipResult};
+    use webclip_core::catalog::write_catalog_jsonl_atomic;
+    use webclip_core::model::{
+        CatalogRecord, ClipFormat, DuplicatePolicy, IngestClipInput, IngestClipResult, ListPage,
+        ListQuery, QueryCompleteness, SortOption,
+    };
 
     use super::{
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
-        discard_ingest_asset, ingest_clip,
+        discard_ingest_asset, find_item_positions_in_query, get_items_by_ids, ingest_clip,
+        query_item_ids, query_items_page, search_link_candidates,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -676,6 +772,195 @@ mod tests {
             fs::read(root.join(&result.item.path).join("original.pdf")).expect("original pdf"),
             pdf_bytes
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn query_items_page_enforces_default_50_and_hard_200_ipc_cap() {
+        let root = unique_temp_root();
+        fs::create_dir_all(&root).expect("create temp root");
+        let records: Vec<CatalogRecord> = (0..220)
+            .map(|i| {
+                let day = 1 + (i % 28);
+                let id = format!("wc-202610{day:02}-{i:04}");
+                CatalogRecord {
+                    schema: 1,
+                    id: id.clone(),
+                    title: format!("IPC Page Item #{i:04}"),
+                    url: format!("https://ipc.example.dev/{i}"),
+                    host: "ipc.example.dev".into(),
+                    format: ClipFormat::Html,
+                    path: format!("clips/{id}/"),
+                    file_stem: id,
+                    saved_at: format!("2026-10-{day:02}T10:00:00Z"),
+                    updated_at: format!("2026-10-{day:02}T10:00:00Z"),
+                    size_bytes: 1024,
+                    excerpt: format!("excerpt {i}"),
+                    cover_url: None,
+                    cover_path: None,
+                    link_only: false,
+                    pages: None,
+                    duration_sec: None,
+                    dimensions: None,
+                    children: Vec::new(),
+                }
+            })
+            .collect();
+        write_catalog_jsonl_atomic(&root.join("catalog.jsonl"), &records).expect("write catalog");
+
+        let workspace = LibraryWorkspace::open(&root).expect("open workspace");
+        let state = WorkspaceState {
+            workspace: Mutex::new(workspace),
+        };
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                query_items_page,
+                query_item_ids,
+                find_item_positions_in_query,
+                get_items_by_ids,
+                search_link_candidates
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // 1. Omitted limit defaults to 50
+        let default_query = ListQuery {
+            nav: "all".into(),
+            search: String::new(),
+            sort: SortOption::SavedDesc,
+            limit: None,
+            offset: None,
+            ..Default::default()
+        };
+        let default_page: ListPage = get_ipc_response(
+            &webview,
+            ipc_request(
+                "query_items_page",
+                InvokeBody::Json(serde_json::json!({ "query": default_query })),
+            ),
+        )
+        .expect("default paged query")
+        .deserialize()
+        .expect("deserialize default page");
+        assert_eq!(default_page.total_count, 220);
+        assert_eq!(default_page.offset, 0);
+        assert_eq!(default_page.limit, 50);
+        assert_eq!(default_page.items.len(), 50);
+        assert!(default_page.has_more);
+        assert_eq!(default_page.completeness, QueryCompleteness::Final);
+        assert!(default_page.provisional_reason.is_none());
+
+        // 2. Oversized limit is hard-capped at 200
+        let oversized_query = ListQuery {
+            nav: "all".into(),
+            search: String::new(),
+            sort: SortOption::SavedDesc,
+            limit: Some(10_000),
+            offset: Some(0),
+            ..Default::default()
+        };
+        let capped_page: ListPage = get_ipc_response(
+            &webview,
+            ipc_request(
+                "query_items_page",
+                InvokeBody::Json(serde_json::json!({ "query": oversized_query })),
+            ),
+        )
+        .expect("capped paged query")
+        .deserialize()
+        .expect("deserialize capped page");
+        assert_eq!(capped_page.total_count, 220);
+        assert_eq!(capped_page.limit, 200);
+        assert_eq!(capped_page.items.len(), 200);
+        let invoke =
+            |cmd, args| get_ipc_response(&webview, ipc_request(cmd, InvokeBody::Json(args)));
+        let ids: Vec<String> = invoke(
+            "query_item_ids",
+            serde_json::json!({"query":oversized_query}),
+        )
+        .expect("ids")
+        .deserialize()
+        .expect("strings");
+        assert_eq!(
+            ids,
+            capped_page
+                .items
+                .iter()
+                .map(|entry| entry.item.id.clone())
+                .collect::<Vec<_>>()
+        );
+        let positions: Vec<Option<usize>> = invoke(
+            "find_item_positions_in_query",
+            serde_json::json!({"query":default_query,"ids":[ids[125],"absent"]}),
+        )
+        .expect("positions")
+        .deserialize()
+        .expect("indexes");
+        assert_eq!(positions, [Some(125), None]);
+        let items: Vec<webclip_core::model::ClipItem> = invoke(
+            "get_items_by_ids",
+            serde_json::json!({"ids":[ids[125],ids[2]]}),
+        )
+        .expect("items")
+        .deserialize()
+        .expect("metadata");
+        assert_eq!(items[0].id, ids[125]);
+        assert!(items.iter().all(|it| it.body.is_empty()));
+        assert!(invoke("get_items_by_ids", serde_json::json!({"ids":vec!["x";201]})).is_err());
+        let links: Vec<webclip_core::model::ItemLinkRef> = invoke(
+            "search_link_candidates",
+            serde_json::json!({"sourceId":ids[0],"text":items[0].title}),
+        )
+        .expect("links")
+        .deserialize()
+        .expect("link refs");
+        assert_eq!(links[0].id, ids[125]);
+        let batches = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = batches.clone();
+        let channel = tauri::ipc::Channel::new(move |message| {
+            sink.lock()
+                .expect("sink")
+                .push(message.deserialize::<Vec<String>>().expect("ids"));
+            Ok(())
+        });
+        let ordered: Vec<_> = (0..601).map(|i| format!("item-{i}")).collect();
+        super::send_id_batches(&ordered, &channel).expect("send");
+        let batches = batches.lock().expect("batches");
+        assert_eq!(
+            batches.iter().map(Vec::len).collect::<Vec<_>>(),
+            [200, 200, 200, 1, 0]
+        );
+        assert_eq!(batches.concat(), ordered);
+        assert!(capped_page.has_more);
+
+        // 3. Tail page sets has_more = false
+        let tail_query = ListQuery {
+            nav: "all".into(),
+            search: String::new(),
+            sort: SortOption::SavedDesc,
+            limit: Some(50),
+            offset: Some(200),
+            ..Default::default()
+        };
+        let tail_page: ListPage = get_ipc_response(
+            &webview,
+            ipc_request(
+                "query_items_page",
+                InvokeBody::Json(serde_json::json!({ "query": tail_query })),
+            ),
+        )
+        .expect("tail paged query")
+        .deserialize()
+        .expect("deserialize tail page");
+        assert_eq!(tail_page.total_count, 220);
+        assert_eq!(tail_page.offset, 200);
+        assert_eq!(tail_page.items.len(), 20);
+        assert!(!tail_page.has_more);
+
         let _ = fs::remove_dir_all(&root);
     }
 }

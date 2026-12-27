@@ -134,6 +134,23 @@ export interface ListQuery {
   readonly offset?: number;
 }
 
+export const DEFAULT_LIST_PAGE_SIZE = 50;
+export const MAX_LIST_PAGE_SIZE = 200;
+
+export type QueryCompleteness = 'final' | 'provisional';
+
+export type ProvisionalReason = 'index-rebuilding' | 'body-index-pending' | 'index-degraded';
+
+export interface ListPage {
+  readonly items: readonly ListEntry[];
+  readonly totalCount: number;
+  readonly offset: number;
+  readonly limit: number;
+  readonly hasMore: boolean;
+  readonly completeness: QueryCompleteness;
+  readonly provisionalReason?: ProvisionalReason;
+}
+
 export interface NavCounts {
   readonly all: number;
   readonly unread: number;

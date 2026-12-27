@@ -211,18 +211,20 @@ async function requireSingleHit(
   expectedId: string,
   name: string,
 ): Promise<void> {
-  const hits = await backend.queryItems(listQuery(search));
+  const page = await backend.queryItemsPage({ ...listQuery(search), offset: 0, limit: 50 });
+  const hits = page.items;
   record(
     report,
     name,
-    hits.length === 1 && hits[0]?.item.id === expectedId,
-    `search=${search} hits=${hits.map((h) => h.item.id).join(',') || 'none'}`,
+    page.totalCount === 1 && hits.length === 1 && hits[0]?.item.id === expectedId,
+    `search=${search} total=${page.totalCount} hits=${hits.map((h) => h.item.id).join(',') || 'none'}`,
   );
 }
 
 async function verifyPhase(backend: BackendPort, report: TauriAcceptanceReport): Promise<void> {
   const fixtures = createTauriAcceptanceFixtures();
-  const all = await backend.queryItems(listQuery(''));
+  const page = await backend.queryItemsPage({ ...listQuery(''), offset: 0, limit: 50 });
+  const all = page.items;
   const pdfRow = all.find((entry) => entry.item.title === fixtures.pdfTitle);
   const pngRow = all.find((entry) => entry.item.title === fixtures.pngTitle);
   record(
@@ -394,7 +396,8 @@ async function prepareUiAcceptanceFixtures(
   report: TauriAcceptanceReport,
 ): Promise<TauriAcceptanceFixtures> {
   const fixtures = createTauriAcceptanceFixtures();
-  const all = await backend.queryItems(listQuery(''));
+  const page = await backend.queryItemsPage({ ...listQuery(''), offset: 0, limit: 50 });
+  const all = page.items;
   const pdfRow = all.find((entry) => entry.item.title === fixtures.pdfTitle);
   const pngRow = all.find((entry) => entry.item.title === fixtures.pngTitle);
   record(

@@ -139,7 +139,7 @@ fn parse_saved_days(val: &str) -> Option<i64> {
 }
 
 /// Converts `YYYY-MM-DD` (or ISO-8601 timestamp prefix) to days since Unix epoch (Howard Hinnant algorithm).
-fn parse_iso_date_days(iso: &str) -> Option<i64> {
+pub(crate) fn parse_iso_date_days(iso: &str) -> Option<i64> {
     let prefix = iso.get(0..10)?;
     let mut parts = prefix.split('-');
     let y: i64 = parts.next()?.parse().ok()?;
@@ -152,6 +152,21 @@ fn parse_iso_date_days(iso: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     Some(era * 146_097 + doe - 719_468)
+}
+
+/// Inverse of `parse_iso_date_days`: converts days since Unix epoch to `YYYY-MM-DD`.
+pub(crate) fn days_to_iso_date(days: i64) -> String {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}")
 }
 
 /// Evaluates operators and free-text terms identically to TypeScript `matchClipItem`.
@@ -333,6 +348,91 @@ fn build_snippet(source: &str, match_byte_idx: usize) -> String {
     } else {
         slice
     }
+}
+
+/// Computes `(match_reason, match_snippet)` for an already-matched page item using the exact
+/// priority order of `06-search-contract.md` §2 (Title -> URL -> Quotes -> Note -> Body ->
+/// Tags -> Excerpt), invoking `load_note` / `load_body` lazily ONLY when higher-priority
+/// in-memory fields did not already match `first_term` (Slice 2C).
+pub(crate) fn compute_match_reason_and_snippet_lazy(
+    item: &ClipItem,
+    first_term_raw: &str,
+    item_markers: &[Marker],
+    load_note: impl FnOnce() -> String,
+    load_body: impl FnOnce() -> String,
+) -> (String, String) {
+    let first_term = normalize_search_text(first_term_raw);
+    if first_term.is_empty() {
+        return (String::new(), String::new());
+    }
+
+    let title_n = normalize_search_text(&item.title);
+    if title_n.contains(&first_term) {
+        return ("タイトル".into(), item.excerpt.clone());
+    }
+
+    let url_n = normalize_search_text(&format!("{} {}", item.host, item.url));
+    if url_n.contains(&first_term) {
+        return ("URL".into(), item.url.clone());
+    }
+
+    let quotes_joined = item_markers
+        .iter()
+        .map(|m| match &m.note {
+            Some(n) if !n.is_empty() => format!("{} {n}", m.quote),
+            _ => m.quote.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let quotes_n = normalize_search_text(&quotes_joined);
+    if quotes_n.contains(&first_term) {
+        let snippet = item_markers
+            .iter()
+            .find(|m| {
+                normalize_search_text(&m.quote).contains(&first_term)
+                    || normalize_search_text(m.note.as_deref().unwrap_or("")).contains(&first_term)
+            })
+            .map(|hit| {
+                if normalize_search_text(&hit.quote).contains(&first_term) {
+                    hit.quote.clone()
+                } else {
+                    hit.note.clone().unwrap_or_else(|| hit.quote.clone())
+                }
+            })
+            .unwrap_or_else(|| item.excerpt.clone());
+        return ("引用".into(), snippet);
+    }
+
+    let note_text = load_note();
+    if !note_text.is_empty() {
+        let note_nfkc: String = note_text.nfkc().collect();
+        let note_n = note_nfkc.to_lowercase();
+        if let Some(byte_idx) = note_n.find(&first_term) {
+            return ("メモ".into(), build_snippet(&note_nfkc, byte_idx));
+        }
+    }
+
+    let body_text = load_body();
+    if !body_text.is_empty() {
+        let body_nfkc: String = body_text.nfkc().collect();
+        let body_n = body_nfkc.to_lowercase();
+        if let Some(byte_idx) = body_n.find(&first_term) {
+            return ("本文".into(), build_snippet(&body_nfkc, byte_idx));
+        }
+    }
+
+    let tag_n = normalize_search_text(&item.tags.join(" "));
+    if tag_n.contains(&first_term) {
+        let snippet = item
+            .tags
+            .iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return ("タグ".into(), snippet);
+    }
+
+    ("抜粋".into(), item.excerpt.clone())
 }
 
 /// Natural numeric + case-insensitive comparator matching JS `localeCompare(..., 'ja', { numeric: true })`

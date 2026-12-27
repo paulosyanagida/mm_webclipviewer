@@ -5,6 +5,7 @@ import {
   type KeyboardEvent,
   type MouseEvent as ReactMouseEvent,
   type RefObject,
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -21,6 +22,8 @@ import {
   type MarkerColor,
   type NavFilter,
   type ParsedSearchQuery,
+  type ProvisionalReason,
+  type QueryCompleteness,
   type SortOption,
 } from '../core/types/clip';
 import {
@@ -62,11 +65,18 @@ const SORT_OPTIONS: readonly (readonly [SortOption, string])[] = [
   ['title-desc', 'タイトル Z→A'],
 ];
 
+const PROVISIONAL_REASON_LABELS: Readonly<Record<ProvisionalReason, string>> = {
+  'index-rebuilding': '検索索引を再構築しているため暫定結果を表示しています',
+  'body-index-pending': '本文索引を構築中のため暫定結果を表示しています',
+  'index-degraded': '一部の索引が未反映のため暫定結果を表示しています',
+};
+
 type OpenMenu = 'sort' | 'format' | 'tag' | 'color' | null;
 type BulkMenu = 'tag' | 'move' | null;
 
 type ListRowNode =
-  | { readonly kind: 'item'; readonly entry: ListEntry }
+  | { readonly kind: 'item'; readonly itemIndex: number; readonly entry: ListEntry }
+  | { readonly kind: 'placeholder'; readonly itemIndex: number }
   | {
       readonly kind: 'bundle_child';
       readonly parent: ClipItem;
@@ -74,6 +84,12 @@ type ListRowNode =
       readonly index: number;
       readonly total: number;
     };
+
+interface ExpandedBundleSlot {
+  readonly itemIndex: number;
+  readonly parent: ClipItem;
+  readonly children: readonly BundleChild[];
+}
 
 interface FlatCollection {
   readonly id: string;
@@ -98,13 +114,19 @@ function flattenCollections(
 export interface ListPaneProps {
   readonly nav: NavFilter;
   readonly totalActiveCount: number;
+  readonly totalCount: number;
+  readonly completeness?: QueryCompleteness;
+  readonly provisionalReason?: ProvisionalReason | null;
   readonly entries: readonly ListEntry[];
+  readonly entriesByIndex: ReadonlyMap<number, ListEntry>;
+  readonly revealRow: { readonly index: number } | null;
   readonly collections: readonly CollectionNode[];
   readonly selectedId: string | null;
   readonly expandedBundleIds: readonly string[];
   readonly bundleChildrenById: Readonly<Record<string, readonly BundleChild[]>>;
   readonly activeBundleChildId: string | null;
   readonly checkedIds: readonly string[];
+  readonly selectionBusy: boolean;
   readonly isLoading: boolean;
   readonly errorMessage: string | null;
   readonly searchInput: string;
@@ -131,6 +153,7 @@ export interface ListPaneProps {
   readonly onClearColors: () => void;
   readonly onSelectItem: (id: string) => void;
   readonly onSelectRelative: (delta: -1 | 1) => void;
+  readonly onEnsureRange: (startIndex: number, endIndex: number) => void;
   readonly onToggleBundleExpand: (bundleId: string) => void;
   readonly onSetBundleExpanded: (bundleId: string, open: boolean) => void;
   readonly onSelectBundleChild: (bundleId: string, childId: string) => void;
@@ -149,23 +172,30 @@ export interface ListPaneProps {
 }
 
 /**
- * Virtualized List / Card Pane (REQ-LIST-01..06, DS-10, DS-12):
+ * Virtualized List / Card Pane (REQ-LIST-01..06, DS-10, DS-12, TD-07):
  * - IME-protected search bar + removable operator chips & unknown warnings.
  * - 3MEMO monochrome icon toolbar in exact order: [sort][filter 形式][tag タグ][palette 色] + [list/card].
  * - 2-tier `.vw-bulk-header` when >=1 item is checked (REQ-LIST-05).
  * - Normalized bundle expand/collapse with pure 44px child rows & same-parent D&D reorder (REQ-LIST-04).
- * - `@tanstack/react-virtual` handles 30,000 items with <100 mounted DOM nodes.
+ * - `@tanstack/react-virtual` driven by `totalCount` + sparse page cache handles 30,000 items
+ *   with <100 mounted DOM nodes and zero full-list IPC transfer.
  */
 export function ListPane({
   nav,
   totalActiveCount,
+  totalCount,
+  completeness = 'final',
+  provisionalReason = null,
   entries,
+  entriesByIndex,
+  revealRow,
   collections,
   selectedId,
   expandedBundleIds,
   bundleChildrenById,
   activeBundleChildId,
   checkedIds,
+  selectionBusy,
   isLoading,
   errorMessage,
   searchInput,
@@ -192,6 +222,7 @@ export function ListPane({
   onClearColors,
   onSelectItem,
   onSelectRelative,
+  onEnsureRange,
   onToggleBundleExpand,
   onSetBundleExpanded,
   onSelectBundleChild,
@@ -260,28 +291,74 @@ export function ListPane({
   const expandedSet = useMemo(() => new Set(expandedBundleIds), [expandedBundleIds]);
   const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
 
-  const flatRows = useMemo<readonly ListRowNode[]>(() => {
-    const out: ListRowNode[] = [];
-    for (const entry of entries) {
-      out.push({ kind: 'item', entry });
+  const expandedBundles = useMemo<readonly ExpandedBundleSlot[]>(() => {
+    if (expandedSet.size === 0 || viewMode === 'card') return [];
+    const slots: ExpandedBundleSlot[] = [];
+    for (const [itemIndex, entry] of entriesByIndex) {
       if (entry.item.format === 'bundle' && expandedSet.has(entry.item.id)) {
         const children = bundleChildrenById[entry.item.id] ?? [];
-        for (let idx = 0; idx < children.length; idx += 1) {
-          const child = children[idx];
-          if (child) {
-            out.push({
-              kind: 'bundle_child',
-              parent: entry.item,
-              child,
-              index: idx,
-              total: children.length,
-            });
-          }
+        if (children.length > 0) {
+          slots.push({ itemIndex, parent: entry.item, children });
         }
       }
     }
-    return out;
-  }, [bundleChildrenById, entries, expandedSet]);
+    slots.sort((a, b) => a.itemIndex - b.itemIndex);
+    return slots;
+  }, [bundleChildrenById, entriesByIndex, expandedSet, viewMode]);
+
+  const extraBundleRows = useMemo(
+    () => expandedBundles.reduce((sum, slot) => sum + slot.children.length, 0),
+    [expandedBundles],
+  );
+
+  const resolveListRow = useCallback(
+    (virtualIndex: number): ListRowNode => {
+      let cursor = virtualIndex;
+      for (const slot of expandedBundles) {
+        if (cursor <= slot.itemIndex) {
+          break;
+        }
+        if (cursor <= slot.itemIndex + slot.children.length) {
+          const childIdx = cursor - slot.itemIndex - 1;
+          const child = slot.children[childIdx];
+          if (child) {
+            return {
+              kind: 'bundle_child',
+              parent: slot.parent,
+              child,
+              index: childIdx,
+              total: slot.children.length,
+            };
+          }
+        }
+        cursor -= slot.children.length;
+      }
+      const entry = entriesByIndex.get(cursor);
+      return entry
+        ? { kind: 'item', itemIndex: cursor, entry }
+        : { kind: 'placeholder', itemIndex: cursor };
+    },
+    [entriesByIndex, expandedBundles],
+  );
+
+  const virtualIndexToItemIndex = useCallback(
+    (vIdx: number): number => {
+      if (totalCount <= 0) return 0;
+      if (viewMode === 'card') {
+        return Math.min(totalCount - 1, Math.max(0, vIdx * 2));
+      }
+      let cursor = vIdx;
+      for (const slot of expandedBundles) {
+        if (cursor <= slot.itemIndex) break;
+        if (cursor <= slot.itemIndex + slot.children.length) {
+          return slot.itemIndex;
+        }
+        cursor -= slot.children.length;
+      }
+      return Math.min(totalCount - 1, Math.max(0, cursor));
+    },
+    [expandedBundles, totalCount, viewMode],
+  );
 
   const hasActiveFilter =
     searchInput.trim().length > 0 ||
@@ -291,14 +368,22 @@ export function ListPane({
     nav !== 'all';
 
   const cardCols = viewMode === 'card' ? 2 : 1;
-  const virtualCount = viewMode === 'card' ? Math.ceil(entries.length / cardCols) : flatRows.length;
+  const virtualCount =
+    viewMode === 'card' ? Math.ceil(totalCount / cardCols) : totalCount + extraBundleRows;
 
   const virtualizer = useVirtualizer({
     count: virtualCount,
     getScrollElement: () => scrollParentRef.current,
     estimateSize: (index) => {
       if (viewMode === 'card') return 168;
-      return flatRows[index]?.kind === 'bundle_child' ? 40 : 76;
+      return resolveListRow(index).kind === 'bundle_child' ? 40 : 76;
+    },
+    measureElement: (el, _entry, instance) => {
+      const h = el.getBoundingClientRect().height;
+      if (h > 0) return h;
+      const idxAttr = el.getAttribute('data-index');
+      const idx = idxAttr !== null ? Number(idxAttr) : 0;
+      return instance.options.estimateSize(Number.isFinite(idx) ? idx : 0);
     },
     overscan: 6,
     initialRect: { width: 360, height: 720 },
@@ -323,8 +408,47 @@ export function ListPane({
 
   const virtualItems = virtualizer.getVirtualItems();
 
+  const firstVisibleItemIdx =
+    virtualItems.length > 0 && virtualItems[0]
+      ? virtualIndexToItemIndex(virtualItems[0].index)
+      : -1;
+  const lastVisibleItemIdx = (() => {
+    const lastVItem = virtualItems[virtualItems.length - 1];
+    if (!lastVItem || totalCount <= 0) return -1;
+    if (viewMode === 'card') {
+      return Math.min(totalCount - 1, (lastVItem.index + 1) * cardCols - 1);
+    }
+    return virtualIndexToItemIndex(lastVItem.index);
+  })();
+
+  useEffect(() => {
+    if (
+      entriesByIndex.size > 0 &&
+      firstVisibleItemIdx >= 0 &&
+      lastVisibleItemIdx >= firstVisibleItemIdx
+    ) {
+      onEnsureRange(firstVisibleItemIdx, lastVisibleItemIdx);
+    }
+  }, [firstVisibleItemIdx, lastVisibleItemIdx, onEnsureRange, entriesByIndex]);
+
+  const lastReveal = useRef<typeof revealRow>(null);
+  useEffect(() => {
+    if (!revealRow || lastReveal.current === revealRow) return;
+    lastReveal.current = revealRow;
+    const index =
+      viewMode === 'card'
+        ? Math.floor(revealRow.index / cardCols)
+        : expandedBundles.reduce(
+            (idx, slot) => (slot.itemIndex < revealRow.index ? idx + slot.children.length : idx),
+            revealRow.index,
+          );
+    virtualizer.scrollToIndex(index, { align: 'auto' });
+  }, [revealRow, viewMode, cardCols, expandedBundles, virtualizer]);
+
   const eligibleForBundleCount = useMemo(
-    () => entries.filter((e) => checkedSet.has(e.item.id) && e.item.format !== 'bundle').length,
+    () =>
+      checkedSet.size -
+      entries.filter((e) => checkedSet.has(e.item.id) && e.item.format === 'bundle').length,
     [checkedSet, entries],
   );
 
@@ -621,7 +745,7 @@ export function ListPane({
     );
   };
 
-  const allChecked = entries.length > 0 && checkedIds.length === entries.length;
+  const allChecked = totalCount > 0 && checkedIds.length === totalCount;
 
   return (
     <section
@@ -700,9 +824,29 @@ export function ListPane({
 
       {/* 3MEMO toolbar: exact cluster order [sort][filter 形式][tag タグ][palette 色] + [list/card] */}
       <div className="vw-list-meta" ref={toolbarRef}>
-        <output className="vw-count" aria-label="件数">
-          {entries.length}
-        </output>
+        <div className="vw-count-group">
+          <output className="vw-count" aria-label="件数">
+            {totalCount}
+          </output>
+          {completeness === 'provisional' && (
+            <span
+              className="vw-provisional-badge"
+              role="status"
+              aria-label={
+                provisionalReason
+                  ? PROVISIONAL_REASON_LABELS[provisionalReason]
+                  : '暫定結果を表示しています'
+              }
+              title={
+                provisionalReason
+                  ? PROVISIONAL_REASON_LABELS[provisionalReason]
+                  : '暫定結果を表示しています'
+              }
+            >
+              暫定
+            </span>
+          )}
+        </div>
 
         <div className="vw-filter-cluster" role="toolbar" aria-label="並び替えと絞り込み">
           <div className="vw-menu-anchor">
@@ -913,6 +1057,7 @@ export function ListPane({
             <input
               type="checkbox"
               checked={allChecked}
+              disabled={selectionBusy}
               aria-label="表示中をすべて選択"
               className={`vw-cb${allChecked ? ' is-checked' : ''}`}
               onChange={onSelectAllChecked}
@@ -930,7 +1075,13 @@ export function ListPane({
             </button>
           </div>
 
-          <div className="vw-bulk-actions" role="toolbar" aria-label="一括操作ボタン">
+          <div
+            className="vw-bulk-actions"
+            role="toolbar"
+            aria-label="一括操作ボタン"
+            inert={selectionBusy}
+            aria-busy={selectionBusy}
+          >
             {nav === 'trash' ? (
               <>
                 <button
@@ -1092,9 +1243,15 @@ export function ListPane({
               </div>
             ))}
           </div>
-        ) : entries.length === 0 ? (
+        ) : totalCount === 0 ? (
           <div className="vw-empty">
-            {totalActiveCount === 0 && nav === 'all' && !hasActiveFilter ? (
+            {completeness === 'provisional' ? (
+              <p>
+                {provisionalReason
+                  ? PROVISIONAL_REASON_LABELS[provisionalReason]
+                  : '検索結果を準備中です（暫定）'}
+              </p>
+            ) : totalActiveCount === 0 && nav === 'all' && !hasActiveFilter ? (
               <p>保存されたクリップがありません</p>
             ) : nav === 'trash' ? (
               <p>ゴミ箱は空です</p>
@@ -1114,7 +1271,9 @@ export function ListPane({
             {virtualItems.map((vItem) => {
               if (viewMode === 'card') {
                 const startIdx = vItem.index * cardCols;
-                const slice = entries.slice(startIdx, startIdx + cardCols);
+                const endIdx = Math.min(totalCount, startIdx + cardCols);
+                const slots: number[] = [];
+                for (let idx = startIdx; idx < endIdx; idx += 1) slots.push(idx);
                 return (
                   <div
                     key={vItem.key}
@@ -1123,12 +1282,27 @@ export function ListPane({
                     className="vw-virtual-card-row"
                     style={{ transform: `translateY(${vItem.start}px)` }}
                   >
-                    {slice.map(renderEntryCard)}
+                    {slots.map((idx) => {
+                      const entry = entriesByIndex.get(idx);
+                      return entry ? (
+                        renderEntryCard(entry)
+                      ) : (
+                        <div
+                          key={`placeholder-${idx}`}
+                          className="vw-row vw-row-placeholder is-card"
+                          aria-hidden="true"
+                        >
+                          <div className="vw-row-body">
+                            <div className="vw-skeleton-line is-title" />
+                            <div className="vw-skeleton-line is-meta" />
+                          </div>
+                        </div>
+                      );
+                    })}
                   </div>
                 );
               }
-              const rowNode = flatRows[vItem.index];
-              if (!rowNode) return null;
+              const rowNode = resolveListRow(vItem.index);
               return (
                 <div
                   key={vItem.key}
@@ -1137,14 +1311,27 @@ export function ListPane({
                   className="vw-virtual-row"
                   style={{ transform: `translateY(${vItem.start}px)` }}
                 >
-                  {rowNode.kind === 'item'
-                    ? renderEntryCard(rowNode.entry)
-                    : renderBundleChildRow(
-                        rowNode.parent,
-                        rowNode.child,
-                        rowNode.index,
-                        rowNode.total,
-                      )}
+                  {rowNode.kind === 'item' ? (
+                    renderEntryCard(rowNode.entry)
+                  ) : rowNode.kind === 'placeholder' ? (
+                    <div
+                      key={`placeholder-${rowNode.itemIndex}`}
+                      className="vw-row vw-row-placeholder"
+                      aria-hidden="true"
+                    >
+                      <div className="vw-row-body">
+                        <div className="vw-skeleton-line is-title" />
+                        <div className="vw-skeleton-line is-meta" />
+                      </div>
+                    </div>
+                  ) : (
+                    renderBundleChildRow(
+                      rowNode.parent,
+                      rowNode.child,
+                      rowNode.index,
+                      rowNode.total,
+                    )
+                  )}
                 </div>
               );
             })}

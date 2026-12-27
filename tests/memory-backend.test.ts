@@ -37,16 +37,19 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     expect(counts.colors.blue).toBe(1);
     expect(counts.colors.orange).toBe(0);
 
-    const noted = await backend.queryItems({ nav: 'noted', search: '', sort: 'saved-desc' });
-    expect(noted).toHaveLength(2);
+    const noted = await backend.queryItemsPage({ nav: 'noted', search: '', sort: 'saved-desc' });
+    expect(noted.totalCount).toBe(2);
+    expect(noted.items).toHaveLength(2);
+    expect(noted.completeness).toBe('final');
 
-    const yellow = await backend.queryItems({
+    const yellow = await backend.queryItemsPage({
       nav: 'color-yellow',
       search: '',
       sort: 'saved-desc',
     });
-    expect(yellow).toHaveLength(1);
-    expect(yellow[0]?.item.id).toBe('wc-20261031-0142');
+    expect(yellow.totalCount).toBe(1);
+    expect(yellow.items).toHaveLength(1);
+    expect(yellow.items[0]?.item.id).toBe('wc-20261031-0142');
   });
 
   it('persists note edits and updates noted count dynamically (REQ-INSP-04)', async () => {
