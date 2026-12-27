@@ -779,8 +779,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
           if (revealId && revealIndex !== null) return revealId;
           if (
             prev &&
-            ((options.preserveSelection && prev !== revealId) ||
-              loadedEntries.some((r) => r.item.id === prev))
+            (options.preserveSelection || loadedEntries.some((r) => r.item.id === prev))
           ) {
             return prev;
           }
@@ -1974,9 +1973,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
         );
         const verb = result.status === 'created' ? '取り込みました' : '本文を更新しました';
         const warn = result.warning ? `（${result.warning}）` : '';
+        await reloadSelectedDetail(result.item.id);
         if (visibleInCurrentList) {
           setIngestNotice(null);
-          await reloadSelectedDetail(result.item.id);
           setStatusAnnouncement(`${result.item.title} を${verb}${warn}`);
         } else {
           setIngestNotice({

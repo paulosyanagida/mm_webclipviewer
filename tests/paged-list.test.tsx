@@ -241,6 +241,26 @@ describe('REQ-LIST-05: selection across sparse pages', () => {
     await act(() => result.current.actions.undo());
     expect((await base.getItem(first))?.tags).toEqual(['tag-9']);
   });
+  it('keeps the current article open when its new body stops matching (REQ-INGEST-02)', async () => {
+    const { result } = await setup();
+    const item = buildSnapshot(120).items[119];
+    if (!item) throw new Error('Missing fixture');
+    act(() => result.current.actions.commitSearch('Body text'));
+    await waitFor(() => expect(result.current.state.entries[0]?.matchReason).toBeTruthy());
+    expect(result.current.state.selectedId).toBe(item.id);
+    await act(async () => {
+      await result.current.actions.ingestClip({
+        url: item.url,
+        title: item.title,
+        format: 'html',
+        body: 'replaced',
+        duplicatePolicy: 'update',
+      });
+    });
+    expect(result.current.state.ingestNotice?.itemId).toBe(item.id);
+    expect(result.current.state.selectedId).toBe(item.id);
+    expect(result.current.state.selectedItem?.body).toBe('replaced');
+  });
   it('waits for the target page before selecting a filtered-out import from its notice', async () => {
     const { result } = await setup();
     act(() => {
