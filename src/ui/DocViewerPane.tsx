@@ -1,4 +1,4 @@
-import { Fragment, type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, type KeyboardEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   parseDocumentBlocks,
   parseInlineMarkdown,
@@ -224,7 +224,7 @@ function renderBlock(
  * Full-canvas Document Viewer supporting HTML/MD/Split isolation, Image zoom, Video link stage,
  * live 12-color `<mark>` highlighting, and selection-to-marker popover (REQ-DOC-01..03c).
  */
-export function DocViewerPane({
+function DocViewerPaneImpl({
   item,
   markers,
   hasNote,
@@ -1005,3 +1005,5 @@ export function DocViewerPane({
     </section>
   );
 }
+
+export const DocViewerPane = memo(DocViewerPaneImpl);

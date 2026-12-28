@@ -1,9 +1,52 @@
 import type { ClipItem, Marker, MatchReason, ParsedSearchQuery, SortOption } from '../types/clip';
 
 const VALID_FLAGS = new Set(['unread', 'fav', 'local', 'link']);
+const JA_NUMERIC_COLLATOR = new Intl.Collator('ja', { numeric: true });
 
 export function normalizeSearchText(input: string): string {
-  return input.normalize('NFKC').toLowerCase();
+  // NFKC is the identity map on pure ASCII (0x00..=0x7F); bypassing ICU normalize avoids
+  // hundreds of thousands of redundant Unicode normalization calls on 30k-item queries.
+  for (let i = 0; i < input.length; i += 1) {
+    if (input.charCodeAt(i) >= 128) {
+      return input.normalize('NFKC').toLowerCase();
+    }
+  }
+  return input.toLowerCase();
+}
+
+export interface NormalizedClipSearchFields {
+  readonly titleN: string;
+  readonly urlN: string;
+  readonly quotesN: string;
+  readonly noteNfkc: string;
+  readonly noteN: string;
+  readonly bodyNfkc: string;
+  readonly bodyN: string;
+  readonly tagN: string;
+  readonly excerptN: string;
+  readonly full: string;
+}
+
+export function buildNormalizedSearchFields(
+  item: ClipItem,
+  itemMarkers: readonly Marker[],
+  noteText: string,
+): NormalizedClipSearchFields {
+  const titleN = normalizeSearchText(item.title);
+  const urlN = normalizeSearchText(`${item.host} ${item.url}`);
+  const quotesJoined =
+    itemMarkers.length === 0
+      ? ''
+      : itemMarkers.map((m) => (m.note ? `${m.quote} ${m.note}` : m.quote)).join(' ');
+  const quotesN = quotesJoined ? normalizeSearchText(quotesJoined) : '';
+  const noteNfkc = noteText ? noteText.normalize('NFKC') : '';
+  const noteN = noteNfkc ? noteNfkc.toLowerCase() : '';
+  const bodyNfkc = item.body ? item.body.normalize('NFKC') : '';
+  const bodyN = bodyNfkc ? bodyNfkc.toLowerCase() : '';
+  const tagN = item.tags.length > 0 ? normalizeSearchText(item.tags.join(' ')) : '';
+  const excerptN = item.excerpt ? normalizeSearchText(item.excerpt) : '';
+  const full = `${titleN} ${urlN} ${quotesN} ${noteN} ${bodyN} ${tagN} ${excerptN}`;
+  return { titleN, urlN, quotesN, noteNfkc, noteN, bodyNfkc, bodyN, tagN, excerptN, full };
 }
 
 /**
@@ -100,6 +143,8 @@ export function matchClipItem(
   itemMarkers: readonly Marker[],
   noteText: string,
   referenceDate: Date = new Date('2026-11-03T00:00:00Z'),
+  precomputed?: NormalizedClipSearchFields,
+  normalizedTerms?: readonly string[],
 ): MatchOutcome {
   if (parsed.types.length > 0 && !parsed.types.includes(item.format)) {
     return { ok: false, reason: '', snippet: '' };
@@ -142,30 +187,20 @@ export function matchClipItem(
 
   // Match priority order from 06-search-contract.md §2:
   // Title -> URL -> Quotes (+ quote notes) -> Note -> Body -> Tags -> Excerpt
-  const titleN = normalizeSearchText(item.title);
-  const urlN = normalizeSearchText(`${item.host} ${item.url}`);
-  const quotesJoined = itemMarkers
-    .map((m) => (m.note ? `${m.quote} ${m.note}` : m.quote))
-    .join(' ');
-  const quotesN = normalizeSearchText(quotesJoined);
-  const noteNfkc = noteText.normalize('NFKC');
-  const noteN = noteNfkc.toLowerCase();
-  const bodyNfkc = item.body.normalize('NFKC');
-  const bodyN = bodyNfkc.toLowerCase();
-  const tagN = normalizeSearchText(item.tags.join(' '));
-  const excerptN = normalizeSearchText(item.excerpt);
-  const full = `${titleN} ${urlN} ${quotesN} ${noteN} ${bodyN} ${tagN} ${excerptN}`;
+  const fields = precomputed ?? buildNormalizedSearchFields(item, itemMarkers, noteText);
+  const terms = normalizedTerms ?? parsed.text.map((t) => normalizeSearchText(t));
 
-  for (const term of parsed.text) {
-    if (!full.includes(normalizeSearchText(term))) {
+  for (const term of terms) {
+    if (!fields.full.includes(term)) {
       return { ok: false, reason: '', snippet: '' };
     }
   }
 
-  const firstTerm = normalizeSearchText(parsed.text[0] ?? '');
-  if (titleN.includes(firstTerm)) return { ok: true, reason: 'タイトル', snippet: item.excerpt };
-  if (urlN.includes(firstTerm)) return { ok: true, reason: 'URL', snippet: item.url };
-  if (quotesN.includes(firstTerm)) {
+  const firstTerm = terms[0] ?? '';
+  if (fields.titleN.includes(firstTerm))
+    return { ok: true, reason: 'タイトル', snippet: item.excerpt };
+  if (fields.urlN.includes(firstTerm)) return { ok: true, reason: 'URL', snippet: item.url };
+  if (fields.quotesN.includes(firstTerm)) {
     const hit = itemMarkers.find(
       (m) =>
         normalizeSearchText(m.quote).includes(firstTerm) ||
@@ -178,13 +213,21 @@ export function matchClipItem(
       : item.excerpt;
     return { ok: true, reason: '引用', snippet };
   }
-  if (noteN.includes(firstTerm)) {
-    return { ok: true, reason: 'メモ', snippet: buildSnippet(noteNfkc, noteN.indexOf(firstTerm)) };
+  if (fields.noteN.includes(firstTerm)) {
+    return {
+      ok: true,
+      reason: 'メモ',
+      snippet: buildSnippet(fields.noteNfkc, fields.noteN.indexOf(firstTerm)),
+    };
   }
-  if (bodyN.includes(firstTerm)) {
-    return { ok: true, reason: '本文', snippet: buildSnippet(bodyNfkc, bodyN.indexOf(firstTerm)) };
+  if (fields.bodyN.includes(firstTerm)) {
+    return {
+      ok: true,
+      reason: '本文',
+      snippet: buildSnippet(fields.bodyNfkc, fields.bodyN.indexOf(firstTerm)),
+    };
   }
-  if (tagN.includes(firstTerm)) {
+  if (fields.tagN.includes(firstTerm)) {
     return { ok: true, reason: 'タグ', snippet: item.tags.map((t) => `#${t}`).join(' ') };
   }
   return { ok: true, reason: '抜粋', snippet: item.excerpt };
@@ -210,13 +253,9 @@ export function sortClipItems<T extends { readonly item: ClipItem }>(
   if (sort === 'saved-asc') {
     copy.sort((a, b) => compareCodePoints(a.item.saved, b.item.saved) || tieBreak(a, b));
   } else if (sort === 'title-asc') {
-    copy.sort(
-      (a, b) => a.item.title.localeCompare(b.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
-    );
+    copy.sort((a, b) => JA_NUMERIC_COLLATOR.compare(a.item.title, b.item.title) || tieBreak(a, b));
   } else if (sort === 'title-desc') {
-    copy.sort(
-      (a, b) => b.item.title.localeCompare(a.item.title, 'ja', { numeric: true }) || tieBreak(a, b),
-    );
+    copy.sort((a, b) => JA_NUMERIC_COLLATOR.compare(b.item.title, a.item.title) || tieBreak(a, b));
   } else {
     copy.sort((a, b) => compareCodePoints(b.item.saved, a.item.saved) || tieBreak(a, b));
   }

@@ -519,6 +519,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const requestSeqRef = useRef(0);
   const activeListSeqRef = useRef(0);
   const lastQueryKeyRef = useRef('');
+  const hasLoadedMetaRef = useRef(false);
   const loadedPagesRef = useRef<Set<number>>(new Set());
   const inFlightPagesRef = useRef<Map<number, Promise<readonly ListEntry[]>>>(new Map());
   const entriesByIndexRef = useRef<ReadonlyMap<number, ListEntry>>(new Map());
@@ -568,6 +569,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   // Load persisted AppSettings when backend initializes
   useEffect(() => {
+    hasLoadedMetaRef.current = false;
     if (!backend) return;
     let active = true;
     void backend
@@ -664,7 +666,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const refreshQuery = useCallback(
     async (
-      options: { preserveSelection?: boolean; revealId?: string } = {},
+      options: { preserveSelection?: boolean; revealId?: string; refreshMeta?: boolean } = {},
     ): Promise<
       { readonly page: ListPage; readonly loadedEntries: readonly ListEntry[] } | undefined
     > => {
@@ -716,15 +718,34 @@ export function useViewerController(injectedBackend?: BackendPort): {
         if (requestSeqRef.current === seq) setIsLoading(true);
       }, LOADING_SKELETON_DELAY_MS);
 
+      const shouldFetchMeta = options.refreshMeta ?? !hasLoadedMetaRef.current;
+
       try {
-        const [cols, tags, counts, ...pages] = await Promise.all([
-          backend.listCollections(),
-          backend.listKnownTags(),
-          backend.getNavCounts(),
-          ...pagesToFetch.map((p) =>
-            backend.queryItemsPage(buildListQuery(p * DEFAULT_LIST_PAGE_SIZE)),
-          ),
-        ]);
+        let cols: readonly CollectionNode[] | null = null;
+        let tags: readonly string[] | null = null;
+        let counts: NavCounts | null = null;
+        let pages: ListPage[];
+
+        if (shouldFetchMeta) {
+          const [loadedCols, loadedTags, loadedCounts, ...loadedPages] = await Promise.all([
+            backend.listCollections(),
+            backend.listKnownTags(),
+            backend.getNavCounts(),
+            ...pagesToFetch.map((p) =>
+              backend.queryItemsPage(buildListQuery(p * DEFAULT_LIST_PAGE_SIZE)),
+            ),
+          ]);
+          cols = loadedCols;
+          tags = loadedTags;
+          counts = loadedCounts;
+          pages = loadedPages;
+        } else {
+          pages = await Promise.all(
+            pagesToFetch.map((p) =>
+              backend.queryItemsPage(buildListQuery(p * DEFAULT_LIST_PAGE_SIZE)),
+            ),
+          );
+        }
         if (requestSeqRef.current !== seq) return undefined;
 
         const firstPage = pages[0];
@@ -793,9 +814,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
           .map(([, entry]) => entry);
 
         setIsLoading(false);
-        setCollections(cols);
-        setKnownTags(tags);
-        setNavCounts(counts);
+        if (cols !== null && tags !== null && counts !== null) {
+          hasLoadedMetaRef.current = true;
+          setCollections(cols);
+          setKnownTags(tags);
+          setNavCounts(counts);
+        }
         setTotalCount(firstPage.totalCount);
         setQueryCompleteness(firstPage.completeness);
         setProvisionalReason(firstPage.provisionalReason ?? null);
@@ -932,10 +956,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const currentRefresh = useRef(refreshQuery);
   useEffect(() => {
     currentRefresh.current = refreshQuery;
-    void refreshQuery();
+    void refreshQuery({ refreshMeta: !hasLoadedMetaRef.current });
   }, [refreshQuery]);
   const refreshList = useCallback<typeof refreshQuery>(
-    (options) => currentRefresh.current(options),
+    (options) => currentRefresh.current({ refreshMeta: true, ...options }),
     [],
   );
 
@@ -2026,14 +2050,20 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setFocusTagInputSeq((prev) => prev + 1);
   }, []);
 
+  const findLoadedItemById = useCallback((itemId: string): ClipItem | undefined => {
+    for (const entry of entriesByIndexRef.current.values()) {
+      if (entry.item.id === itemId) return entry.item;
+    }
+    return undefined;
+  }, []);
+
   const addItemTag = useCallback(
     async (itemId: string, tag: string) => {
       if (!backend) return;
       const cleaned = tag.trim().replace(/^#/, '');
       if (!cleaned) return;
       const current =
-        entries.find((e) => e.item.id === itemId)?.item ??
-        (selectedItem?.id === itemId ? selectedItem : undefined);
+        findLoadedItemById(itemId) ?? (selectedItem?.id === itemId ? selectedItem : undefined);
       if (current?.tags.includes(cleaned)) return;
 
       await backend.addTagToItems([itemId], cleaned);
@@ -2047,7 +2077,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`タグ #${cleaned} を追加しました`);
     },
-    [backend, entries, pushUndo, refreshList, selectedItem],
+    [backend, findLoadedItemById, pushUndo, refreshList, selectedItem],
   );
 
   const removeItemTag = useCallback(
@@ -2074,8 +2104,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     async (itemId: string, collectionNameOrId: string) => {
       if (!backend) return;
       const current =
-        entries.find((e) => e.item.id === itemId)?.item ??
-        (selectedItem?.id === itemId ? selectedItem : undefined);
+        findLoadedItemById(itemId) ?? (selectedItem?.id === itemId ? selectedItem : undefined);
       const prevCol = current?.collection;
       if (!prevCol || prevCol === collectionNameOrId) return;
 
@@ -2090,7 +2119,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement(`コレクションを ${collectionNameOrId} に変更しました`);
     },
-    [backend, entries, pushUndo, refreshList, selectedItem],
+    [backend, findLoadedItemById, pushUndo, refreshList, selectedItem],
   );
 
   const updateItemUrl = useCallback(
@@ -2098,8 +2127,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (!backend) return;
       const trimmed = nextUrl.trim();
       const current =
-        entries.find((e) => e.item.id === itemId)?.item ??
-        (selectedItem?.id === itemId ? selectedItem : undefined);
+        findLoadedItemById(itemId) ?? (selectedItem?.id === itemId ? selectedItem : undefined);
       const prevUrl = current?.url ?? '';
       if (!trimmed || trimmed === prevUrl) return;
 
@@ -2114,7 +2142,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await refreshList();
       setStatusAnnouncement('URL を更新しました');
     },
-    [backend, entries, pushUndo, refreshList, selectedItem],
+    [backend, findLoadedItemById, pushUndo, refreshList, selectedItem],
   );
 
   const addItemLink = useCallback(
@@ -2345,69 +2373,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const capabilities = useMemo(() => backend?.capabilities() ?? null, [backend]);
 
-  return {
-    state: {
-      ready: backend !== null && navCounts !== null,
-      isLoading,
-      errorMessage,
-      detailErrorMessage,
-      operationError,
-      capabilities,
-      theme,
-      settings,
-      leftStage,
-      navDrawerOpen,
-      mobilePane,
-      paneWidths,
-      nav,
-      searchInput,
-      committedSearch,
-      parsedSearch,
-      sort,
-      viewMode,
-      docViewMode,
-      inspectorTab,
-      focusTagInputSeq,
-      imageZoom,
-      filterFormats,
-      filterTags,
-      filterColors,
-      paletteOpen,
-      settingsOpen,
-      importDialogOpen,
-      collections,
-      knownTags,
-      navCounts,
-      entries,
-      entriesByIndex,
-      revealRow,
-      totalCount,
-      queryCompleteness,
-      provisionalReason,
-      indexRebuildStatus,
-      selectedId,
-      selectedItem,
-      ingestNotice,
-      selectedMarkers,
-      selectedNote,
-      selectedNoteBaseHash,
-      externalNoteConflict,
-      selectedLinks,
-      selectedOriginalHtml,
-      focusedMarkerId,
-      expandedBundleIds,
-      bundleChildrenById,
-      activeBundleChildId: activeBundleChild?.childId ?? null,
-      checkedIds,
-      selectionBusy,
-      purgeDialogItems,
-      patchDialogOpen,
-      lastPatchReport,
-      lastBackup,
-      undoCount,
-      statusAnnouncement,
-    },
-    actions: {
+  const actions = useMemo<ViewerActions>(
+    () => ({
       cycleLeftStage,
       setLeftStage,
       setNavDrawerOpen,
@@ -2532,6 +2499,156 @@ export function useViewerController(injectedBackend?: BackendPort): {
       dismissOperationError,
       retry,
       retryDetail,
+    }),
+    [
+      addItemLink,
+      addItemTag,
+      adjustImageZoom,
+      announce,
+      bulkAddTag,
+      bulkCreateBundle,
+      bulkMoveCollection,
+      bulkToggleRead,
+      cancelPurge,
+      checkDuplicateClip,
+      checkExternalNoteChange,
+      clearAllFilters,
+      clearCache,
+      clearChecked,
+      clearColorFilters,
+      clearFormatFilters,
+      clearSearch,
+      clearTagFilters,
+      clearUndoHistory,
+      commitSearch,
+      confirmPurgeItems,
+      createCollection,
+      createMarker,
+      cycleLeftStage,
+      deleteAllMarkers,
+      deleteMarker,
+      discardClipAsset,
+      dismissExternalConflict,
+      dismissIngestNotice,
+      dismissOperationError,
+      ensureRangeLoaded,
+      exportBackup,
+      exportPatch,
+      focusMarker,
+      importPatchJson,
+      ingestClip,
+      moveItemCollection,
+      openExternalEditor,
+      openInfoTagFocus,
+      openIngestedItem,
+      removeItemLink,
+      removeItemTag,
+      removeSearchChip,
+      reorderBundleChildren,
+      reportOperationError,
+      requestPurgeItems,
+      resetImageZoom,
+      resetPaneWidths,
+      resolveExternalConflict,
+      restoreItems,
+      retry,
+      retryDetail,
+      revealInFinder,
+      saveNote,
+      searchLinkCandidates,
+      selectAllChecked,
+      selectBundleChild,
+      selectItem,
+      selectRelative,
+      setBundleExpanded,
+      setDocViewMode,
+      setNav,
+      setPaneWidth,
+      setSearchInput,
+      setTheme,
+      stageClipAsset,
+      startIndexRebuild,
+      toggleBundleExpand,
+      toggleCheckItem,
+      toggleColorFilter,
+      toggleFav,
+      toggleFormatFilter,
+      toggleInspectorTab,
+      toggleNavDrawer,
+      toggleRead,
+      toggleTagFilter,
+      toggleTheme,
+      trashItems,
+      undo,
+      updateItemUrl,
+      updateMarkerColor,
+      updateMarkerNote,
+      updateSettings,
+    ],
+  );
+
+  return {
+    state: {
+      ready: backend !== null && navCounts !== null,
+      isLoading,
+      errorMessage,
+      detailErrorMessage,
+      operationError,
+      capabilities,
+      theme,
+      settings,
+      leftStage,
+      navDrawerOpen,
+      mobilePane,
+      paneWidths,
+      nav,
+      searchInput,
+      committedSearch,
+      parsedSearch,
+      sort,
+      viewMode,
+      docViewMode,
+      inspectorTab,
+      focusTagInputSeq,
+      imageZoom,
+      filterFormats,
+      filterTags,
+      filterColors,
+      paletteOpen,
+      settingsOpen,
+      importDialogOpen,
+      collections,
+      knownTags,
+      navCounts,
+      entries,
+      entriesByIndex,
+      revealRow,
+      totalCount,
+      queryCompleteness,
+      provisionalReason,
+      indexRebuildStatus,
+      selectedId,
+      selectedItem,
+      ingestNotice,
+      selectedMarkers,
+      selectedNote,
+      selectedNoteBaseHash,
+      externalNoteConflict,
+      selectedLinks,
+      selectedOriginalHtml,
+      focusedMarkerId,
+      expandedBundleIds,
+      bundleChildrenById,
+      activeBundleChildId: activeBundleChild?.childId ?? null,
+      checkedIds,
+      selectionBusy,
+      purgeDialogItems,
+      patchDialogOpen,
+      lastPatchReport,
+      lastBackup,
+      undoCount,
+      statusAnnouncement,
     },
+    actions,
   };
 }

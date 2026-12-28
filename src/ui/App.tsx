@@ -1,5 +1,6 @@
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
 import type { BackendPort } from '../core/ports/backend';
+import type { BundleChild, MarkerColor } from '../core/types/clip';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
 import { CommandPalette } from './CommandPalette';
 import { DocViewerPane } from './DocViewerPane';
@@ -12,6 +13,8 @@ import { PatchDialog } from './PatchDialog';
 import { PermanentDeleteDialog } from './PermanentDeleteDialog';
 import { SettingsDialog } from './SettingsDialog';
 import { TitleBar } from './TitleBar';
+
+const EMPTY_BUNDLE_CHILDREN: readonly BundleChild[] = [];
 
 type ViewportTier = 'wide' | 'medium' | 'narrow';
 
@@ -89,11 +92,16 @@ export function App({ backend }: AppProps) {
     };
   }, [actions]);
 
-  const selectedListEntry = state.entries.find((e) => e.item.id === state.selectedId) ?? null;
-  const activeItem = state.selectedItem ?? selectedListEntry?.item ?? null;
+  const activeItem =
+    state.selectedItem ??
+    (state.selectedId
+      ? (state.entries.find((e) => e.item.id === state.selectedId)?.item ?? null)
+      : null);
 
   const activeBundleChildren =
-    activeItem?.format === 'bundle' ? (state.bundleChildrenById[activeItem.id] ?? []) : [];
+    activeItem?.format === 'bundle'
+      ? (state.bundleChildrenById[activeItem.id] ?? EMPTY_BUNDLE_CHILDREN)
+      : EMPTY_BUNDLE_CHILDREN;
 
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
@@ -351,18 +359,69 @@ export function App({ backend }: AppProps) {
       ? 'vw-main is-medium'
       : `vw-main stage-${state.leftStage}`;
 
-  const handleToggleLeft = () => {
+  const activeItemId = activeItem?.id ?? null;
+
+  const handleToggleLeft = useCallback(() => {
     if (isWide) actions.cycleLeftStage();
     else actions.toggleNavDrawer();
-  };
+  }, [actions, isWide]);
 
-  const handleToggleFullscreenDoc = () => {
+  const handleOpenPalette = useCallback(() => actions.setPaletteOpen(true), [actions]);
+  const handleOpenPatchDialog = useCallback(() => actions.setPatchDialogOpen(true), [actions]);
+  const handleOpenSettings = useCallback(() => actions.setSettingsOpen(true), [actions]);
+  const handleCreateCollection = useCallback(
+    (name: string) => actions.createCollection(name),
+    [actions],
+  );
+  const handleBackToList = useCallback(() => actions.setMobilePane('list'), [actions]);
+  const handleDocSelectBundleChild = useCallback(
+    (childId: string) => {
+      if (activeItemId) actions.selectBundleChild(activeItemId, childId);
+    },
+    [actions, activeItemId],
+  );
+  const handleDocToggleFav = useCallback(() => {
+    if (activeItemId) void actions.toggleFav(activeItemId);
+  }, [actions, activeItemId]);
+  const handleDocToggleRead = useCallback(() => {
+    if (activeItemId) void actions.toggleRead(activeItemId);
+  }, [actions, activeItemId]);
+  const handleDocTrashItem = useCallback(
+    (itemId: string) => void actions.trashItems([itemId]),
+    [actions],
+  );
+  const handleDocRestoreItem = useCallback(
+    (itemId: string) => void actions.restoreItems([itemId]),
+    [actions],
+  );
+  const handleDocRequestPurgeItem = useCallback(
+    (itemId: string) => actions.requestPurgeItems([itemId]),
+    [actions],
+  );
+  const handleToggleFullscreenDoc = useCallback(() => {
     if (isWide) {
       actions.setLeftStage(state.leftStage === 0 ? 2 : 0);
     } else if (isNarrow) {
       actions.setMobilePane(state.mobilePane === 'doc' ? 'list' : 'doc');
     }
-  };
+  }, [actions, isNarrow, isWide, state.leftStage, state.mobilePane]);
+  const handleCreateMarkerFromSelection = useCallback(
+    (quote: string, color: MarkerColor) => {
+      if (!activeItemId) return;
+      void actions.createMarker({
+        itemId: activeItemId,
+        quote,
+        color,
+      });
+    },
+    [actions, activeItemId],
+  );
+  const handleUndo = useCallback(() => void actions.undo(), [actions]);
+  const handleCopyUrl = useCallback((url: string) => copyText(url, 'URL'), [copyText]);
+  const handleRevealInFinder = useCallback(
+    (itemId: string) => void actions.revealInFinder(itemId),
+    [actions],
+  );
 
   const inspectorProps =
     state.inspectorTab && activeItem
@@ -417,10 +476,10 @@ export function App({ backend }: AppProps) {
         isCompactViewport={!isWide}
         theme={state.theme}
         onToggleLeft={handleToggleLeft}
-        onOpenPalette={() => actions.setPaletteOpen(true)}
+        onOpenPalette={handleOpenPalette}
         onToggleTheme={actions.toggleTheme}
-        onOpenPatchDialog={() => actions.setPatchDialogOpen(true)}
-        onOpenSettings={() => actions.setSettingsOpen(true)}
+        onOpenPatchDialog={handleOpenPatchDialog}
+        onOpenSettings={handleOpenSettings}
       />
 
       {state.capabilities?.runtime === 'singlehtml-memory' && (
@@ -441,7 +500,7 @@ export function App({ backend }: AppProps) {
               knownTags={state.knownTags}
               navCounts={state.navCounts}
               onSelectNav={actions.setNav}
-              onCreateCollection={(name) => actions.createCollection(name)}
+              onCreateCollection={handleCreateCollection}
             />
             <PaneResizer
               label="左ナビの幅を調整"
@@ -564,36 +623,23 @@ export function App({ backend }: AppProps) {
               isNarrow={isNarrow}
               isFullscreenDoc={state.leftStage === 0}
               undoCount={state.undoCount}
-              onBackToList={() => actions.setMobilePane('list')}
+              onBackToList={handleBackToList}
               onSetDocViewMode={actions.setDocViewMode}
               onToggleInspectorTab={actions.toggleInspectorTab}
               onAdjustImageZoom={actions.adjustImageZoom}
               onResetImageZoom={actions.resetImageZoom}
-              onSelectBundleChild={(childId) => {
-                if (activeItem) actions.selectBundleChild(activeItem.id, childId);
-              }}
-              onToggleFav={() => {
-                if (activeItem) void actions.toggleFav(activeItem.id);
-              }}
-              onToggleRead={() => {
-                if (activeItem) void actions.toggleRead(activeItem.id);
-              }}
-              onTrashItem={(itemId) => void actions.trashItems([itemId])}
-              onRestoreItem={(itemId) => void actions.restoreItems([itemId])}
-              onRequestPurgeItem={(itemId) => actions.requestPurgeItems([itemId])}
+              onSelectBundleChild={handleDocSelectBundleChild}
+              onToggleFav={handleDocToggleFav}
+              onToggleRead={handleDocToggleRead}
+              onTrashItem={handleDocTrashItem}
+              onRestoreItem={handleDocRestoreItem}
+              onRequestPurgeItem={handleDocRequestPurgeItem}
               onToggleFullscreenDoc={handleToggleFullscreenDoc}
               onFocusMarker={actions.focusMarker}
-              onCreateMarkerFromSelection={(quote, color) => {
-                if (!activeItem) return;
-                void actions.createMarker({
-                  itemId: activeItem.id,
-                  quote,
-                  color,
-                });
-              }}
-              onUndo={() => void actions.undo()}
-              onCopyUrl={(url) => copyText(url, 'URL')}
-              onRevealInFinder={(itemId) => void actions.revealInFinder(itemId)}
+              onCreateMarkerFromSelection={handleCreateMarkerFromSelection}
+              onUndo={handleUndo}
+              onCopyUrl={handleCopyUrl}
+              onRevealInFinder={handleRevealInFinder}
             />
 
             {showInspector && inspectorProps && !isNarrow && <InspectorPane {...inspectorProps} />}
@@ -633,7 +679,7 @@ export function App({ backend }: AppProps) {
             knownTags={state.knownTags}
             navCounts={state.navCounts}
             onSelectNav={actions.setNav}
-            onCreateCollection={(name) => actions.createCollection(name)}
+            onCreateCollection={handleCreateCollection}
             isDrawer
           />
         </div>

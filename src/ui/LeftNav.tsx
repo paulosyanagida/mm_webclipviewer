@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useRef, useState } from 'react';
 import {
   type CollectionNode,
   MARKER_COLORS,
@@ -53,7 +53,7 @@ export interface LeftNavProps {
  * - Basic 4 filters -> collapsible Collections tree (independent folder chevron + 0.5px .indent-guides + inline `+`)
  *   -> collapsible Tags -> collapsible 12-color Raindrop section -> footer-pinned Trash.
  */
-export function LeftNav({
+function LeftNavImpl({
   nav,
   collections,
   knownTags,
@@ -320,3 +320,5 @@ export function LeftNav({
     </nav>
   );
 }
+
+export const LeftNav = memo(LeftNavImpl);

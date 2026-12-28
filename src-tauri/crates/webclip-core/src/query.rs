@@ -437,49 +437,104 @@ pub(crate) fn compute_match_reason_and_snippet_lazy(
 
 /// Natural numeric + case-insensitive comparator matching JS `localeCompare(..., 'ja', { numeric: true })`
 /// on Latin/numeric/Japanese titles.
+///
+/// Zero-allocation streaming implementation (Slice 2E): stops at the first differing character
+/// without materializing `Vec<char>` or temporary `String`s for digit runs.
 pub fn compare_natural(a: &str, b: &str) -> Ordering {
-    let a_chars: Vec<char> = a.nfkc().collect();
-    let b_chars: Vec<char> = b.nfkc().collect();
-    let (mut ia, mut ib) = (0usize, 0usize);
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < ab.len() && ib < bb.len() {
+            if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+                let mut num_a: Option<u128> = Some(0);
+                while ia < ab.len() && ab[ia].is_ascii_digit() {
+                    let d = u128::from(ab[ia] - b'0');
+                    num_a = num_a.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                    ia += 1;
+                }
+                let mut num_b: Option<u128> = Some(0);
+                while ib < bb.len() && bb[ib].is_ascii_digit() {
+                    let d = u128::from(bb[ib] - b'0');
+                    num_b = num_b.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                    ib += 1;
+                }
+                match num_a.unwrap_or(0).cmp(&num_b.unwrap_or(0)) {
+                    Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            let ca = ab[ia].to_ascii_lowercase();
+            let cb = bb[ib].to_ascii_lowercase();
+            match ca.cmp(&cb) {
+                Ordering::Equal => {
+                    ia += 1;
+                    ib += 1;
+                }
+                non_eq => return non_eq,
+            }
+        }
+        return if ia < ab.len() {
+            Ordering::Greater
+        } else if ib < bb.len() {
+            Ordering::Less
+        } else {
+            ab.len().cmp(&bb.len())
+        };
+    }
 
-    while ia < a_chars.len() && ib < b_chars.len() {
-        if a_chars[ia].is_ascii_digit() && b_chars[ib].is_ascii_digit() {
-            let start_a = ia;
-            while ia < a_chars.len() && a_chars[ia].is_ascii_digit() {
-                ia += 1;
+    let mut iter_a = a.nfkc().peekable();
+    let mut iter_b = b.nfkc().peekable();
+    let (mut count_a, mut count_b) = (0usize, 0usize);
+
+    while let (Some(&ca), Some(&cb)) = (iter_a.peek(), iter_b.peek()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let mut num_a: Option<u128> = Some(0);
+            while let Some(&ch) = iter_a.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                let d = u128::from((ch as u32) - ('0' as u32));
+                num_a = num_a.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                iter_a.next();
+                count_a += 1;
             }
-            let start_b = ib;
-            while ib < b_chars.len() && b_chars[ib].is_ascii_digit() {
-                ib += 1;
+            let mut num_b: Option<u128> = Some(0);
+            while let Some(&ch) = iter_b.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                let d = u128::from((ch as u32) - ('0' as u32));
+                num_b = num_b.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                iter_b.next();
+                count_b += 1;
             }
-            let num_a: u128 = a_chars[start_a..ia]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            let num_b: u128 = b_chars[start_b..ib]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            match num_a.cmp(&num_b) {
+            match num_a.unwrap_or(0).cmp(&num_b.unwrap_or(0)) {
                 Ordering::Equal => continue,
                 non_eq => return non_eq,
             }
         }
 
-        let ca = a_chars[ia].to_lowercase().next().unwrap_or(a_chars[ia]);
-        let cb = b_chars[ib].to_lowercase().next().unwrap_or(b_chars[ib]);
-        match ca.cmp(&cb) {
+        let la = ca.to_lowercase().next().unwrap_or(ca);
+        let lb = cb.to_lowercase().next().unwrap_or(cb);
+        match la.cmp(&lb) {
             Ordering::Equal => {
-                ia += 1;
-                ib += 1;
+                iter_a.next();
+                iter_b.next();
+                count_a += 1;
+                count_b += 1;
             }
             non_eq => return non_eq,
         }
     }
 
-    a_chars.len().cmp(&b_chars.len())
+    if iter_a.peek().is_some() {
+        Ordering::Greater
+    } else if iter_b.peek().is_some() {
+        Ordering::Less
+    } else {
+        count_a.cmp(&count_b)
+    }
 }
 
 /// Sorts entries deterministically with `id DESC` tie-break (06-search-contract.md §4).
@@ -693,5 +748,17 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(compare_natural("alpha 10", "alpha 2"), Ordering::Greater);
+        assert_eq!(compare_natural("Alpha 2", "alpha 10"), Ordering::Less);
+        assert_eq!(compare_natural("第２回", "第10回"), Ordering::Less);
+        assert_eq!(compare_natural("a01", "a1"), Ordering::Greater);
+        assert_eq!(compare_natural("a01", "a1b"), Ordering::Less);
+        assert_eq!(compare_natural("", "a"), Ordering::Less);
+        assert_eq!(compare_natural("Alpha", "alpha"), Ordering::Equal);
+        // Overflowing u128 runs stay deterministic and never panic.
+        let huge = "9".repeat(50);
+        assert_eq!(
+            compare_natural(&format!("x{huge}a"), &format!("x{huge}b")),
+            Ordering::Less
+        );
     }
 }

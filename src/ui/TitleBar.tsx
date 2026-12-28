@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import type { ThemeMode } from '../core/types/clip';
 import type { LeftStage } from '../state/useViewerController';
 import { MoonIcon, PanelLeftIcon, SettingsIcon, SunIcon, SyncIcon, TerminalIcon } from './icons';
@@ -20,7 +21,7 @@ export interface TitleBarProps {
  * - Left: `[panel-left]` 2-stage toggle (Wide 2->1->0->2, Medium/Narrow drawer toggle).
  * - Right: `[terminal]` (⌘K), `[sync]` (差分パッチ書出／取込・同期センター入口), `[sun/moon]` (hidden <=599px), `[gear]` (⌘,).
  */
-export function TitleBar({
+function TitleBarImpl({
   leftStage,
   navDrawerOpen,
   isCompactViewport,
@@ -101,3 +102,5 @@ export function TitleBar({
     </header>
   );
 }
+
+export const TitleBar = memo(TitleBarImpl);

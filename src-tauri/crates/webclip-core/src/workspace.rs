@@ -7,7 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::catalog::{read_catalog_jsonl, write_catalog_jsonl_atomic};
+use crate::catalog::{
+    hash_catalog_jsonl, read_catalog_jsonl, read_catalog_jsonl_with_fingerprint,
+    write_catalog_jsonl_atomic,
+};
 use crate::companion::{
     format_note_for_disk, parse_quotation_markdown, serialize_quotation_markdown,
     strip_note_disk_header, write_bytes_atomic, write_text_atomic,
@@ -393,8 +396,21 @@ impl LibraryWorkspace {
 
         let catalog_path = root.join("catalog.jsonl");
         if catalog_path.exists() {
-            let records = read_catalog_jsonl(&catalog_path)?;
-            state.project_catalog(&records)?;
+            let disk_fp = hash_catalog_jsonl(&catalog_path)?;
+            let needs_projection = match state.get_catalog_projection_state()? {
+                Some(stored) => {
+                    let (item_count, child_count) = state.catalog_projection_counts()?;
+                    stored.sha256 != disk_fp.sha256
+                        || stored.bytes != disk_fp.bytes
+                        || stored.item_count != item_count
+                        || stored.child_count != child_count
+                }
+                None => true,
+            };
+            if needs_projection {
+                let (records, parsed_fp) = read_catalog_jsonl_with_fingerprint(&catalog_path)?;
+                state.project_catalog_with_fingerprint(&records, &parsed_fp)?;
+            }
         }
 
         let mut workspace = Self {
@@ -417,8 +433,7 @@ impl LibraryWorkspace {
         // Evaluate rebuild need BEFORE link-only migration recovery so a single recovered item
         // syncing into an otherwise empty index.db never masks a missing index. Also include
         // trashed rows (Slice 2B / Devin review 5055882746) and persisted mid-rebuild markers.
-        let counts = workspace.state.get_nav_counts()?;
-        let total_items = counts.all.saturating_add(counts.trash);
+        let total_items = workspace.state.total_item_count()?;
         let (persisted_state, persisted_degraded) = workspace.index.rebuild_persisted_state()?;
         let doc_count = workspace.index.document_count()?;
         let rebuild_needed =
@@ -1342,18 +1357,17 @@ impl LibraryWorkspace {
     /// query per item and notes one file read per item, so they are captured lazily right
     /// before the first in-session mutation of each item instead (REQ-NFR-01).
     fn capture_patch_baseline(&self) -> CoreResult<WorkspacePatchBaseline> {
-        let mut rows = self.state.load_active_rows(None)?;
-        rows.extend(self.state.load_trashed_rows()?);
+        let rows = self.state.load_patch_baseline_scalars()?;
         let mut items = HashMap::with_capacity(rows.len());
-        for row in rows {
+        for (id, row) in rows {
             items.insert(
-                row.item.id.clone(),
+                id,
                 PatchBaselineItem {
-                    fav: row.item.fav,
-                    unread: row.item.unread,
-                    collection: row.item.collection.clone(),
-                    tags: row.item.tags.clone(),
-                    trashed_at: row.item.trashed_at.clone(),
+                    fav: row.fav,
+                    unread: row.unread,
+                    collection: row.collection,
+                    tags: row.tags,
+                    trashed_at: row.trashed_at,
                     markers: None,
                     note: None,
                     has_note: row.has_note,
@@ -10002,5 +10016,73 @@ mod tests {
             change.base_note_hash.as_deref(),
             Some(hash_text_deterministic("").as_str())
         );
+    }
+
+    #[test]
+    fn warm_open_skips_unchanged_catalog_projection_and_reprojects_on_same_size_edit() {
+        let dir = tempdir().expect("tempdir");
+        let rec = make_catalog_record(
+            "wc-warm-open-1",
+            "Title Alpha",
+            "https://example.test/warm-open-1",
+            ClipFormat::Html,
+            "",
+            "warm-open-1",
+            true,
+        );
+        let catalog_path = dir.path().join("catalog.jsonl");
+        write_catalog_jsonl_atomic(&catalog_path, std::slice::from_ref(&rec))
+            .expect("write catalog");
+
+        let ws1 = LibraryWorkspace::open(dir.path()).expect("initial open");
+        let fp1 = ws1
+            .state()
+            .get_catalog_projection_state()
+            .expect("get projection state")
+            .expect("projection state stored");
+        assert_eq!(fp1.item_count, 1);
+        assert_eq!(fp1.child_count, 0);
+        drop(ws1);
+
+        // Warm reopen with identical catalog.jsonl skips re-projection (0 SQLite row writes)
+        let ws2 = LibraryWorkspace::open(dir.path()).expect("warm reopen");
+        assert_eq!(ws2.state().connection().total_changes(), 0);
+        assert_eq!(
+            ws2.get_item("wc-warm-open-1")
+                .expect("get")
+                .expect("some")
+                .title,
+            "Title Alpha"
+        );
+        assert_eq!(
+            ws2.state()
+                .get_catalog_projection_state()
+                .expect("fp2")
+                .expect("some"),
+            fp1
+        );
+        drop(ws2);
+
+        // Same-byte-length, same-millisecond 1-byte edit to catalog.jsonl MUST re-project!
+        let mut edited = rec;
+        edited.title = "Title Blpha".into();
+        assert_eq!(edited.title.len(), "Title Alpha".len());
+        write_catalog_jsonl_atomic(&catalog_path, &[edited]).expect("write edited catalog");
+
+        let ws3 = LibraryWorkspace::open(dir.path()).expect("reopen after same-size edit");
+        assert_eq!(
+            ws3.get_item("wc-warm-open-1")
+                .expect("get edited")
+                .expect("some")
+                .title,
+            "Title Blpha"
+        );
+        let fp3 = ws3
+            .state()
+            .get_catalog_projection_state()
+            .expect("fp3")
+            .expect("some");
+        assert_eq!(fp3.bytes, fp1.bytes);
+        assert_ne!(fp3.sha256, fp1.sha256);
     }
 }
