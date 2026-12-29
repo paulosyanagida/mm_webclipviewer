@@ -315,6 +315,18 @@ pub struct StateStore {
     db_path: Option<PathBuf>,
 }
 
+/// Deletes the persisted `catalog.jsonl` projection fingerprint inside `tx` (Slice 2E
+/// hardening): any SQLite transaction that mutates catalog-derived columns without
+/// projecting the authority file must not leave a stale fingerprint behind, or warm
+/// opens would skip re-projection and keep the divergence forever.
+fn invalidate_catalog_projection_tx(tx: &rusqlite::Transaction<'_>) -> CoreResult<()> {
+    tx.execute(
+        "DELETE FROM app_settings WHERE key = 'catalog_projection_state'",
+        [],
+    )?;
+    Ok(())
+}
+
 impl StateStore {
     pub fn open_file(path: &Path) -> CoreResult<Self> {
         if let Some(parent) = path.parent() {
@@ -658,6 +670,8 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 ",
                 params![json],
             )?;
+        } else {
+            invalidate_catalog_projection_tx(&tx)?;
         }
         tx.commit()?;
         Ok(projected)
@@ -1148,6 +1162,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 stmt.execute(params![bundle_id, child_id, order])?;
             }
         }
+        invalidate_catalog_projection_tx(&tx)?;
         tx.commit()?;
         self.get_bundle_children(bundle_id)
     }
@@ -1235,6 +1250,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 del_src.execute(params![src.id])?;
             }
         }
+        invalidate_catalog_projection_tx(&tx)?;
         tx.commit()?;
         self.get_item(bundle_id)
     }
@@ -2433,10 +2449,18 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         now_iso: &str,
     ) -> CoreResult<Option<ClipItem>> {
         let canonical = normalize_canonical_url(url);
-        let changed = self.conn.execute(
-            "UPDATE items SET url = ?2, canonical_url = ?3, host = ?4, updated_at = ?5 WHERE id = ?1",
-            params![item_id, url.trim(), canonical, host.trim(), now_iso],
-        )?;
+        let changed = {
+            let tx = self.conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE items SET url = ?2, canonical_url = ?3, host = ?4, updated_at = ?5 WHERE id = ?1",
+                params![item_id, url.trim(), canonical, host.trim(), now_iso],
+            )?;
+            if changed > 0 {
+                invalidate_catalog_projection_tx(&tx)?;
+            }
+            tx.commit()?;
+            changed
+        };
         if changed == 0 {
             return Ok(None);
         }
@@ -2472,16 +2496,23 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         size_bytes: u64,
         now_iso: &str,
     ) -> CoreResult<Option<ClipItem>> {
-        self.conn.execute(
-            "UPDATE items SET title = ?2, excerpt = ?3, size_bytes = ?4, updated_at = ?5 WHERE id = ?1",
-            params![
-                item_id,
-                title,
-                excerpt,
-                i64::try_from(size_bytes).unwrap_or(0),
-                now_iso
-            ],
-        )?;
+        {
+            let tx = self.conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE items SET title = ?2, excerpt = ?3, size_bytes = ?4, updated_at = ?5 WHERE id = ?1",
+                params![
+                    item_id,
+                    title,
+                    excerpt,
+                    i64::try_from(size_bytes).unwrap_or(0),
+                    now_iso
+                ],
+            )?;
+            if changed > 0 {
+                invalidate_catalog_projection_tx(&tx)?;
+            }
+            tx.commit()?;
+        }
         self.get_item_including_trashed(item_id)
     }
 
@@ -3205,5 +3236,120 @@ mod tests {
             .expect("count upgraded indexes");
         assert_eq!(upgraded, 7);
         assert_eq!(reopened.get_nav_counts().expect("reopened counts").trash, 1);
+    }
+
+    #[test]
+    fn catalog_column_mutations_invalidate_projection_fingerprint() {
+        let fingerprint = CatalogFileFingerprint {
+            bytes: 1234,
+            sha256: "deadbeef".repeat(8),
+        };
+        let seed = |store: &mut StateStore| {
+            let rec = sample_catalog_record("wc-fingerprint-seed");
+            store
+                .project_catalog_with_fingerprint(&[rec], &fingerprint)
+                .expect("seed fingerprint");
+            assert!(
+                store
+                    .get_catalog_projection_state()
+                    .expect("read fp")
+                    .is_some(),
+                "fingerprint must be present after seeded projection"
+            );
+        };
+        let assert_invalidated = |store: &StateStore, label: &str| {
+            assert!(
+                store
+                    .get_catalog_projection_state()
+                    .expect("read fp")
+                    .is_none(),
+                "catalog_projection_state must be invalidated by {label}"
+            );
+        };
+
+        // 1. fingerprint-less project_catalog invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .project_catalog(&[sample_catalog_record("wc-fingerprint-seed")])
+            .expect("plain project");
+        assert_invalidated(&store, "project_catalog without fingerprint");
+
+        // 2. reorder_bundle_children invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .reorder_bundle_children(
+                "wc-fingerprint-seed",
+                &[
+                    "wc-fingerprint-seed-p2".to_string(),
+                    "wc-fingerprint-seed-p1".to_string(),
+                ],
+            )
+            .expect("reorder");
+        assert_invalidated(&store, "reorder_bundle_children");
+
+        // 3. create_bundle_from_items invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        for suffix in ["src-a", "src-b"] {
+            let mut plain = sample_catalog_record(&format!("wc-fp-{suffix}"));
+            plain.format = ClipFormat::Html;
+            plain.children = Vec::new();
+            store.project_catalog(&[plain]).expect("project source");
+        }
+        store
+            .project_catalog_with_fingerprint(
+                &[sample_catalog_record("wc-fingerprint-seed")],
+                &fingerprint,
+            )
+            .expect("reseed fingerprint");
+        assert!(
+            store
+                .get_catalog_projection_state()
+                .expect("read fp")
+                .is_some()
+        );
+        store
+            .create_bundle_from_items(
+                "wc-fp-new-bundle",
+                Some("結合"),
+                &["wc-fp-src-a".to_string(), "wc-fp-src-b".to_string()],
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create bundle");
+        assert_invalidated(&store, "create_bundle_from_items");
+
+        // 4. update_item_url invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .update_item_url(
+                "wc-fingerprint-seed",
+                "https://type.example.jp/changed",
+                "type.example.jp",
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("update url");
+        assert_invalidated(&store, "update_item_url");
+
+        // 5. update_item_content_projection invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .update_item_content_projection(
+                "wc-fingerprint-seed",
+                "retitled",
+                "excerpt",
+                42,
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("update content projection");
+        assert_invalidated(&store, "update_item_content_projection");
     }
 }

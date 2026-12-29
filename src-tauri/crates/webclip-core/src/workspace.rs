@@ -373,6 +373,38 @@ fn patch_rescue_marker_attempt(candidate: &str, prefix: &str) -> Option<usize> {
     (attempt.to_string() == suffix).then_some(attempt)
 }
 
+/// Computes the post-reorder child ordering purely in memory, replicating the exact
+/// semantics of `StateStore::reorder_bundle_children` + `get_bundle_children`:
+/// children named in `child_ids` receive `(idx + 1) * 10` as their new sort key
+/// (later duplicates win), unlisted children keep their prior `sort_order`, and the
+/// final ordering is `(sort_order ASC, id ASC)`.
+fn plan_reordered_bundle_children(
+    before: &[BundleChild],
+    child_ids: &[String],
+) -> Vec<BundleChild> {
+    let positions: HashMap<&str, usize> = child_ids
+        .iter()
+        .enumerate()
+        .map(|(idx, id)| (id.as_str(), idx))
+        .collect();
+    let mut keyed: Vec<(i64, BundleChild)> = before
+        .iter()
+        .map(|child| {
+            let order = match positions.get(child.id.as_str()) {
+                Some(idx) => i64::try_from((idx + 1) * 10).unwrap_or(10),
+                None => child.sort_order,
+            };
+            (order, child.clone())
+        })
+        .collect();
+    keyed.sort_by(|(order_a, child_a), (order_b, child_b)| {
+        order_a
+            .cmp(order_b)
+            .then_with(|| child_a.id.cmp(&child_b.id))
+    });
+    keyed.into_iter().map(|(_, child)| child).collect()
+}
+
 impl LibraryWorkspace {
     /// Opens an existing or fresh workspace at `root`, runs forward SQLite migrations,
     /// projects `catalog.jsonl` into `state.db` if present, and synchronously rebuilds
@@ -995,16 +1027,18 @@ impl LibraryWorkspace {
         self.state.toggle_item_read(item_id)
     }
 
+    /// Reorders bundle child pages authority-first (REQ-DATA-01/03, Slice 2E hardening):
+    /// the post-reorder ordering is computed in memory, `catalog.jsonl` is atomically
+    /// rewritten BEFORE any `state.db` mutation, and only a successful catalog write
+    /// is followed by the SQLite commit — so a failed save never pollutes the running
+    /// session with an unsaved order.
     pub fn reorder_bundle_children(
         &mut self,
         bundle_id: &str,
         child_ids: &[String],
     ) -> CoreResult<Vec<BundleChild>> {
         let before = self.state.get_bundle_children(bundle_id)?;
-        let updated = self.state.reorder_bundle_children(bundle_id, child_ids)?;
-        if before != updated {
-            self.structure_changes_since_baseline += 1;
-        }
+        let planned = plan_reordered_bundle_children(&before, child_ids);
         let mut records = self.read_catalog_records()?;
         if let Some(pos) = records.iter().position(|r| r.id == bundle_id) {
             let existing_by_id: HashMap<String, CatalogBundleChild> = records[pos]
@@ -1012,7 +1046,7 @@ impl LibraryWorkspace {
                 .iter()
                 .map(|child| (child.id.clone(), child.clone()))
                 .collect();
-            records[pos].children = updated
+            records[pos].children = planned
                 .iter()
                 .map(|child| {
                     existing_by_id
@@ -1022,6 +1056,10 @@ impl LibraryWorkspace {
                 })
                 .collect();
             self.write_catalog_records(&records)?;
+        }
+        let updated = self.state.reorder_bundle_children(bundle_id, child_ids)?;
+        if before != updated {
+            self.structure_changes_since_baseline += 1;
         }
         Ok(updated)
     }
@@ -10084,5 +10122,181 @@ mod tests {
             .expect("some");
         assert_eq!(fp3.bytes, fp1.bytes);
         assert_ne!(fp3.sha256, fp1.sha256);
+    }
+
+    #[test]
+    fn reorder_bundle_children_keeps_prior_order_when_catalog_write_fails() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Rollback Child A",
+                    "https://example.test/rollback-child-a",
+                    Some("child a body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:34Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Rollback Child B",
+                    "https://example.test/rollback-child-b",
+                    Some("child b body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:01:35Z",
+            )
+            .expect("ingest second")
+            .item;
+        let bundle = ws
+            .create_bundle(
+                &[first.id.clone(), second.id.clone()],
+                Some("Rollback Bundle"),
+                "2026-12-15T10:03:00Z",
+            )
+            .expect("create bundle")
+            .expect("bundle");
+        let children = ws.get_bundle_children(&bundle.id).expect("children");
+        assert_eq!(children.len(), 2);
+        let forward: Vec<String> = children.iter().map(|c| c.id.clone()).collect();
+        let reversed: Vec<String> = forward.iter().rev().cloned().collect();
+
+        // Poison the atomic catalog write: a directory at the temp path makes
+        // File::create fail while catalog.jsonl itself stays readable.
+        let tmp_path = dir.path().join("catalog.jsonl.tmp");
+        fs::create_dir(&tmp_path).expect("create poisoning directory");
+
+        let result = ws.reorder_bundle_children(&bundle.id, &reversed);
+        assert!(
+            result.is_err(),
+            "reorder must surface the catalog write failure"
+        );
+
+        // Same session: state.db must NOT be polluted with the unsaved order.
+        let session_order: Vec<String> = ws
+            .get_bundle_children(&bundle.id)
+            .expect("children after failure")
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(
+            session_order, forward,
+            "failed catalog write must roll back the in-session order"
+        );
+
+        // After unpoinsoning and reopening, the authority order still holds.
+        fs::remove_dir(&tmp_path).expect("remove poisoning directory");
+        drop(ws);
+        let ws2 = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let reopened_order: Vec<String> = ws2
+            .get_bundle_children(&bundle.id)
+            .expect("children after reopen")
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(reopened_order, forward);
+    }
+
+    #[test]
+    fn sqlite_only_reorder_is_restored_from_catalog_on_reopen() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let first = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Heal Child A",
+                    "https://example.test/heal-child-a",
+                    Some("child a body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:00:34Z",
+            )
+            .expect("ingest first")
+            .item;
+        let second = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "Heal Child B",
+                    "https://example.test/heal-child-b",
+                    Some("child b body"),
+                    false,
+                    DuplicatePolicy::CreateNew,
+                ),
+                "2026-12-15T10:01:35Z",
+            )
+            .expect("ingest second")
+            .item;
+        let bundle = ws
+            .create_bundle(
+                &[first.id.clone(), second.id.clone()],
+                Some("Heal Bundle"),
+                "2026-12-15T10:03:00Z",
+            )
+            .expect("create bundle")
+            .expect("bundle");
+        let forward: Vec<String> = ws
+            .get_bundle_children(&bundle.id)
+            .expect("children")
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        let reversed: Vec<String> = forward.iter().rev().cloned().collect();
+        drop(ws);
+
+        // Reopen once so the catalog projection fingerprint is persisted —
+        // the divergence hole only exists when a valid fingerprint lets warm
+        // opens skip re-projection.
+        let ws_warm = LibraryWorkspace::open(dir.path()).expect("warm reopen");
+        assert!(
+            ws_warm
+                .state()
+                .get_catalog_projection_state()
+                .expect("read projection state")
+                .is_some(),
+            "precondition: fingerprint persisted after warm open"
+        );
+        drop(ws_warm);
+
+        // Simulate a crash-window divergence: SQLite committed the reorder but
+        // catalog.jsonl never received it (still holds the original order).
+        {
+            let mut raw =
+                StateStore::open_file(&dir.path().join("state.db")).expect("raw state open");
+            raw.reorder_bundle_children(&bundle.id, &reversed)
+                .expect("state-only reorder");
+            let diverged: Vec<String> = raw
+                .get_bundle_children(&bundle.id)
+                .expect("diverged children")
+                .iter()
+                .map(|c| c.id.clone())
+                .collect();
+            assert_eq!(diverged, reversed, "precondition: SQLite is diverged");
+            assert!(
+                raw.get_catalog_projection_state()
+                    .expect("read projection state")
+                    .is_none(),
+                "state-only catalog mutation must invalidate the projection fingerprint"
+            );
+        }
+
+        // Reopening must re-project from catalog.jsonl and heal the order.
+        let ws2 = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let healed: Vec<String> = ws2
+            .get_bundle_children(&bundle.id)
+            .expect("healed children")
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        assert_eq!(
+            healed, forward,
+            "catalog authority order must be restored on reopen"
+        );
     }
 }

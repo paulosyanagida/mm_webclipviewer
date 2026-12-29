@@ -447,19 +447,39 @@ pub fn compare_natural(a: &str, b: &str) -> Ordering {
         let (mut ia, mut ib) = (0usize, 0usize);
         while ia < ab.len() && ib < bb.len() {
             if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
-                let mut num_a: Option<u128> = Some(0);
-                while ia < ab.len() && ab[ia].is_ascii_digit() {
-                    let d = u128::from(ab[ia] - b'0');
-                    num_a = num_a.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                // Arbitrary-length numeric comparison, zero-allocation:
+                // skip leading zeros, compare significant digit counts,
+                // then the first differing digit of equal-length runs.
+                while ia < ab.len() && ab[ia] == b'0' {
                     ia += 1;
                 }
-                let mut num_b: Option<u128> = Some(0);
-                while ib < bb.len() && bb[ib].is_ascii_digit() {
-                    let d = u128::from(bb[ib] - b'0');
-                    num_b = num_b.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
+                while ib < bb.len() && bb[ib] == b'0' {
                     ib += 1;
                 }
-                match num_a.unwrap_or(0).cmp(&num_b.unwrap_or(0)) {
+                let mut first_diff = Ordering::Equal;
+                let (mut sig_a, mut sig_b) = (0usize, 0usize);
+                while ia < ab.len()
+                    && ib < bb.len()
+                    && ab[ia].is_ascii_digit()
+                    && bb[ib].is_ascii_digit()
+                {
+                    if first_diff == Ordering::Equal {
+                        first_diff = ab[ia].cmp(&bb[ib]);
+                    }
+                    ia += 1;
+                    ib += 1;
+                    sig_a += 1;
+                    sig_b += 1;
+                }
+                while ia < ab.len() && ab[ia].is_ascii_digit() {
+                    ia += 1;
+                    sig_a += 1;
+                }
+                while ib < bb.len() && bb[ib].is_ascii_digit() {
+                    ib += 1;
+                    sig_b += 1;
+                }
+                match sig_a.cmp(&sig_b).then(first_diff) {
                     Ordering::Equal => continue,
                     non_eq => return non_eq,
                 }
@@ -489,27 +509,54 @@ pub fn compare_natural(a: &str, b: &str) -> Ordering {
 
     while let (Some(&ca), Some(&cb)) = (iter_a.peek(), iter_b.peek()) {
         if ca.is_ascii_digit() && cb.is_ascii_digit() {
-            let mut num_a: Option<u128> = Some(0);
+            // Same arbitrary-length algorithm as the ASCII fast path above:
+            // leading zeros are skipped, then significant digit counts decide,
+            // then the first differing digit of equal-length runs.
+            while iter_a.peek() == Some(&'0') {
+                iter_a.next();
+                count_a += 1;
+            }
+            while iter_b.peek() == Some(&'0') {
+                iter_b.next();
+                count_b += 1;
+            }
+            let mut first_diff = Ordering::Equal;
+            let (mut sig_a, mut sig_b) = (0usize, 0usize);
+            loop {
+                let da = iter_a.peek().copied();
+                let db = iter_b.peek().copied();
+                match (da, db) {
+                    (Some(da), Some(db)) if da.is_ascii_digit() && db.is_ascii_digit() => {
+                        if first_diff == Ordering::Equal {
+                            first_diff = da.cmp(&db);
+                        }
+                        iter_a.next();
+                        iter_b.next();
+                        count_a += 1;
+                        count_b += 1;
+                        sig_a += 1;
+                        sig_b += 1;
+                    }
+                    _ => break,
+                }
+            }
             while let Some(&ch) = iter_a.peek() {
                 if !ch.is_ascii_digit() {
                     break;
                 }
-                let d = u128::from((ch as u32) - ('0' as u32));
-                num_a = num_a.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
                 iter_a.next();
                 count_a += 1;
+                sig_a += 1;
             }
-            let mut num_b: Option<u128> = Some(0);
             while let Some(&ch) = iter_b.peek() {
                 if !ch.is_ascii_digit() {
                     break;
                 }
-                let d = u128::from((ch as u32) - ('0' as u32));
-                num_b = num_b.and_then(|acc| acc.checked_mul(10)?.checked_add(d));
                 iter_b.next();
                 count_b += 1;
+                sig_b += 1;
             }
-            match num_a.unwrap_or(0).cmp(&num_b.unwrap_or(0)) {
+            match sig_a.cmp(&sig_b).then(first_diff) {
                 Ordering::Equal => continue,
                 non_eq => return non_eq,
             }
@@ -758,6 +805,62 @@ mod tests {
         let huge = "9".repeat(50);
         assert_eq!(
             compare_natural(&format!("x{huge}a"), &format!("x{huge}b")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn compares_digit_runs_beyond_u128_exactly() {
+        // Same-length 50-digit runs differing only in the final digit.
+        let base = format!("1{}", "0".repeat(48));
+        assert_eq!(
+            compare_natural(&format!("x{base}1"), &format!("x{base}2")),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_natural(&format!("x{base}2"), &format!("x{base}1")),
+            Ordering::Greater
+        );
+        // 50 significant digits vs 51: magnitude is decided by digit count, not parse overflow.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}", "9".repeat(50)),
+                &format!("x0{}", "1".repeat(50))
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_natural(
+                &format!("x0{}", "1".repeat(50)),
+                &format!("x{}", "9".repeat(50))
+            ),
+            Ordering::Less
+        );
+        // Leading zeros inside overflowing runs: value comparison must use significant digits.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}{}", "0".repeat(5), "1".repeat(45)),
+                &format!("x{}", "2".repeat(45))
+            ),
+            Ordering::Less
+        );
+        // Numerically equal with different zero padding falls through to the length tiebreak.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}{}", "0".repeat(10), "1".repeat(40)),
+                &format!("x{}", "1".repeat(40))
+            ),
+            Ordering::Greater
+        );
+        // Full-width digits (NFKC path) beyond u128 as well.
+        let fw = |s: &str| -> String {
+            s.chars()
+                .map(|c| char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c))
+                .collect()
+        };
+        let fw_base = fw(&base);
+        assert_eq!(
+            compare_natural(&format!("第{fw_base}１"), &format!("第{fw_base}２")),
             Ordering::Less
         );
     }

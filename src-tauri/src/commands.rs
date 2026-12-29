@@ -708,21 +708,38 @@ mod tests {
         }
     }
 
+    /// Creates a fresh, exclusively-created temp directory for one test.
+    ///
+    /// Parallel tests share one process, so `pid + nanos` alone can collide
+    /// under coarse timer granularity (observed on macOS CI runners). A
+    /// process-wide monotonically increasing sequence makes every candidate
+    /// unique, and the exclusive `fs::create_dir` retry loop guards against
+    /// cross-process leftovers of a crashed run.
     fn unique_temp_root() -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system time")
-            .as_nanos();
-        std::env::temp_dir().join(format!(
-            "mm-webclipviewer-ipc-test-{}-{nanos}",
-            std::process::id()
-        ))
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        for _ in 0..100 {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system time")
+                .as_nanos();
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!(
+                "mm-webclipviewer-ipc-test-{}-{nanos}-{seq}",
+                std::process::id()
+            ));
+            match fs::create_dir(&candidate) {
+                Ok(()) => return candidate,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => panic!("create temp root: {err}"),
+            }
+        }
+        panic!("create temp root: exhausted unique-name retries");
     }
 
     #[test]
     fn raw_binary_stage_asset_ipc_round_trips_into_original_file() {
         let root = unique_temp_root();
-        fs::create_dir_all(&root).expect("create temp root");
         let workspace = LibraryWorkspace::open(&root).expect("open workspace");
         let state = WorkspaceState::from_workspace(workspace);
         let app = tauri::test::mock_builder()
@@ -804,7 +821,6 @@ mod tests {
     #[test]
     fn query_items_page_enforces_default_50_and_hard_200_ipc_cap() {
         let root = unique_temp_root();
-        fs::create_dir_all(&root).expect("create temp root");
         let records: Vec<CatalogRecord> = (0..220)
             .map(|i| {
                 let day = 1 + (i % 28);
@@ -993,7 +1009,6 @@ mod tests {
     #[test]
     fn deferred_missing_index_rebuilds_via_ipc_and_reaches_final_search() {
         let root = unique_temp_root();
-        fs::create_dir_all(&root).expect("create temp root");
         {
             let mut ws = LibraryWorkspace::open(&root).expect("seed workspace");
             ws.ingest_clip(
