@@ -295,6 +295,31 @@ fn build_composite(ws: &mut LibraryWorkspace) -> CompositeIds {
     ws.save_note(&link_only.id, "リンクのみ項目の独立ノート。")
         .expect("note link-only");
 
+    // TD-12: link-only items carry quotations too — the canonical projection lives
+    // in `quotes/<id>/` and must survive both restore paths byte-for-byte.
+    for (idx, (quote, memo)) in [
+        ("リンクのみ引用その一", Some("リンクのみ引用内メモ")),
+        ("リンクのみ引用その二", None),
+        ("リンクのみ引用その三", Some("二件目の引用内メモ")),
+    ]
+    .iter()
+    .enumerate()
+    {
+        ws.upsert_marker(&Marker {
+            id: format!("marker-link-only-{idx}"),
+            item_id: link_only.id.clone(),
+            child_id: None,
+            order: 10.0 + idx as f64 * 10.0,
+            color: MarkerColor::Purple,
+            quote: (*quote).into(),
+            note: memo.map(str::to_string),
+            anchor: String::new(),
+            created: T6.into(),
+            manual: Some(true),
+        })
+        .expect("link-only marker");
+    }
+
     // Inter-item links: html → pdf, html → link-only, pdf → html.
     ws.add_item_link(&html.id, &pdf.id, T2)
         .expect("link html->pdf");
@@ -653,7 +678,10 @@ fn assert_snapshot_is_rich(snapshot: &Snapshot, ids: &CompositeIds) {
         "link-only item carries its standalone note under notes/<id>/"
     );
     let total_markers: usize = snapshot.markers.values().map(Vec::len).sum();
-    assert_eq!(total_markers, 13, "12 colors on html + 1 on trashed");
+    assert_eq!(
+        total_markers, 16,
+        "12 colors on html + 1 on trashed + 3 on link-only"
+    );
     let memos = snapshot
         .markers
         .values()
@@ -661,8 +689,8 @@ fn assert_snapshot_is_rich(snapshot: &Snapshot, ids: &CompositeIds) {
         .filter(|m| m.note.is_some())
         .count();
     assert_eq!(
-        memos, 4,
-        "every third of the 12 markers carries an inline memo"
+        memos, 6,
+        "every third of the 12 html markers plus two link-only memos"
     );
     assert!(
         snapshot.notes.values().filter(|n| !n.is_empty()).count() >= 2,
@@ -692,6 +720,30 @@ fn assert_snapshot_is_rich(snapshot: &Snapshot, ids: &CompositeIds) {
     assert!(
         file_names.iter().any(|f| f.contains("_quotation.md")),
         "quotation companion files must exist"
+    );
+    assert_eq!(
+        snapshot.markers[&ids.link_only].len(),
+        3,
+        "link-only item carries its quotations"
+    );
+    let link_only_quote_rel = format!(
+        "quotes/{}/{}_quotation.md",
+        ids.link_only,
+        snapshot.items[&ids.link_only]
+            .file_stem
+            .as_deref()
+            .expect("link-only file stem")
+    );
+    assert!(
+        snapshot.files.contains_key(&link_only_quote_rel),
+        "link-only quotation must live at the canonical {link_only_quote_rel}: {file_names:?}"
+    );
+    assert!(
+        !file_names
+            .iter()
+            .any(|f| f.starts_with(&format!("notes/{}/", ids.link_only))
+                && f.contains("_quotation.md")),
+        "no quotation file may remain under notes/<id>/ for the link-only item"
     );
     let hit_counts: Vec<(&str, usize)> = snapshot
         .searches
