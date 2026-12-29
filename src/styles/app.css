@@ -889,7 +889,8 @@ button {
   text-align: left;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  justify-content: center;
+  gap: 2px;
 }
 
 .vw-row.is-card .vw-row-main {
