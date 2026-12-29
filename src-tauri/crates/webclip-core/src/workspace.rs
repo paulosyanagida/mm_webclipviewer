@@ -121,6 +121,18 @@ impl CompanionAnnotationKind {
     }
 }
 
+/// TD-12 preservation/retirement parameters for one quotation file (clippy
+/// argument-count grouping, mirroring `LegacyAnnotationRetireRequest`).
+struct QuotationRetireRequest<'a, 'b> {
+    item_id: &'a str,
+    path: &'a Path,
+    canonical_dir: &'a Path,
+    file_stem: &'a str,
+    title: &'a str,
+    before_markers: &'b [Marker],
+    now_iso: &'a str,
+}
+
 #[derive(Debug, Clone)]
 struct LegacyAnnotationFile {
     rel_path: String,
@@ -4024,12 +4036,20 @@ impl LibraryWorkspace {
         let path = path_opt.ok_or_else(|| CoreError::PathTraversal {
             path: item.path.clone(),
         })?;
+        // Refuse symlinked canonical targets unconditionally — whether the file itself
+        // or any parent directory is a symlink, and whether or not the target already
+        // exists (SEC review: an existing symlink otherwise passed through untouched
+        // and was handed back to the caller as a trusted workspace path).
+        self.ensure_no_symlinked_workspace_path(&path)?;
         // TD-12: link-only quotations migrate non-destructively from the pre-TD-12
         // compatibility location. When the canonical `quotes/<id>/` file is absent
         // but a workspace-internal, non-symlink legacy `notes/<id>/` file exists, its
         // bytes are atomically copied with read-back verification and the legacy file
         // is retired only after the copy verified — never overwritten if the
         // canonical file already exists, never replaced by an empty template.
+        // Retirement renames into the safety archive and re-verifies the moved bytes,
+        // so content an external editor wrote during the migration window is
+        // preserved as a conflict copy instead of being lost.
         let mut migrated = false;
         if kind == "quotation"
             && !path.exists()
@@ -4041,17 +4061,13 @@ impl LibraryWorkspace {
                 item.id,
                 CompanionAnnotationKind::Quotation.file_name(&stem)
             ))?;
-            if legacy_path != path && self.is_safe_workspace_regular_file(&legacy_path) {
-                let legacy_bytes = fs::read(&legacy_path)?;
-                self.write_bytes_verified(&path, &legacy_bytes)?;
-                // Retirement is gated on the same safety check as the read: a path
-                // that turned unsafe in between is left in place rather than removed
-                // through a symlink.
-                if self.is_safe_workspace_regular_file(&legacy_path) {
-                    fs::remove_file(&legacy_path)?;
-                }
-                migrated = true;
-            }
+            migrated = self.migrate_legacy_quotation_to_canonical_with_hook(
+                &item,
+                &path,
+                &legacy_path,
+                &current_iso_timestamp(),
+                None,
+            )?;
         }
         if !migrated && !path.exists() {
             let initial = if kind == "quotation" {
@@ -4156,8 +4172,9 @@ impl LibraryWorkspace {
             normalized.id = self.collision_free_single_marker_id(&marker.id)?;
         }
         self.capture_marker_baseline_before_mutation(&normalized.item_id)?;
+        let before_markers = self.state.get_markers(&normalized.item_id)?;
         self.state.upsert_marker(&normalized)?;
-        self.persist_quotation_file(&normalized.item_id)?;
+        self.persist_quotation_file(&normalized.item_id, &before_markers)?;
         self.sync_item_index(&normalized.item_id)?;
         Ok(normalized)
     }
@@ -4165,8 +4182,9 @@ impl LibraryWorkspace {
     /// Deletes a single marker from `state.db`, atomically rewrites `<file_stem>_quotation.md`, and refreshes `index.db`.
     pub fn delete_marker(&mut self, item_id: &str, marker_id: &str) -> CoreResult<()> {
         self.capture_marker_baseline_before_mutation(item_id)?;
+        let before_markers = self.state.get_markers(item_id)?;
         self.state.delete_marker(item_id, marker_id)?;
-        self.persist_quotation_file(item_id)?;
+        self.persist_quotation_file(item_id, &before_markers)?;
         self.sync_item_index(item_id)?;
         Ok(())
     }
@@ -4180,8 +4198,9 @@ impl LibraryWorkspace {
         let mut normalized = markers.to_vec();
         self.capture_marker_baseline_before_mutation(item_id)?;
         self.uniquify_adopted_marker_ids(item_id, &mut normalized)?;
+        let before_markers = self.state.get_markers(item_id)?;
         let updated = self.state.replace_markers(item_id, &normalized)?;
-        self.persist_quotation_file(item_id)?;
+        self.persist_quotation_file(item_id, &before_markers)?;
         self.sync_item_index(item_id)?;
         Ok(updated)
     }
@@ -4340,7 +4359,188 @@ impl LibraryWorkspace {
         format!("clips/{yyyy}/{mm}/{dd}/{item_id}-{file_stem}/")
     }
 
-    fn persist_quotation_file(&self, item_id: &str) -> CoreResult<()> {
+    /// TD-12: true when on-disk quotation bytes carry nothing beyond what the app
+    /// itself would have generated from the pre-mutation marker state. With no
+    /// markers the acceptable forms are the empty serialization, an empty or
+    /// whitespace-only file, and the `ensure_companion_file` empty template —
+    /// anything else is external, SQLite-unreflected content that must be preserved.
+    fn quotation_bytes_match_before_projection(
+        title: &str,
+        before_markers: &[Marker],
+        bytes: &[u8],
+    ) -> bool {
+        if bytes == serialize_quotation_markdown(title, before_markers).as_bytes() {
+            return true;
+        }
+        if before_markers.is_empty() {
+            if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+                return true;
+            }
+            if bytes == format!("# {title}_quotation\n\n").as_bytes() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// TD-12: preserves bytes the app never generated into
+    /// `<stem>_quotation.conflict-<ts>.md` inside the canonical quotation directory.
+    /// Identical bytes already resting in any conflict copy are not duplicated.
+    fn preserve_unreflected_quotation_copy(
+        &self,
+        canonical_dir: &Path,
+        file_stem: &str,
+        bytes: &[u8],
+        now_iso: &str,
+    ) -> CoreResult<()> {
+        let prefix = format!("{file_stem}_quotation.conflict-");
+        if canonical_dir.is_dir() {
+            for entry in fs::read_dir(canonical_dir)? {
+                let entry = entry?;
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix)
+                    && self.is_safe_workspace_regular_file(&entry.path())
+                    && fs::read(entry.path())? == bytes
+                {
+                    return Ok(());
+                }
+            }
+        }
+        fs::create_dir_all(canonical_dir)?;
+        let stamp = now_iso.replace([':', '.'], "-");
+        for attempt in 0..100usize {
+            let suffix = if attempt == 0 {
+                stamp.clone()
+            } else {
+                format!("{stamp}-{attempt}")
+            };
+            let conflict_path = canonical_dir.join(format!("{prefix}{suffix}.md"));
+            if conflict_path.exists() {
+                if self.is_safe_workspace_regular_file(&conflict_path)
+                    && fs::read(&conflict_path)? == bytes
+                {
+                    return Ok(());
+                }
+                continue;
+            }
+            self.write_bytes_verified(&conflict_path, bytes)?;
+            return Ok(());
+        }
+        Err(CoreError::InvalidInput(format!(
+            "could not allocate a quotation conflict filename in {}",
+            canonical_dir.display()
+        )))
+    }
+
+    /// TD-12: atomically renames a quotation file into the safety archive (the same
+    /// `.webclip-migrations` location `purge_items` already removes) and returns the
+    /// actual post-move bytes. Renaming instead of deleting-in-place closes the
+    /// TOCTOU window against an external editor saving in between: whatever bytes
+    /// were truly moved are what the caller verifies. A file recreated at the source
+    /// path after the rename is never touched.
+    fn archive_quotation_file_with_hook(
+        &self,
+        item_id: &str,
+        path: &Path,
+        now_iso: &str,
+        pre_rename_hook: Option<fn(&Path)>,
+    ) -> CoreResult<Option<Vec<u8>>> {
+        if !self.is_safe_workspace_regular_file(path) {
+            return Ok(None);
+        }
+        if let Some(hook) = pre_rename_hook {
+            hook(path);
+        }
+        let archive_path = self.annotation_archive_path(item_id, path, now_iso)?;
+        match fs::rename(path, &archive_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        }
+        let archived_metadata = fs::symlink_metadata(&archive_path)?;
+        if archived_metadata.file_type().is_symlink() {
+            // A last-moment symlink swap never grants access to its target; the moved
+            // symlink itself stays in the safety archive without being followed.
+            return Ok(None);
+        }
+        Ok(Some(fs::read(&archive_path)?))
+    }
+
+    /// TD-12: preserves any SQLite-unreflected bytes of the quotation file at `path`
+    /// as a conflict copy and then retires the file into the safety archive. The
+    /// post-move bytes are verified as well, so content written by an external
+    /// editor during the retirement window is preserved too (deduplicated when
+    /// identical to what was already preserved).
+    fn preserve_then_archive_quotation(
+        &self,
+        request: QuotationRetireRequest<'_, '_>,
+    ) -> CoreResult<()> {
+        let QuotationRetireRequest {
+            item_id,
+            path,
+            canonical_dir,
+            file_stem,
+            title,
+            before_markers,
+            now_iso,
+        } = request;
+        if !self.is_safe_workspace_regular_file(path) {
+            return Ok(());
+        }
+        let existing = fs::read(path)?;
+        if !Self::quotation_bytes_match_before_projection(title, before_markers, &existing) {
+            self.preserve_unreflected_quotation_copy(canonical_dir, file_stem, &existing, now_iso)?;
+        }
+        if let Some(archived) =
+            self.archive_quotation_file_with_hook(item_id, path, now_iso, None)?
+            && !Self::quotation_bytes_match_before_projection(title, before_markers, &archived)
+        {
+            self.preserve_unreflected_quotation_copy(canonical_dir, file_stem, &archived, now_iso)?;
+        }
+        Ok(())
+    }
+
+    /// TD-12: migrates a legacy-only quotation byte-for-byte into the canonical
+    /// location and retires the legacy file through the safety archive. Bytes an
+    /// external editor wrote during the retirement window diverge from the migrated
+    /// copy and are preserved as a conflict copy in the canonical directory; a file
+    /// recreated at the legacy path afterwards is never touched.
+    fn migrate_legacy_quotation_to_canonical_with_hook(
+        &self,
+        item: &ClipItem,
+        canonical_path: &Path,
+        legacy_path: &Path,
+        now_iso: &str,
+        pre_retire_hook: Option<fn(&Path)>,
+    ) -> CoreResult<bool> {
+        // Never overwrite an existing canonical file, and never read an unsafe legacy path.
+        if canonical_path.exists()
+            || legacy_path == canonical_path
+            || !self.is_safe_workspace_regular_file(legacy_path)
+        {
+            return Ok(false);
+        }
+        let stem = Self::annotation_file_stem(item);
+        let legacy_bytes = fs::read(legacy_path)?;
+        self.write_bytes_verified(canonical_path, &legacy_bytes)?;
+        if let Some(archived) =
+            self.archive_quotation_file_with_hook(&item.id, legacy_path, now_iso, pre_retire_hook)?
+            && archived != legacy_bytes
+        {
+            let Some(canonical_dir) = canonical_path.parent() else {
+                return Err(CoreError::InvalidInput(
+                    "canonical quotation path has no parent directory".into(),
+                ));
+            };
+            self.preserve_unreflected_quotation_copy(canonical_dir, &stem, &archived, now_iso)?;
+        }
+        Ok(true)
+    }
+
+    fn persist_quotation_file(&self, item_id: &str, before_markers: &[Marker]) -> CoreResult<()> {
         let Some(item) = self.state.get_item_including_trashed(item_id)? else {
             return Ok(());
         };
@@ -4349,24 +4549,68 @@ impl LibraryWorkspace {
         };
         // TD-12: the same-stem pre-TD-12 compatibility location. Only this exact
         // `_quotation.md` file is ever retired/removed — `_note.md` companions and
-        // unrelated files in the same directory are never touched.
+        // unrelated files in the same directory are never touched. The cleanup applies
+        // to link-only items only: once an item is promoted, anything re-created in
+        // `notes/<id>/` belongs to the 1A rescue/conflict-preservation machinery.
         let stem = Self::annotation_file_stem(&item);
         let legacy_path = self.safe_join(&format!(
             "notes/{}/{}",
             item.id,
             CompanionAnnotationKind::Quotation.file_name(&stem)
         ))?;
+        let is_link_only = item.path.is_empty() || item.link_only.unwrap_or(false);
+        let Some(canonical_dir) = q_path.parent() else {
+            return Err(CoreError::InvalidInput(
+                "canonical quotation path has no parent directory".into(),
+            ));
+        };
+        let canonical_dir = canonical_dir.to_path_buf();
+        let now_iso = current_iso_timestamp();
         let markers = self.state.get_markers(item_id)?;
         if markers.is_empty() {
             // Unsafe (symlinked) paths are skipped rather than followed: removing
             // through a symlinked parent could destroy workspace-external files.
-            if self.is_safe_workspace_regular_file(&q_path) {
-                fs::remove_file(&q_path)?;
-            }
-            if legacy_path != q_path && self.is_safe_workspace_regular_file(&legacy_path) {
-                fs::remove_file(&legacy_path)?;
+            // Bytes the app never generated (external edits never reflected into
+            // SQLite) are preserved as conflict copies before retirement.
+            self.preserve_then_archive_quotation(QuotationRetireRequest {
+                item_id: &item.id,
+                path: &q_path,
+                canonical_dir: &canonical_dir,
+                file_stem: &stem,
+                title: &item.title,
+                before_markers,
+                now_iso: &now_iso,
+            })?;
+            if is_link_only && legacy_path != q_path {
+                self.preserve_then_archive_quotation(QuotationRetireRequest {
+                    item_id: &item.id,
+                    path: &legacy_path,
+                    canonical_dir: &canonical_dir,
+                    file_stem: &stem,
+                    title: &item.title,
+                    before_markers,
+                    now_iso: &now_iso,
+                })?;
             }
         } else {
+            // Preserve SQLite-unreflected bytes before overwriting: the canonical
+            // file normally holds exactly the pre-mutation projection, so clean
+            // flows never produce conflict copies.
+            if self.is_safe_workspace_regular_file(&q_path) {
+                let existing = fs::read(&q_path)?;
+                if !Self::quotation_bytes_match_before_projection(
+                    &item.title,
+                    before_markers,
+                    &existing,
+                ) {
+                    self.preserve_unreflected_quotation_copy(
+                        &canonical_dir,
+                        &stem,
+                        &existing,
+                        &now_iso,
+                    )?;
+                }
+            }
             let md = serialize_quotation_markdown(&item.title, &markers);
             self.ensure_no_symlinked_workspace_path(&q_path)?;
             write_text_atomic(&q_path, &md)?;
@@ -4374,8 +4618,16 @@ impl LibraryWorkspace {
             // succeeded. A write failure must never delete the last on-disk copy —
             // and retirement prevents stale legacy bytes from surfacing as false
             // conflicts during a later link-only promotion (TD-12).
-            if legacy_path != q_path && self.is_safe_workspace_regular_file(&legacy_path) {
-                fs::remove_file(&legacy_path)?;
+            if is_link_only && legacy_path != q_path {
+                self.preserve_then_archive_quotation(QuotationRetireRequest {
+                    item_id: &item.id,
+                    path: &legacy_path,
+                    canonical_dir: &canonical_dir,
+                    file_stem: &stem,
+                    title: &item.title,
+                    before_markers,
+                    now_iso: &now_iso,
+                })?;
             }
         }
         Ok(())
@@ -4895,6 +5147,103 @@ mod tests {
     /// `notes/<id>/`, simulating an unmigrated legacy workspace. Tests written before
     /// TD-12 verified promotion rescue from `notes/<id>/`; relocating keeps that
     /// coverage strict instead of letting the seed silently follow the new layout.
+    /// TD-12 deterministic race reproduction (PR #14 review): when an external editor
+    /// rewrites the legacy quotation between the migration read and the retirement
+    /// rename, the rewritten bytes must survive byte-for-byte as a conflict copy in
+    /// the canonical directory instead of being lost with the retired file.
+    #[test]
+    fn migration_race_preserves_externally_rewritten_legacy_bytes_as_conflict() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "TD12 Migration Race",
+                    "https://example.test/td12-migration-race",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create link-only");
+        let item = created.item.clone();
+        let item_id = item.id.clone();
+        let stem = item
+            .file_stem
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item_id.clone());
+
+        let original_bytes = b"# TD12 Migration Race_quotation\n\n> original legacy quote\n";
+        let legacy_dir = dir.path().join(format!("notes/{item_id}"));
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy dir");
+        let legacy_path = legacy_dir.join(format!("{stem}_quotation.md"));
+        fs::write(&legacy_path, original_bytes).expect("write legacy quotation");
+        let canonical_path = dir
+            .path()
+            .join(format!("quotes/{item_id}/{stem}_quotation.md"));
+
+        let migrated = ws
+            .migrate_legacy_quotation_to_canonical_with_hook(
+                &item,
+                &canonical_path,
+                &legacy_path,
+                "2026-12-15T10:01:00Z",
+                Some(|path: &Path| {
+                    fs::write(path, b"RACE-WRITTEN external editor bytes").expect("race write");
+                }),
+            )
+            .expect("migration with race hook");
+        assert!(migrated, "migration must run");
+
+        // The canonical file holds the originally migrated bytes.
+        assert_eq!(
+            fs::read(&canonical_path).expect("canonical bytes"),
+            original_bytes,
+            "canonical migration must be byte-for-byte"
+        );
+        // The legacy path itself is gone (retired into the archive).
+        assert!(
+            !legacy_path.exists(),
+            "legacy file must be retired from its original path"
+        );
+        // The race-written bytes survive byte-for-byte as a conflict copy in the
+        // canonical directory.
+        let quotes_dir = dir.path().join(format!("quotes/{item_id}"));
+        let conflicts: Vec<_> = fs::read_dir(&quotes_dir)
+            .expect("read quotes dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".conflict-"))
+            .collect();
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "exactly one conflict copy must preserve the race-written bytes: {conflicts:?}"
+        );
+        assert_eq!(
+            fs::read(quotes_dir.join(&conflicts[0])).expect("conflict bytes"),
+            b"RACE-WRITTEN external editor bytes",
+            "race-written content must survive byte-for-byte"
+        );
+        // A file recreated at the legacy path afterwards is never touched.
+        fs::write(&legacy_path, b"recreated after migration").expect("recreate legacy");
+        let migrated_again = ws
+            .migrate_legacy_quotation_to_canonical_with_hook(
+                &item,
+                &canonical_path,
+                &legacy_path,
+                "2026-12-15T10:02:00Z",
+                None,
+            )
+            .expect("second migration call");
+        assert!(
+            !migrated_again,
+            "an existing canonical file must never trigger re-migration"
+        );
+    }
+
     fn relocate_quotation_to_legacy_notes(root: &Path, item_id: &str, stem: &str) {
         let canonical = root.join(format!("quotes/{item_id}/{stem}_quotation.md"));
         let legacy_dir = root.join(format!("notes/{item_id}"));

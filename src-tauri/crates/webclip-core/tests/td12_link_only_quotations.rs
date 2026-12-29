@@ -302,10 +302,13 @@ fn delete_last_marker_removes_canonical_and_legacy_residue() {
     ws.upsert_marker(&m1).unwrap();
 
     // Migration-crash window: both the canonical file and the legacy file exist.
+    // The residue matches the app-generated projection of the pre-deletion marker
+    // state, so both are removed without any conflict copy.
+    let projection = serialize_quotation_markdown("TD12対象", std::slice::from_ref(&m1));
     let canonical = canonical_quotation(dir.path(), &item);
     fs::create_dir_all(canonical.parent().unwrap()).unwrap();
-    fs::write(&canonical, "canonical bytes").unwrap();
-    write_legacy(dir.path(), &item, b"legacy bytes");
+    fs::write(&canonical, &projection).unwrap();
+    write_legacy(dir.path(), &item, projection.as_bytes());
     let note_bytes = "# TD12対象_note\n\n残るノート\n";
     fs::write(note_file(dir.path(), &item), note_bytes).unwrap();
 
@@ -323,6 +326,12 @@ fn delete_last_marker_removes_canonical_and_legacy_residue() {
         fs::read_to_string(note_file(dir.path(), &item)).unwrap(),
         note_bytes,
         "_note.md must remain untouched"
+    );
+    assert!(
+        walkdir_entries(dir.path())
+            .iter()
+            .all(|f| !f.contains(".conflict-")),
+        "projection-consistent residue must not produce conflict copies"
     );
 }
 
@@ -454,5 +463,301 @@ fn purge_link_only_item_removes_quotes_and_notes_dirs() {
     assert!(
         !dir.path().join("notes").join(&item.id).exists(),
         "notes/<id>/ must be removed without residue"
+    );
+}
+
+// --- PR #14 review round -----------------------------------------------------
+
+fn conflict_files_under(dir: &Path) -> Vec<String> {
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".conflict-"))
+        .collect()
+}
+
+// Fix 1 (SEC): an existing symlinked canonical target — file-level or parent-dir —
+// must be refused unconditionally for both annotation kinds.
+#[cfg(unix)]
+#[test]
+fn ensure_companion_file_refuses_symlinked_canonical_target() {
+    use std::os::unix::fs::symlink;
+
+    // (i) The canonical quotation path itself is a symlink to an external file.
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+    let external = tempdir().unwrap();
+    let external_target = external.path().join("external.md");
+    fs::write(&external_target, b"EXTERNAL-BYTES").unwrap();
+    let canonical = canonical_quotation(dir.path(), &item);
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    symlink(&external_target, &canonical).unwrap();
+
+    let result = ws.ensure_companion_file(&item.id, "quotation");
+    assert!(
+        result.is_err(),
+        "a symlinked canonical quotation file must be refused, got {result:?}"
+    );
+    assert_eq!(
+        fs::read(&external_target).unwrap(),
+        b"EXTERNAL-BYTES",
+        "external content must be unmodified"
+    );
+
+    // (ii) The canonical note path itself is a symlink (note kind shares the guard).
+    let note = note_file(dir.path(), &item);
+    fs::create_dir_all(note.parent().unwrap()).unwrap();
+    symlink(&external_target, &note).unwrap();
+    let note_result = ws.ensure_companion_file(&item.id, "note");
+    assert!(
+        note_result.is_err(),
+        "a symlinked canonical note file must be refused, got {note_result:?}"
+    );
+
+    // (iii) A symlinked parent directory of the canonical path is refused as well.
+    let dir2 = tempdir().unwrap();
+    let mut ws2 = LibraryWorkspace::open(dir2.path()).unwrap();
+    let item2 = ingest_link_only(&mut ws2);
+    let external2 = tempdir().unwrap();
+    fs::create_dir_all(dir2.path().join("quotes")).unwrap();
+    symlink(external2.path(), dir2.path().join("quotes").join(&item2.id)).unwrap();
+    let parent_result = ws2.ensure_companion_file(&item2.id, "quotation");
+    assert!(
+        parent_result.is_err(),
+        "a symlinked canonical parent dir must be refused"
+    );
+}
+
+// Fix 2: after promotion, `notes/<id>/` is outside the write path — recreated files
+// there belong to the 1A rescue/conflict machinery and must never be touched by
+// marker persistence.
+#[test]
+fn promoted_item_marker_writes_never_touch_legacy_notes_quotation() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+    let m1 = marker("m1", &item.id, 10.0, "昇格前の引用", None);
+    ws.upsert_marker(&m1).unwrap();
+    assert_eq!(promote_to_full_clip(&mut ws).id, item.id);
+
+    // An external editor recreates the compatibility file after promotion.
+    let legacy = legacy_quotation(dir.path(), &item);
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    let external_bytes = b"external editor content saved after promotion";
+    fs::write(&legacy, external_bytes).unwrap();
+
+    let m2 = marker("m2", &item.id, 20.0, "昇格後の引用", None);
+    ws.upsert_marker(&m2).unwrap();
+    assert_eq!(
+        fs::read(&legacy).unwrap(),
+        external_bytes,
+        "upsert must not touch the recreated legacy file of a promoted item"
+    );
+
+    ws.delete_marker(&item.id, "m1").unwrap();
+    ws.delete_marker(&item.id, "m2").unwrap();
+    assert_eq!(
+        fs::read(&legacy).unwrap(),
+        external_bytes,
+        "zero-marker deletion must not touch the recreated legacy file of a promoted item"
+    );
+}
+
+// Fix 3 (clean path): migration without a race leaves no conflict copy, and purge
+// removes the safety archive along with the item.
+#[test]
+fn migration_without_race_leaves_no_conflict_and_purge_removes_archive() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+    let source = marker("legacy-q", &item.id, 10.0, "移行される引用", None);
+    write_legacy(
+        dir.path(),
+        &item,
+        serialize_quotation_markdown("TD12対象", std::slice::from_ref(&source)).as_bytes(),
+    );
+
+    ws.ensure_companion_file(&item.id, "quotation").unwrap();
+    let quotes_dir = dir.path().join("quotes").join(&item.id);
+    assert!(
+        conflict_files_under(&quotes_dir).is_empty(),
+        "clean migration must not produce conflict copies"
+    );
+    let archive_dir = dir
+        .path()
+        .join(".webclip-migrations/link-only-promotion/archived");
+    assert!(
+        walkdir_entries(&archive_dir)
+            .iter()
+            .any(|f| f.contains("_quotation.md.archived-")),
+        "the retired legacy file must rest in the safety archive: {:?}",
+        walkdir_entries(&archive_dir)
+    );
+
+    ws.trash_items(std::slice::from_ref(&item.id), NOW, "viewer")
+        .unwrap();
+    ws.purge_items(std::slice::from_ref(&item.id)).unwrap();
+    assert!(
+        !archive_dir.exists() || walkdir_entries(&archive_dir).is_empty(),
+        "purge must remove the safety archive with the item"
+    );
+}
+
+// Fix 4a: externally-added, SQLite-unreflected quotation bytes in the canonical file
+// are preserved byte-for-byte as a conflict copy when the viewer overwrites.
+#[test]
+fn upsert_preserves_unreflected_canonical_bytes_as_conflict() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+
+    // The canonical file carries content the app never wrote (no markers in state).
+    let canonical = canonical_quotation(dir.path(), &item);
+    fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+    let external_bytes = "# custom\n\n> 外部の引用A\n".as_bytes();
+    fs::write(&canonical, external_bytes).unwrap();
+
+    let m1 = marker("m1", &item.id, 10.0, "Viewer からの引用B", None);
+    ws.upsert_marker(&m1).unwrap();
+
+    assert_eq!(
+        fs::read_to_string(&canonical).unwrap(),
+        serialize_quotation_markdown("TD12対象", std::slice::from_ref(&m1)),
+        "the canonical file must be overwritten with the new projection"
+    );
+    let quotes_dir = canonical.parent().unwrap();
+    let conflicts = conflict_files_under(quotes_dir);
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "unreflected bytes must be preserved as exactly one conflict copy: {conflicts:?}"
+    );
+    assert_eq!(
+        fs::read(quotes_dir.join(&conflicts[0])).unwrap(),
+        external_bytes,
+        "conflict copy must preserve the unreflected bytes byte-for-byte"
+    );
+}
+
+// Fix 4b: unreflected bytes in the legacy compatibility file are preserved on both
+// upsert-driven retirement and final-marker deletion.
+#[test]
+fn unreflected_legacy_bytes_preserved_on_upsert_and_final_delete() {
+    // (i) upsert-driven retirement.
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+    let external_legacy = "> 未反映の引用\n\nexternal legacy note\n".as_bytes();
+    write_legacy(dir.path(), &item, external_legacy);
+
+    let m1 = marker("m1", &item.id, 10.0, "状態にある引用", None);
+    ws.upsert_marker(&m1).unwrap();
+    let quotes_dir = dir.path().join("quotes").join(&item.id);
+    let conflicts = conflict_files_under(&quotes_dir);
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "unreflected legacy bytes must be preserved on upsert: {conflicts:?}"
+    );
+    assert_eq!(
+        fs::read(quotes_dir.join(&conflicts[0])).unwrap(),
+        external_legacy,
+        "conflict copy must carry the legacy bytes byte-for-byte"
+    );
+    assert!(
+        !legacy_quotation(dir.path(), &item).exists(),
+        "the legacy file itself must be retired"
+    );
+
+    // (ii) final-marker deletion with unreflected legacy residue.
+    let dir2 = tempdir().unwrap();
+    let mut ws2 = LibraryWorkspace::open(dir2.path()).unwrap();
+    let item2 = ingest_link_only(&mut ws2);
+    let m2 = marker("m1", &item2.id, 10.0, "消える引用", None);
+    ws2.upsert_marker(&m2).unwrap();
+    let external2 = b"unreflected legacy bytes for deletion case";
+    write_legacy(dir2.path(), &item2, external2);
+
+    ws2.delete_marker(&item2.id, "m1").unwrap();
+    let quotes_dir2 = dir2.path().join("quotes").join(&item2.id);
+    let conflicts2 = conflict_files_under(&quotes_dir2);
+    assert_eq!(
+        conflicts2.len(),
+        1,
+        "unreflected legacy bytes must be preserved on final deletion: {conflicts2:?}"
+    );
+    assert_eq!(
+        fs::read(quotes_dir2.join(&conflicts2[0])).unwrap(),
+        external2,
+        "conflict copy must carry the legacy bytes byte-for-byte"
+    );
+    assert!(!legacy_quotation(dir2.path(), &item2).exists());
+}
+
+// Fix 4b': zero-marker deletion also preserves unreflected bytes sitting in the
+// canonical file itself.
+#[test]
+fn zero_marker_delete_preserves_unreflected_canonical_bytes() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+    let m1 = marker("m1", &item.id, 10.0, "消える引用", None);
+    ws.upsert_marker(&m1).unwrap();
+
+    // An external editor rewrites the canonical file after the projection.
+    let canonical = canonical_quotation(dir.path(), &item);
+    let external_bytes = b"external rewrite of the canonical quotation file";
+    fs::write(&canonical, external_bytes).unwrap();
+
+    ws.delete_marker(&item.id, "m1").unwrap();
+    assert!(
+        !canonical.exists(),
+        "the canonical file must be removed with the last marker"
+    );
+    let quotes_dir = dir.path().join("quotes").join(&item.id);
+    let conflicts = conflict_files_under(&quotes_dir);
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "the external rewrite must be preserved as a conflict copy: {conflicts:?}"
+    );
+    assert_eq!(
+        fs::read(quotes_dir.join(&conflicts[0])).unwrap(),
+        external_bytes,
+        "conflict copy must carry the external bytes byte-for-byte"
+    );
+}
+
+// Fix 4c: the standard flow — empty template created by `ensure_companion_file`,
+// then the first upsert — must not produce any conflict copy.
+#[test]
+fn template_only_canonical_produces_no_conflict_on_first_upsert() {
+    let dir = tempdir().unwrap();
+    let mut ws = LibraryWorkspace::open(dir.path()).unwrap();
+    let item = ingest_link_only(&mut ws);
+
+    ws.ensure_companion_file(&item.id, "quotation").unwrap();
+    let canonical = canonical_quotation(dir.path(), &item);
+    assert_eq!(
+        fs::read_to_string(&canonical).unwrap(),
+        "# TD12対象_quotation\n\n",
+        "ensure must create the empty template"
+    );
+
+    let m1 = marker("m1", &item.id, 10.0, "初めての引用", None);
+    ws.upsert_marker(&m1).unwrap();
+    assert_eq!(
+        fs::read_to_string(&canonical).unwrap(),
+        serialize_quotation_markdown("TD12対象", std::slice::from_ref(&m1))
+    );
+    let quotes_dir = dir.path().join("quotes").join(&item.id);
+    assert!(
+        conflict_files_under(&quotes_dir).is_empty(),
+        "the template-only flow must not produce conflict copies"
     );
 }
