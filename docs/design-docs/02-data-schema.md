@@ -33,8 +33,8 @@
 │     │  └─ <child_id>.{html,md}
 │     ├─ <file_stem>_quotation.md                     # 引用コンパニオン MD
 │     └─ <file_stem>_note.md                          # 独立メモコンパニオン MD
-├─ notes/<id>/<file_stem>_note.md                     # リンクのみアイテム用メモ
-├─ quotes/<id>/<file_stem>_quotation.md               # リンクのみアイテム用引用
+├─ notes/<id>/<file_stem>_note.md                     # リンクのみアイテム用メモ（同位置の `*_quotation.md` は pre-TD-12 互換配置。現行は書き込まず昇格・移行時に救済）
+├─ quotes/<id>/<file_stem>_quotation.md               # リンクのみアイテム用引用（現行の正規書込先）
 ├─ .webclip-migrations/link-only-promotion/<id>.json  # 昇格中断再開用の一時ジャーナル（正本ではなく完了後削除）
 ├─ .webclip-migrations/link-only-promotion/archived/<id>/  # 昇格で退避した旧注記の安全アーカイブ（完全削除時に除去）
 └─ cache/

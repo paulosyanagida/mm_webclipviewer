@@ -4024,12 +4024,42 @@ impl LibraryWorkspace {
         let path = path_opt.ok_or_else(|| CoreError::PathTraversal {
             path: item.path.clone(),
         })?;
-        if !path.exists() {
+        // TD-12: link-only quotations migrate non-destructively from the pre-TD-12
+        // compatibility location. When the canonical `quotes/<id>/` file is absent
+        // but a workspace-internal, non-symlink legacy `notes/<id>/` file exists, its
+        // bytes are atomically copied with read-back verification and the legacy file
+        // is retired only after the copy verified — never overwritten if the
+        // canonical file already exists, never replaced by an empty template.
+        let mut migrated = false;
+        if kind == "quotation"
+            && !path.exists()
+            && (item.path.is_empty() || item.link_only.unwrap_or(false))
+        {
+            let stem = Self::annotation_file_stem(&item);
+            let legacy_path = self.safe_join(&format!(
+                "notes/{}/{}",
+                item.id,
+                CompanionAnnotationKind::Quotation.file_name(&stem)
+            ))?;
+            if legacy_path != path && self.is_safe_workspace_regular_file(&legacy_path) {
+                let legacy_bytes = fs::read(&legacy_path)?;
+                self.write_bytes_verified(&path, &legacy_bytes)?;
+                // Retirement is gated on the same safety check as the read: a path
+                // that turned unsafe in between is left in place rather than removed
+                // through a symlink.
+                if self.is_safe_workspace_regular_file(&legacy_path) {
+                    fs::remove_file(&legacy_path)?;
+                }
+                migrated = true;
+            }
+        }
+        if !migrated && !path.exists() {
             let initial = if kind == "quotation" {
                 format!("# {}_quotation\n\n", item.title)
             } else {
                 format_note_for_disk(&item.title, "")
             };
+            self.ensure_no_symlinked_workspace_path(&path)?;
             write_text_atomic(&path, &initial)?;
             if kind != "quotation" {
                 // Persist the exact file-state triple so the recreated file is recognized
@@ -4317,14 +4347,36 @@ impl LibraryWorkspace {
         let Some(q_path) = self.resolve_quotation_path(&item)? else {
             return Ok(());
         };
+        // TD-12: the same-stem pre-TD-12 compatibility location. Only this exact
+        // `_quotation.md` file is ever retired/removed — `_note.md` companions and
+        // unrelated files in the same directory are never touched.
+        let stem = Self::annotation_file_stem(&item);
+        let legacy_path = self.safe_join(&format!(
+            "notes/{}/{}",
+            item.id,
+            CompanionAnnotationKind::Quotation.file_name(&stem)
+        ))?;
         let markers = self.state.get_markers(item_id)?;
         if markers.is_empty() {
-            if q_path.exists() {
+            // Unsafe (symlinked) paths are skipped rather than followed: removing
+            // through a symlinked parent could destroy workspace-external files.
+            if self.is_safe_workspace_regular_file(&q_path) {
                 fs::remove_file(&q_path)?;
+            }
+            if legacy_path != q_path && self.is_safe_workspace_regular_file(&legacy_path) {
+                fs::remove_file(&legacy_path)?;
             }
         } else {
             let md = serialize_quotation_markdown(&item.title, &markers);
+            self.ensure_no_symlinked_workspace_path(&q_path)?;
             write_text_atomic(&q_path, &md)?;
+            // Retire the legacy compatibility file only after the canonical write
+            // succeeded. A write failure must never delete the last on-disk copy —
+            // and retirement prevents stale legacy bytes from surfacing as false
+            // conflicts during a later link-only promotion (TD-12).
+            if legacy_path != q_path && self.is_safe_workspace_regular_file(&legacy_path) {
+                fs::remove_file(&legacy_path)?;
+            }
         }
         Ok(())
     }
@@ -4435,7 +4487,11 @@ impl LibraryWorkspace {
             .unwrap_or(&item.id);
         let file_name = format!("{stem}_quotation.md");
         if item.path.is_empty() || item.link_only.unwrap_or(false) {
-            let dir = self.safe_join(&format!("notes/{}", item.id))?;
+            // TD-12: link-only quotations are canonically placed in `quotes/<id>/`.
+            // `notes/<id>/<stem>_quotation.md` is the pre-TD-12 compatibility location,
+            // still read/rescued by the promotion migration and non-destructively
+            // migrated by `ensure_companion_file` / `persist_quotation_file`.
+            let dir = self.safe_join(&format!("quotes/{}", item.id))?;
             return Ok(Some(dir.join(file_name)));
         }
         let dir = self.safe_join(&item.path)?;
@@ -4832,6 +4888,19 @@ mod tests {
             manual: None,
         })
         .expect("upsert test marker");
+    }
+
+    /// Moves a quotation file seeded by the current (post-TD-12) build from the
+    /// canonical `quotes/<id>/` location into the pre-TD-12 compatibility location
+    /// `notes/<id>/`, simulating an unmigrated legacy workspace. Tests written before
+    /// TD-12 verified promotion rescue from `notes/<id>/`; relocating keeps that
+    /// coverage strict instead of letting the seed silently follow the new layout.
+    fn relocate_quotation_to_legacy_notes(root: &Path, item_id: &str, stem: &str) {
+        let canonical = root.join(format!("quotes/{item_id}/{stem}_quotation.md"));
+        let legacy_dir = root.join(format!("notes/{item_id}"));
+        fs::create_dir_all(&legacy_dir).expect("mkdir legacy notes dir");
+        fs::rename(&canonical, legacy_dir.join(format!("{stem}_quotation.md")))
+            .expect("relocate quotation to pre-TD-12 legacy location");
     }
 
     fn search_result_ids(ws: &LibraryWorkspace, term: &str) -> Vec<String> {
@@ -5800,6 +5869,12 @@ mod tests {
                     None,
                 );
             }
+            if has_quote {
+                // TD-12: the seed wrote the canonical `quotes/<id>/` layout; move it
+                // to the pre-TD-12 compatibility location so this test keeps
+                // verifying legacy rescue exactly as written.
+                relocate_quotation_to_legacy_notes(dir.path(), &item_id, &stem);
+            }
             let legacy_note_bytes = has_note.then(|| {
                 fs::read(dir.path().join(format!("notes/{item_id}/{stem}_note.md")))
                     .expect("read legacy note bytes")
@@ -6067,17 +6142,15 @@ mod tests {
             Some("旧引用メモ"),
         );
 
-        let old_quote_in_notes = dir
-            .path()
-            .join(format!("notes/{item_id}/{stem}_quotation.md"));
-        assert!(old_quote_in_notes.exists());
-        let quotes_dir = dir.path().join(format!("quotes/{item_id}"));
-        fs::create_dir_all(&quotes_dir).expect("mkdir quotes legacy dir");
-        fs::rename(
-            &old_quote_in_notes,
-            quotes_dir.join(format!("{stem}_quotation.md")),
-        )
-        .expect("move quotation to canonical legacy dir");
+        // TD-12: the seed already writes the schema-intended `quotes/<id>/` layout,
+        // so the quotation is in place without the simulating rename earlier
+        // versions needed. The open-time rescue verification below is unchanged.
+        assert!(
+            dir.path()
+                .join(format!("quotes/{item_id}/{stem}_quotation.md"))
+                .exists(),
+            "seeded quotation must exist at the canonical quotes/<id>/ location"
+        );
 
         let clip_rel = format!("clips/2026/12/15/{item_id}-{stem}/");
         let clip_dir = dir.path().join(&clip_rel);
@@ -6486,6 +6559,8 @@ mod tests {
             "ジャーナル再開引用",
             Some("ジャーナル引用メモ"),
         );
+        // TD-12: keep verifying pre-TD-12 legacy rescue — see the helper.
+        relocate_quotation_to_legacy_notes(dir.path(), &item_id, &stem);
         let before = ws
             .state()
             .get_item_including_trashed(&item_id)
@@ -8272,6 +8347,9 @@ mod tests {
             manual: None,
         })
         .expect("write legacy quotation");
+        // TD-12: keep verifying pre-TD-12 legacy rescue — the authoritative file of
+        // an unmigrated workspace lives at the compatibility location.
+        relocate_quotation_to_legacy_notes(dir.path(), &item_id, &stem);
         let target_rel = LibraryWorkspace::clip_rel_path("2026-12-15", &item_id, &stem);
         let journal = ws
             .begin_link_only_promotion(&item, &target_rel, "2026-12-15T10:01:00Z")
