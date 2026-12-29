@@ -79,9 +79,14 @@ for (const target of TARGETS) {
       await expect(colorMenu.getByRole('menuitemcheckbox')).toHaveCount(13);
       await page.keyboard.press('Escape');
 
-      // Card view toggle
-      await page.getByRole('button', { name: 'カード表示へ切替' }).click();
-      await expect(page.getByRole('button', { name: 'リスト表示へ切替' })).toHaveAttribute(
+      // Card view segmented control (UI-2A: single toggle -> 2-button `.vw-view-seg`)
+      await page.getByRole('button', { name: 'カード表示', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'カード表示', exact: true })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      await page.getByRole('button', { name: 'リスト表示', exact: true }).click();
+      await expect(page.getByRole('button', { name: 'リスト表示', exact: true })).toHaveAttribute(
         'aria-pressed',
         'true',
       );
@@ -435,6 +440,8 @@ for (const target of TARGETS) {
       );
       expect(childPaddingLeft).toBe('44px');
 
+      // UI-2A: reorder buttons reveal on row hover (opacity 0 + pointer-events none at rest)
+      await firstChildRow.hover();
       await page.getByRole('button', { name: '1. 行送りと行長の基準 を下へ移動' }).click();
       await expect(page.getByRole('heading', { level: 1 })).toContainText(
         '2. 約物と禁則処理の設計',
@@ -443,9 +450,14 @@ for (const target of TARGETS) {
       await expect(page.getByRole('heading', { level: 1 })).toContainText('1. 行送りと行長の基準');
 
       // 2. Multi-select -> 2-tier bulk bar -> Soft delete -> Trash -> Native <dialog role="alertdialog"> permanent purge
+      // UI-2A: corner checkboxes reveal on row hover — hover each row first
+      await page
+        .getByRole('option', { name: /SQLite FTS5 trigram で日本語全文検索を組む/ })
+        .hover();
       await page
         .getByRole('checkbox', { name: 'SQLite FTS5 trigram で日本語全文検索を組む を選択' })
         .click();
+      await page.getByRole('option', { name: /Tauri 2 のIPCを薄く保つ設計メモ/ }).hover();
       await page.getByRole('checkbox', { name: 'Tauri 2 のIPCを薄く保つ設計メモ を選択' }).click();
 
       const bulkRegion = page.getByRole('region', { name: '一括操作' });

@@ -11,6 +11,7 @@ import {
   useRef,
   useState,
 } from 'react';
+import { resolveImageDisplaySrc } from '../core/security/htmlIsolation';
 import {
   type BundleChild,
   type ClipFormat,
@@ -25,28 +26,44 @@ import {
   type ParsedSearchQuery,
   type ProvisionalReason,
   type QueryCompleteness,
+  type RuntimeCapabilities,
   type SortOption,
 } from '../core/types/clip';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  BookFormatIcon,
   CheckIcon,
-  ChevronDownIcon,
-  ChevronRightIcon,
   CloseIcon,
+  FileFormatIcon,
   FilterIcon,
   FolderIcon,
   GridIcon,
+  ImageFormatIcon,
+  LayersIcon,
   ListIcon,
   NoteIcon,
   PaletteIcon,
+  PdfFormatIcon,
   RestoreIcon,
   SearchIcon,
   SortIcon,
   TagIcon,
   TrashIcon,
+  VideoFormatIcon,
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
+
+/** UI-2A: per-format monoline glyphs for the inline-SVG thumbnail fallback
+ *  (mm_2.0_ui b1b86733 `FMT` icon mapping). */
+const FORMAT_GLYPHS = {
+  html: FileFormatIcon,
+  pdf: PdfFormatIcon,
+  image: ImageFormatIcon,
+  video: VideoFormatIcon,
+  epub: BookFormatIcon,
+  bundle: LayersIcon,
+} as const;
 
 export const FORMAT_LABELS: Readonly<Record<ClipFormat, string>> = {
   html: 'HTML',
@@ -172,6 +189,7 @@ export interface ListPaneProps {
   readonly onRestoreItems: (ids: readonly string[]) => void;
   readonly onRequestPurgeItems: (ids: readonly string[]) => void;
   readonly onRetry: () => void;
+  readonly capabilities?: RuntimeCapabilities | null;
 }
 
 /**
@@ -243,6 +261,7 @@ export function ListPane({
   onRestoreItems,
   onRequestPurgeItems,
   onRetry,
+  capabilities = null,
 }: ListPaneProps) {
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [bulkMenu, setBulkMenu] = useState<BulkMenu>(null);
@@ -292,6 +311,24 @@ export function ListPane({
   );
 
   const flatCollections = useMemo(() => flattenCollections(collections), [collections]);
+
+  // UI-2A: the count row leads with the current navigation scope name
+  // (mm_2.0_ui b1b86733 `navLabel` resolution order).
+  const navLabel = useMemo(() => {
+    if (nav === 'all') return 'すべて';
+    if (nav === 'unread') return '未読';
+    if (nav === 'fav') return 'お気に入り';
+    if (nav === 'noted') return 'メモ付き';
+    if (nav === 'trash') return 'ゴミ箱';
+    if (nav.startsWith('col-')) {
+      return flatCollections.find((c) => c.id === nav.slice(4))?.name ?? 'コレクション';
+    }
+    if (nav.startsWith('tag-')) return `#${nav.slice(4)}`;
+    if (nav.startsWith('color-')) {
+      return COLOR_LABELS[nav.slice(6) as MarkerColor] ?? '色';
+    }
+    return 'すべて';
+  }, [nav, flatCollections]);
 
   const expandedSet = useMemo(() => new Set(expandedBundleIds), [expandedBundleIds]);
   const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
@@ -380,8 +417,9 @@ export function ListPane({
     count: virtualCount,
     getScrollElement: () => scrollParentRef.current,
     estimateSize: (index) => {
-      if (viewMode === 'card') return 168;
-      return resolveListRow(index).kind === 'bundle_child' ? 40 : 76;
+      if (viewMode === 'card') return 208;
+      // UI-2A: two-line child rows measure ~56px; item rows stay at the REQ-LIST 76px grid.
+      return resolveListRow(index).kind === 'bundle_child' ? 56 : 76;
     },
     measureElement: (el, _entry, instance) => {
       const h = el.getBoundingClientRect().height;
@@ -569,6 +607,44 @@ export function ListPane({
       });
   };
 
+  /** UI-2A: 44×32 thumbnail — safe cover image when resolvable, otherwise the
+   *  per-format inline-SVG glyph fallback (zero external assets, semantic tokens). */
+  const renderThumb = (it: ClipItem) => {
+    const src = resolveImageDisplaySrc(it, capabilities?.runtime);
+    const Glyph = FORMAT_GLYPHS[it.format];
+    return (
+      <span className="vw-thumb" title={FORMAT_LABELS[it.format]}>
+        {src ? (
+          <img className="vw-thumb-img" src={src} alt="" loading="lazy" />
+        ) : (
+          <span className="vw-thumb-glyph" aria-hidden="true">
+            <Glyph size={16} />
+          </span>
+        )}
+      </span>
+    );
+  };
+
+  const renderRowCheck = (it: ClipItem) => {
+    const isChecked = checkedSet.has(it.id);
+    return (
+      <input
+        type="checkbox"
+        checked={isChecked}
+        aria-label={`${it.title} を選択`}
+        className={`vw-row-check${isChecked ? ' is-checked' : ''}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          shiftCheckRef.current = e.shiftKey;
+        }}
+        onChange={() => {
+          onToggleCheckItem(it.id, { shift: shiftCheckRef.current });
+          shiftCheckRef.current = false;
+        }}
+      />
+    );
+  };
+
   const renderEntryCard = (entry: ListEntry) => {
     const it = entry.item;
     const selected = selectedId === it.id;
@@ -584,42 +660,109 @@ export function ListPane({
         ? `${it.pages}p`
         : (it.duration ?? '');
 
+    const subLine = (
+      <div className="vw-row-sub">
+        <span className="vw-fmt-badge">
+          <span className="vw-control-label">{FORMAT_LABELS[it.format]}</span>
+        </span>
+        {it.host && (
+          <>
+            <span className="vw-row-host">{it.host}</span>
+            <span aria-hidden="true">·</span>
+          </>
+        )}
+        <span>{it.saved.slice(5).replace('-', '/')}</span>
+        {auxMeta && viewMode !== 'card' && (
+          <>
+            <span aria-hidden="true">·</span>
+            <span>{auxMeta}</span>
+          </>
+        )}
+        <span className="vw-row-flags">
+          {entry.quoteCount > 0 && (
+            <span title={`引用 ${entry.quoteCount}`}>❞ {entry.quoteCount}</span>
+          )}
+          {entry.hasNote && (
+            <span role="img" title="メモあり" aria-label="メモあり">
+              <NoteIcon size={12} />
+            </span>
+          )}
+          {it.fav && <span title="お気に入り">★</span>}
+        </span>
+      </div>
+    );
+
+    if (viewMode === 'card') {
+      // UI-2A card: 16:10 cover with inline-SVG fallback, corner checkbox (4px/4px),
+      // bottom-right page/duration pill — zero overlap via measureElement-driven rows.
+      const src = resolveImageDisplaySrc(it, capabilities?.runtime);
+      const Glyph = FORMAT_GLYPHS[it.format];
+      const pill = isBundle
+        ? childCount > 0
+          ? `${childCount} ページ`
+          : null
+        : it.pages
+          ? `${it.pages}p`
+          : (it.duration ?? null);
+      return (
+        <div
+          key={it.id}
+          className={`vw-row is-card${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
+        >
+          <div className="vw-card-thumb">
+            {src ? (
+              <img className="vw-thumb-img" src={src} alt="" loading="lazy" />
+            ) : (
+              <span className="vw-card-thumb-glyph" aria-hidden="true">
+                <Glyph size={28} />
+              </span>
+            )}
+            {renderRowCheck(it)}
+            {pill && <span className="vw-card-pill">{pill}</span>}
+          </div>
+          <button
+            type="button"
+            role="option"
+            aria-selected={selected}
+            className="vw-row-main"
+            onClick={(e) => handleRowPrimaryClick(e, it.id)}
+          >
+            <div className="vw-row-body">
+              <div className="vw-row-title">{it.title}</div>
+              {subLine}
+            </div>
+          </button>
+        </div>
+      );
+    }
+
+    // UI-2A list row: 2-col grid (44px tile + fluid body) — the title left edge never
+    // moves, because the corner checkbox overlays the thumbnail instead of shifting layout.
     return (
       <div
         key={it.id}
-        className={`vw-row${viewMode === 'card' ? ' is-card' : ''}${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
+        className={`vw-row${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
       >
-        <input
-          type="checkbox"
-          checked={isChecked}
-          aria-label={`${it.title} を選択`}
-          className={`vw-row-check${isChecked ? ' is-checked' : ''}`}
-          onClick={(e) => {
-            e.stopPropagation();
-            shiftCheckRef.current = e.shiftKey;
-          }}
-          onChange={() => {
-            onToggleCheckItem(it.id, { shift: shiftCheckRef.current });
-            shiftCheckRef.current = false;
-          }}
-        />
-
-        {isBundle && viewMode === 'list' && (
-          <button
-            type="button"
-            className="vw-bundle-toggle"
-            aria-expanded={isExpanded}
-            aria-label={isExpanded ? `${it.title} を折りたたむ` : `${it.title} を展開`}
-            title={isExpanded ? '子ページを折りたたむ (←)' : '子ページを展開 (→)'}
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleBundleExpand(it.id);
-            }}
-          >
-            {isExpanded ? <ChevronDownIcon size={12} /> : <ChevronRightIcon size={12} />}
-          </button>
-        )}
-
+        <div className="vw-row-tile">
+          {isBundle ? (
+            <button
+              type="button"
+              className="vw-thumb-bundle-btn"
+              aria-expanded={isExpanded}
+              aria-label={isExpanded ? `${it.title} を折りたたむ` : `${it.title} を展開`}
+              title={isExpanded ? '子ページを折りたたむ (←)' : '子ページを展開 (→)'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleBundleExpand(it.id);
+              }}
+            >
+              {renderThumb(it)}
+            </button>
+          ) : (
+            renderThumb(it)
+          )}
+          {renderRowCheck(it)}
+        </div>
         <button
           type="button"
           role="option"
@@ -627,46 +770,9 @@ export function ListPane({
           className="vw-row-main"
           onClick={(e) => handleRowPrimaryClick(e, it.id)}
         >
-          {viewMode === 'card' && (
-            <div className="vw-card-thumb" aria-hidden="true">
-              {it.coverUrl ? (
-                <img src={it.coverUrl} alt="" loading="lazy" />
-              ) : (
-                <span className="vw-card-thumb-fmt">{FORMAT_LABELS[it.format]}</span>
-              )}
-            </div>
-          )}
           <div className="vw-row-body">
             <div className="vw-row-title">{it.title}</div>
-            <div className="vw-row-sub">
-              <span className="vw-fmt-badge">
-                <span className="vw-control-label">{FORMAT_LABELS[it.format]}</span>
-              </span>
-              {it.host && (
-                <>
-                  <span className="vw-row-host">{it.host}</span>
-                  <span aria-hidden="true">·</span>
-                </>
-              )}
-              <span>{it.saved.slice(5).replace('-', '/')}</span>
-              {auxMeta && (
-                <>
-                  <span aria-hidden="true">·</span>
-                  <span>{auxMeta}</span>
-                </>
-              )}
-              <span className="vw-row-flags">
-                {entry.quoteCount > 0 && (
-                  <span title={`引用 ${entry.quoteCount}`}>❞ {entry.quoteCount}</span>
-                )}
-                {entry.hasNote && (
-                  <span role="img" title="メモあり" aria-label="メモあり">
-                    <NoteIcon size={12} />
-                  </span>
-                )}
-                {it.fav && <span title="お気に入り">★</span>}
-              </span>
-            </div>
+            {subLine}
             {entry.matchReason && (
               <div className="vw-row-match">
                 {entry.matchReason}一致: {entry.matchSnippet}
@@ -686,15 +792,15 @@ export function ListPane({
   ) => {
     const isSelected = selectedId === parent.id && activeBundleChildId === child.id;
     const isDragOver = dragOverChildId === child.id;
+    // UI-2A: two-line child rows — title (1-line ellipsis) over host/date/page/fav meta.
+    // No number badge, no dummy checkbox (bulk operations are top-level-ClipItem only);
+    // reorder buttons reveal on hover/focus/coarse-pointer, drag & drop stays available.
     return (
       <div
         key={child.id}
         data-bundle-child-id={child.id}
         className={`vw-child-row${isSelected ? ' is-selected' : ''}${isDragOver ? ' is-drag-over' : ''}`}
       >
-        <span className="vw-child-check" aria-hidden="true">
-          {index + 1}
-        </span>
         <button
           type="button"
           role="option"
@@ -713,9 +819,31 @@ export function ListPane({
             setDragOverChildId(null);
           }}
         >
-          <span className="vw-child-title">{child.title}</span>
-          <span className="vw-child-page">
-            {index + 1}/{total}
+          <span className="vw-child-lines">
+            <span className="vw-child-title">{child.title}</span>
+            <span className="vw-child-sub">
+              {child.host && (
+                <>
+                  <span className="vw-child-host">{child.host}</span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              <span>{child.saved.slice(5).replace('-', '/')}</span>
+              <span aria-hidden="true">·</span>
+              <span className="vw-child-page">
+                {index + 1}/{total}
+              </span>
+              {child.fav && (
+                <span
+                  className="vw-child-fav"
+                  role="img"
+                  title="お気に入り"
+                  aria-label="お気に入り"
+                >
+                  ★
+                </span>
+              )}
+            </span>
           </span>
         </button>
         <div className="vw-child-reorder">
@@ -825,35 +953,13 @@ export function ListPane({
             ))}
           </div>
         )}
-      </div>
 
-      {/* 3MEMO toolbar: exact cluster order [sort][filter 形式][tag タグ][palette 色] + [list/card] */}
-      <div className="vw-list-meta" ref={toolbarRef}>
-        <div className="vw-count-group">
-          <output className="vw-count" aria-label="件数">
-            {totalCount}
-          </output>
-          {completeness === 'provisional' && (
-            <span
-              className="vw-provisional-badge"
-              role="status"
-              aria-label={
-                provisionalReason
-                  ? PROVISIONAL_REASON_LABELS[provisionalReason]
-                  : '暫定結果を表示しています'
-              }
-              title={
-                provisionalReason
-                  ? PROVISIONAL_REASON_LABELS[provisionalReason]
-                  : '暫定結果を表示しています'
-              }
-            >
-              暫定
-            </span>
-          )}
-        </div>
-
-        <div className="vw-filter-cluster" role="toolbar" aria-label="並び替えと絞り込み">
+        <div
+          className="vw-tool-row"
+          ref={toolbarRef}
+          role="toolbar"
+          aria-label="並び替えと絞り込み"
+        >
           <div className="vw-menu-anchor">
             <button
               type="button"
@@ -888,7 +994,6 @@ export function ListPane({
               </div>
             )}
           </div>
-
           <div className="vw-menu-anchor">
             <button
               type="button"
@@ -938,7 +1043,6 @@ export function ListPane({
               </div>
             )}
           </div>
-
           <div className="vw-menu-anchor">
             <button
               type="button"
@@ -988,7 +1092,6 @@ export function ListPane({
               </div>
             )}
           </div>
-
           <div className="vw-menu-anchor">
             <button
               type="button"
@@ -1040,18 +1143,28 @@ export function ListPane({
             )}
           </div>
 
-          <span className="vw-tb-div" aria-hidden="true" />
+          <span className="vw-tb-spacer" aria-hidden="true" />
 
-          <button
-            type="button"
-            className="vw-ib"
-            aria-pressed={viewMode === 'card'}
-            aria-label={viewMode === 'list' ? 'カード表示へ切替' : 'リスト表示へ切替'}
-            title={viewMode === 'list' ? 'カード表示へ切替' : 'リスト表示へ切替'}
-            onClick={() => onSetViewMode(viewMode === 'list' ? 'card' : 'list')}
-          >
-            {viewMode === 'list' ? <GridIcon size={13} /> : <ListIcon size={13} />}
-          </button>
+          <div className="vw-view-seg">
+            <button
+              type="button"
+              aria-pressed={viewMode === 'list'}
+              aria-label="リスト表示"
+              title="リスト表示"
+              onClick={() => onSetViewMode('list')}
+            >
+              <ListIcon size={13} />
+            </button>
+            <button
+              type="button"
+              aria-pressed={viewMode === 'card'}
+              aria-label="カード表示"
+              title="カード表示"
+              onClick={() => onSetViewMode('card')}
+            >
+              <GridIcon size={13} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1117,8 +1230,36 @@ export function ListPane({
           );
         })()}
 
-      {/* 2-Tier Bulk Header (REQ-LIST-05) */}
-      {checkedIds.length > 0 && (
+      {/* UI-2A: nav-name + monospaced count row, REPLACED by the 2-tier bulk header
+          whenever at least one item is checked (never both) — REQ-LIST-05 / mm_2.0_ui b1b86733. */}
+      {checkedIds.length === 0 ? (
+        <div className="vw-list-meta">
+          <span className="vw-list-meta-nav">{navLabel}</span>
+          <span className="vw-count-group">
+            <output className="vw-count" aria-label="件数">
+              {totalCount}
+            </output>
+            {completeness === 'provisional' && (
+              <span
+                className="vw-provisional-badge"
+                role="status"
+                aria-label={
+                  provisionalReason
+                    ? PROVISIONAL_REASON_LABELS[provisionalReason]
+                    : '暫定結果を表示しています'
+                }
+                title={
+                  provisionalReason
+                    ? PROVISIONAL_REASON_LABELS[provisionalReason]
+                    : '暫定結果を表示しています'
+                }
+              >
+                暫定
+              </span>
+            )}
+          </span>
+        </div>
+      ) : (
         <section ref={bulkBarRef} className="vw-bulk-header" aria-label="一括操作">
           <div className="vw-bulk-top">
             <input

@@ -363,6 +363,53 @@ export function ChevronLeftIcon(props: IconProps) {
   );
 }
 
+/** UI-2A: monoline format glyphs adapted from the mm_2.0_ui b1b86733 reference set. */
+export function FileFormatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 2h5.3L12 4.7V14H4Z" />
+      <path d="M8.7 2v3h3.3M6 8h4M6 10.7h4" />
+    </Svg>
+  );
+}
+
+export function PdfFormatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M4 2h5.3L12 4.7V14H4Z" />
+      <path d="M8.7 2v3h3.3" />
+      <path d="M5.5 12v-3.2h1a.8.8 0 0 1 0 1.6h-1m3.3 1.6V8.8h.7a1.3 1.3 0 0 1 0 2.6Z" />
+    </Svg>
+  );
+}
+
+export function ImageFormatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="2" width="12" height="12" rx="1" />
+      <circle cx="5.3" cy="5.3" r="1" />
+      <path d="m2 11.3 4-4 3.3 3.3 2-2 2.7 2.7" />
+    </Svg>
+  );
+}
+
+export function VideoFormatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <rect x="2" y="3.3" width="12" height="9.4" rx="2" />
+      <path d="m6.7 6 3.3 2-3.3 2Z" />
+    </Svg>
+  );
+}
+
+export function BookFormatIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M2.7 2.7h4a1.3 1.3 0 0 1 1.3 1.3v9.3a1.3 1.3 0 0 0-1.3-1.3H2.7Zm10.6 0h-4a1.3 1.3 0 0 0-1.3 1.3v9.3a1.3 1.3 0 0 1 1.3-1.3h4Z" />
+    </Svg>
+  );
+}
+
 export function ArrowUpIcon(props: IconProps) {
   return (
     <Svg {...props}>

@@ -179,12 +179,15 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     const toolbarLabels = within(toolbar)
       .getAllByRole('button')
       .map((btn) => btn.getAttribute('aria-label'));
+    // UI-2A: the trailing single toggle became the 2-button `.vw-view-seg` control
+    // (intentional design change — mm_2.0_ui b1b86733 `.view-seg`).
     expect(toolbarLabels).toEqual([
       '並び替え',
       '形式で絞り込み',
       'タグで絞り込み',
       '色で絞り込み',
-      'カード表示へ切替',
+      'リスト表示',
+      'カード表示',
     ]);
 
     // Multi-select format filter stays open across selections
@@ -211,10 +214,23 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     const colorMenu = screen.getByRole('menu', { name: '色フィルター' });
     expect(within(colorMenu).getAllByRole('menuitemcheckbox')).toHaveLength(13);
 
-    // Card view toggle
-    const viewBtn = screen.getByRole('button', { name: 'カード表示へ切替' });
-    fireEvent.click(viewBtn);
-    expect(screen.getByRole('button', { name: 'リスト表示へ切替' })).toHaveAttribute(
+    // Card view segmented control: pressing カード表示 presses that segment, and
+    // リスト表示 restores the list segment.
+    expect(screen.getByRole('button', { name: 'リスト表示' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'カード表示' }));
+    expect(screen.getByRole('button', { name: 'カード表示' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: 'リスト表示' })).toHaveAttribute(
+      'aria-pressed',
+      'false',
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'リスト表示' }));
+    expect(screen.getByRole('button', { name: 'リスト表示' })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
