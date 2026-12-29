@@ -14,7 +14,9 @@ import {
 } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
 import {
+  buildNormalizedSearchFields,
   matchClipItem,
+  type NormalizedClipSearchFields,
   normalizeSearchText,
   parseSearchQuery,
   sortClipItems,
@@ -142,6 +144,10 @@ export class MemoryBackend implements BackendPort {
   private readonly contentItemIdsSinceBaseline = new Set<string>();
   private structureChangesSinceBaseline = 0;
   private readonly conflictFiles: Map<string, string> = new Map();
+  private readonly queryCache: Map<string, readonly ListEntry[]> = new Map();
+  private readonly searchFieldsCache: Map<string, NormalizedClipSearchFields> = new Map();
+  private readonly itemsById: Map<string, ClipItem> = new Map();
+  private itemsByIdDirty = true;
   private settings: AppSettings;
 
   constructor(snapshot?: PortableSnapshot) {
@@ -185,6 +191,44 @@ export class MemoryBackend implements BackendPort {
       ),
       notes: new Map(this.notes.entries()),
     };
+  }
+
+  private invalidateCaches(itemId?: string): void {
+    this.queryCache.clear();
+    if (itemId) {
+      this.searchFieldsCache.delete(itemId);
+      if (!this.itemsByIdDirty) {
+        const updated = this.items.find((i) => i.id === itemId);
+        if (updated) this.itemsById.set(itemId, updated);
+        else this.itemsById.delete(itemId);
+      }
+    } else {
+      this.searchFieldsCache.clear();
+      this.itemsByIdDirty = true;
+    }
+  }
+
+  private lookupItemById(id: string): ClipItem | undefined {
+    if (this.itemsByIdDirty) {
+      this.itemsById.clear();
+      for (const item of this.items) {
+        this.itemsById.set(item.id, item);
+      }
+      this.itemsByIdDirty = false;
+    }
+    return this.itemsById.get(id);
+  }
+
+  private getSearchFields(
+    item: ClipItem,
+    itemMarkers: readonly Marker[],
+    note: string,
+  ): NormalizedClipSearchFields {
+    const cached = this.searchFieldsCache.get(item.id);
+    if (cached) return cached;
+    const built = buildNormalizedSearchFields(item, itemMarkers, note);
+    this.searchFieldsCache.set(item.id, built);
+    return built;
   }
 
   /** Exposes conflict backup files created during in-memory patch merges or ADR-09 external conflicts. */
@@ -270,7 +314,18 @@ export class MemoryBackend implements BackendPort {
     };
   }
 
-  private matchingEntries(query: ListQuery): ListEntry[] {
+  private matchingEntries(query: ListQuery): readonly ListEntry[] {
+    const cacheKey = JSON.stringify({
+      nav: query.nav,
+      search: query.search,
+      sort: query.sort,
+      formats: query.formats ?? null,
+      tags: query.tags ?? null,
+      colors: query.colors ?? null,
+    });
+    const cached = this.queryCache.get(cacheKey);
+    if (cached) return cached;
+
     let list =
       query.nav === 'trash' ? this.items.filter((i) => Boolean(i.trashedAt)) : this.activeItems();
 
@@ -312,12 +367,22 @@ export class MemoryBackend implements BackendPort {
 
     const parsed = parseSearchQuery(query.search);
     const hasSearch = query.search.trim().length > 0;
+    const hasFreeText = parsed.text.length > 0;
+    const normalizedTerms = hasFreeText ? parsed.text.map((t) => normalizeSearchText(t)) : [];
     const entries: ListEntry[] = [];
     for (const item of list) {
       const itemMarkers = this.markersByItem.get(item.id) ?? [];
       const note = this.notes.get(item.id) ?? '';
       const outcome = hasSearch
-        ? matchClipItem(item, parsed, itemMarkers, note)
+        ? matchClipItem(
+            item,
+            parsed,
+            itemMarkers,
+            note,
+            undefined,
+            hasFreeText ? this.getSearchFields(item, itemMarkers, note) : undefined,
+            normalizedTerms,
+          )
         : { ok: true, reason: '' as const, snippet: '' };
       if (outcome.ok) {
         entries.push({
@@ -330,7 +395,13 @@ export class MemoryBackend implements BackendPort {
       }
     }
 
-    return sortClipItems(entries, query.sort);
+    const sorted = sortClipItems(entries, query.sort);
+    if (this.queryCache.size >= 8) {
+      const oldestKey = this.queryCache.keys().next().value;
+      if (oldestKey !== undefined) this.queryCache.delete(oldestKey);
+    }
+    this.queryCache.set(cacheKey, sorted);
+    return sorted;
   }
 
   async queryItemIds(query: ListQuery) {
@@ -349,9 +420,8 @@ export class MemoryBackend implements BackendPort {
   async getItemsByIds(ids: readonly string[]) {
     const wanted = new Set(ids);
     if (wanted.size !== ids.length) throw new Error('Duplicate selection');
-    const byId = new Map(this.items.filter((i) => wanted.has(i.id)).map((item) => [item.id, item]));
     return ids.map((id) => {
-      const item = byId.get(id);
+      const item = this.lookupItemById(id);
       if (!item) throw new Error('Missing selection');
       const { originalHtml: _, ...metadata } = item;
       return { ...metadata, body: '' };
@@ -391,11 +461,11 @@ export class MemoryBackend implements BackendPort {
   }
 
   async getItem(id: string): Promise<ClipItem | null> {
-    return this.items.find((i) => i.id === id) ?? null;
+    return this.lookupItemById(id) ?? null;
   }
 
   async getOriginalHtml(itemId: string): Promise<string | null> {
-    const item = this.items.find((i) => i.id === itemId);
+    const item = this.lookupItemById(itemId);
     if (!item) return null;
     if (item.originalHtml !== undefined) return item.originalHtml;
     if (item.format === 'html' || item.format === 'bundle') {
@@ -517,6 +587,7 @@ export class MemoryBackend implements BackendPort {
     this.items = [bundleItem, ...this.items.filter((i) => !removeSet.has(i.id))];
     this.bundleChildren.set(bundleId, children);
     this.structureChangesSinceBaseline += 1;
+    this.invalidateCaches();
     return bundleItem;
   }
 
@@ -527,6 +598,7 @@ export class MemoryBackend implements BackendPort {
     if (!prev) return null;
     const next: ClipItem = { ...prev, fav: !prev.fav };
     this.items[idx] = next;
+    this.invalidateCaches(id);
     return next;
   }
 
@@ -537,12 +609,14 @@ export class MemoryBackend implements BackendPort {
     if (!prev) return null;
     const next: ClipItem = { ...prev, unread: !prev.unread };
     this.items[idx] = next;
+    this.invalidateCaches(id);
     return next;
   }
 
   async setItemsRead(ids: readonly string[], unread: boolean): Promise<void> {
     const target = new Set(ids);
     this.items = this.items.map((it) => (target.has(it.id) ? { ...it, unread } : it));
+    this.invalidateCaches();
   }
 
   async addTagToItems(ids: readonly string[], tag: string): Promise<void> {
@@ -553,6 +627,7 @@ export class MemoryBackend implements BackendPort {
       if (!target.has(it.id) || it.tags.includes(cleaned)) return it;
       return { ...it, tags: [...it.tags, cleaned] };
     });
+    this.invalidateCaches();
   }
 
   async removeTagFromItems(ids: readonly string[], tag: string): Promise<void> {
@@ -563,6 +638,7 @@ export class MemoryBackend implements BackendPort {
       if (!target.has(it.id)) return it;
       return { ...it, tags: it.tags.filter((t) => t.toLowerCase() !== cleaned) };
     });
+    this.invalidateCaches();
   }
 
   async moveItemsToCollection(ids: readonly string[], collectionNameOrId: string): Promise<void> {
@@ -571,6 +647,7 @@ export class MemoryBackend implements BackendPort {
     const nextName = col?.name ?? collectionNameOrId;
     const target = new Set(ids);
     this.items = this.items.map((it) => (target.has(it.id) ? { ...it, collection: nextName } : it));
+    this.invalidateCaches();
   }
 
   async trashItems(ids: readonly string[]): Promise<void> {
@@ -579,6 +656,7 @@ export class MemoryBackend implements BackendPort {
     this.items = this.items.map((it) =>
       target.has(it.id) ? { ...it, trashedAt: ts, trashedBy: 'local' } : it,
     );
+    this.invalidateCaches();
   }
 
   async restoreItems(ids: readonly string[]): Promise<void> {
@@ -588,6 +666,7 @@ export class MemoryBackend implements BackendPort {
       const { trashedAt: _t, trashedBy: _b, ...rest } = it;
       return rest;
     });
+    this.invalidateCaches();
   }
 
   async purgeItems(ids: readonly string[]): Promise<void> {
@@ -599,12 +678,14 @@ export class MemoryBackend implements BackendPort {
       this.notes.delete(id);
       this.bundleChildren.delete(id);
     }
+    this.invalidateCaches();
   }
 
   async saveNote(itemId: string, markdown: string): Promise<void> {
     const trimmed = markdown.trim();
     if (trimmed) this.notes.set(itemId, trimmed);
     else this.notes.delete(itemId);
+    this.invalidateCaches(itemId);
   }
 
   async upsertMarker(marker: Marker): Promise<Marker> {
@@ -621,6 +702,7 @@ export class MemoryBackend implements BackendPort {
     if (idx >= 0) this.markers[idx] = normalized;
     else this.markers.push(normalized);
     this.rebuildMarkerBucket(normalized.itemId);
+    this.invalidateCaches(normalized.itemId);
     return normalized;
   }
 
@@ -629,6 +711,7 @@ export class MemoryBackend implements BackendPort {
     if (idx >= 0) {
       this.markers.splice(idx, 1);
       this.rebuildMarkerBucket(itemId);
+      this.invalidateCaches(itemId);
     }
   }
 
@@ -641,6 +724,7 @@ export class MemoryBackend implements BackendPort {
     const normalized = this.uniquifyMarkersForItem(itemId, markers);
     this.markers.push(...normalized);
     this.rebuildMarkerBucket(itemId);
+    this.invalidateCaches(itemId);
     return this.getMarkers(itemId);
   }
 
@@ -678,6 +762,7 @@ export class MemoryBackend implements BackendPort {
     for (const [file, content] of merged.conflictFiles.entries()) {
       this.conflictFiles.set(file, content);
     }
+    this.invalidateCaches();
     return merged.report;
   }
 
@@ -698,6 +783,7 @@ export class MemoryBackend implements BackendPort {
       this.collections = [...this.collections, node];
     }
     this.structureChangesSinceBaseline += 1;
+    this.invalidateCaches();
     return node;
   }
 
@@ -767,6 +853,7 @@ export class MemoryBackend implements BackendPort {
     if (next.url !== prev.url || next.host !== prev.host) {
       this.contentItemIdsSinceBaseline.add(itemId);
     }
+    this.invalidateCaches(itemId);
     return next;
   }
 
@@ -845,6 +932,7 @@ export class MemoryBackend implements BackendPort {
             };
             this.items[existingIdx] = updated;
             this.contentItemIdsSinceBaseline.add(existing.id);
+            this.invalidateCaches(existing.id);
             return {
               status: 'updated',
               item: updated,
@@ -887,6 +975,7 @@ export class MemoryBackend implements BackendPort {
     };
 
     this.items = [item, ...this.items];
+    this.invalidateCaches(item.id);
     return {
       status: 'created',
       item,
@@ -914,7 +1003,7 @@ export class MemoryBackend implements BackendPort {
     viewerNote: string,
     resolution: ConflictResolution,
   ): Promise<ConflictResolutionResult> {
-    const item = this.items.find((i) => i.id === itemId);
+    const item = this.lookupItemById(itemId);
     const stem = item?.fileStem || itemId;
     const externalNote = this.notes.get(itemId) ?? '';
     const cleanedViewer = viewerNote.trim();
@@ -926,6 +1015,7 @@ export class MemoryBackend implements BackendPort {
 
     if (winner) this.notes.set(itemId, winner);
     else this.notes.delete(itemId);
+    this.invalidateCaches(itemId);
 
     return {
       activeNote: winner,
@@ -993,6 +1083,7 @@ export class MemoryBackend implements BackendPort {
 
   async clearCache(): Promise<void> {
     // Disposable UI cache reset (never mutates items, notes, or markers)
+    this.invalidateCaches();
   }
 
   async getIndexRebuildStatus(): Promise<IndexRebuildStatus> {

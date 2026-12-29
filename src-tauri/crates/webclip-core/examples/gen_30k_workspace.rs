@@ -289,28 +289,46 @@ fn main() {
         index_secs
     );
 
-    // 1. Verify get_nav_counts accuracy & speed
-    let t_counts = Instant::now();
-    let counts = ws.get_nav_counts().expect("get_nav_counts");
-    let counts_ms = t_counts.elapsed().as_secs_f64() * 1000.0;
+    // 1. Verify get_nav_counts & list_known_tags accuracy & speed (warmed once after bulk insert)
+    let _ = ws.get_nav_counts().expect("warmup get_nav_counts");
+    let mut counts_samples = Vec::new();
+    let mut counts = ws.get_nav_counts().expect("get_nav_counts");
+    for _ in 0..5 {
+        let t_counts = Instant::now();
+        counts = ws.get_nav_counts().expect("get_nav_counts");
+        counts_samples.push(t_counts.elapsed().as_secs_f64() * 1000.0);
+    }
+    let counts_p50 = percentile_ms(&mut counts_samples, 0.50);
+    let counts_p95 = percentile_ms(&mut counts_samples, 0.95);
     assert_eq!(counts.all, total_docs as u64);
     assert_eq!(counts.noted, ((total_docs * 15) / 100) as u64);
     assert_eq!(counts.collections.len(), 25);
     assert_eq!(counts.tags.len(), 120);
     assert_eq!(counts.colors.len(), 12);
+
+    let mut tags_samples = Vec::new();
+    let mut known_tags = Vec::new();
+    for _ in 0..5 {
+        let t_tags = Instant::now();
+        known_tags = ws.state().list_known_tags().expect("list_known_tags");
+        tags_samples.push(t_tags.elapsed().as_secs_f64() * 1000.0);
+    }
+    assert_eq!(known_tags.len(), 120);
     println!(
-        "[Check 1] get_nav_counts(): {:.2}ms | all={} noted={} cols={} tags={} colors=12",
-        counts_ms,
+        "[Check 1] get_nav_counts(): p50={:.2}ms p95={:.2}ms | list_known_tags(): p50={:.2}ms | all={} noted={} cols={} tags={} colors=12",
+        counts_p50,
+        counts_p95,
+        percentile_ms(&mut tags_samples, 0.50),
         counts.all,
         counts.noted,
         counts.collections.len(),
         counts.tags.len()
     );
 
-    // 2. Verify SQL fast-path initial 50-row list query
+    // 2. Verify SQL fast-path initial 50-row list query & mid-library offset=15000 page
     let t_page = Instant::now();
     let page = ws
-        .query_items(
+        .query_items_page(
             &ListQuery {
                 nav: "all".into(),
                 search: String::new(),
@@ -323,13 +341,33 @@ fn main() {
         )
         .expect("initial page");
     let page_ms = t_page.elapsed().as_secs_f64() * 1000.0;
-    assert_eq!(page.len(), 50);
+    assert_eq!(page.items.len(), 50);
+    assert_eq!(page.total_count, total_docs as u64);
+
+    let t_mid = Instant::now();
+    let mid_page = ws
+        .query_items_page(
+            &ListQuery {
+                nav: "all".into(),
+                search: String::new(),
+                sort: SortOption::SavedDesc,
+                limit: Some(50),
+                offset: Some(total_docs / 2),
+                ..Default::default()
+            },
+            "2026-12-15",
+        )
+        .expect("mid-library page");
+    let mid_ms = t_mid.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(mid_page.items.len(), 50);
     println!(
-        "[Check 2] Initial 50-row list load (30k items): {:.2}ms",
-        page_ms
+        "[Check 2] Initial 50-row list load: {:.2}ms | Mid-library offset={} (50 rows): {:.2}ms",
+        page_ms,
+        total_docs / 2,
+        mid_ms
     );
 
-    // 3. Verify Stage 1 Two-Tier search latencies (3+ char & 2-char)
+    // 3. Verify Stage 1 Two-Tier search latencies (3+ char, 2-char, 1-char)
     let queries_3 = [
         "量子耐性暗号",
         "ＦＴＳ５",
@@ -355,33 +393,123 @@ fn main() {
         assert!(!hits.is_empty(), "expected hits for {q}");
         times_2.push(ms);
     }
+    let queries_1 = ["検", "索", "組", "同", "設"];
+    let mut times_1 = Vec::new();
+    for q in &queries_1 {
+        let t0 = Instant::now();
+        let hits = ws.index().search_stage1(q, 50).expect("stage1 1-char");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(!hits.is_empty(), "expected hits for {q}");
+        times_1.push(ms);
+    }
     println!(
-        "[Check 3] Two-Tier Stage 1 (30k): 3+ char p95={:.2}ms | 2-char p95={:.2}ms",
+        "[Check 3] Two-Tier Stage 1 (30k): 3+ char p50={:.2}ms p95={:.2}ms | 2-char p95={:.2}ms | 1-char p50={:.2}ms",
+        percentile_ms(&mut times_3.clone(), 0.50),
         percentile_ms(&mut times_3, 0.95),
-        percentile_ms(&mut times_2, 0.95)
+        percentile_ms(&mut times_2, 0.95),
+        percentile_ms(&mut times_1, 0.50),
     );
 
-    // 4. Verify end-to-end LibraryWorkspace::query_items with rare free-text + operator
-    let t_e2e = Instant::now();
-    let e2e_hits = ws
-        .query_items(
+    // 4. Verify end-to-end LibraryWorkspace::query_items_page across representative Slice 2E queries
+    let e2e_cases: &[(&str, &str, &str, SortOption)] = &[
+        ("selective_id", "all", "#15000", SortOption::SavedDesc),
+        ("rare_3char", "all", "量子耐性暗号", SortOption::SavedDesc),
+        (
+            "op_plus_rare",
+            "all",
+            "type:html 量子耐性暗号",
+            SortOption::SavedDesc,
+        ),
+        ("mid_3char", "all", "仮想スクロール", SortOption::SavedDesc),
+        (
+            "op_plus_mid",
+            "all",
+            "type:pdf 仮想スクロール",
+            SortOption::SavedDesc,
+        ),
+        ("bigram_ja", "all", "組版", SortOption::SavedDesc),
+        ("nav_unread", "unread", "", SortOption::SavedDesc),
+        ("nav_fav", "fav", "", SortOption::SavedDesc),
+        ("nav_noted", "noted", "", SortOption::SavedDesc),
+        ("nav_tag", "tag-tag-042", "", SortOption::SavedDesc),
+        ("nav_color", "color-teal", "", SortOption::SavedDesc),
+        ("sort_title_asc", "all", "", SortOption::TitleAsc),
+        ("broad_30k", "all", "example.dev", SortOption::SavedDesc),
+    ];
+    println!("[Check 4] End-to-end query_items_page (limit=50, 30k items):");
+    for (label, nav, search, sort) in e2e_cases {
+        let mut samples = Vec::new();
+        let mut last_total = 0u64;
+        let mut last_len = 0usize;
+        let mut top_reason = String::new();
+        for _ in 0..5 {
+            let t0 = Instant::now();
+            let res = ws
+                .query_items_page(
+                    &ListQuery {
+                        nav: (*nav).into(),
+                        search: (*search).into(),
+                        sort: *sort,
+                        limit: Some(50),
+                        offset: Some(0),
+                        ..Default::default()
+                    },
+                    "2026-12-15",
+                )
+                .expect("query_items_page");
+            samples.push(t0.elapsed().as_secs_f64() * 1000.0);
+            last_total = res.total_count;
+            last_len = res.items.len();
+            top_reason = res
+                .items
+                .first()
+                .map(|r| r.match_reason.clone())
+                .unwrap_or_default();
+        }
+        assert!(last_total > 0, "expected hits for {label}");
+        assert!(last_len <= 50);
+        println!(
+            "  - {label:16}: p50={:6.2}ms p95={:6.2}ms | total={:5} page={:2} top_reason='{}'",
+            percentile_ms(&mut samples.clone(), 0.50),
+            percentile_ms(&mut samples, 0.95),
+            last_total,
+            last_len,
+            top_reason,
+        );
+    }
+
+    // 5. Verify warm reopen (`LibraryWorkspace::open` + initial 50-row page + nav counts)
+    drop(ws);
+    let t_open = Instant::now();
+    let ws2 = LibraryWorkspace::open(tmp.path()).expect("warm reopen");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
+    let t_boot_page = Instant::now();
+    let boot_page = ws2
+        .query_items_page(
             &ListQuery {
                 nav: "all".into(),
-                search: "type:html 量子耐性暗号".into(),
+                search: String::new(),
                 sort: SortOption::SavedDesc,
                 limit: Some(50),
+                offset: Some(0),
                 ..Default::default()
             },
             "2026-12-15",
         )
-        .expect("e2e query");
-    let e2e_ms = t_e2e.elapsed().as_secs_f64() * 1000.0;
-    assert!(!e2e_hits.is_empty());
+        .expect("warm boot page");
+    let boot_page_ms = t_boot_page.elapsed().as_secs_f64() * 1000.0;
+    let t_boot_counts = Instant::now();
+    let boot_counts = ws2.get_nav_counts().expect("warm boot counts");
+    let boot_counts_ms = t_boot_counts.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(boot_page.total_count, total_docs as u64);
+    assert_eq!(boot_counts.all, total_docs as u64);
     println!(
-        "[Check 4] End-to-end query_items('type:html 量子耐性暗号'): {:.2}ms ({} hits, top reason='{}')",
-        e2e_ms,
-        e2e_hits.len(),
-        e2e_hits[0].match_reason
+        "[Check 5] Warm reopen: open={:.2}ms + initial50={:.2}ms + nav_counts={:.2}ms (total={:.2}ms)",
+        open_ms,
+        boot_page_ms,
+        boot_counts_ms,
+        open_ms + boot_page_ms + boot_counts_ms
     );
-    println!("=== Phase 1A 30k temporary workspace verification PASSED ===");
+
+    println!("=== Phase 1A / Slice 2E 30k temporary workspace verification PASSED ===");
 }

@@ -19,6 +19,7 @@ pub fn normalize_search_text(input: &str) -> String {
 /// Keeps 30,000-doc 3+ char metadata p95 < 15ms and 2-char p95 < 4ms without body overflow-page scans.
 pub struct SearchIndex {
     conn: Connection,
+    fts_case_sensitive: bool,
 }
 
 impl SearchIndex {
@@ -58,6 +59,8 @@ impl SearchIndex {
                 content_hash TEXT NOT NULL
             );
 
+            CREATE INDEX IF NOT EXISTS idx_doc_meta_rowid_item ON doc_meta(doc_rowid, item_id);
+
             CREATE TABLE IF NOT EXISTS doc_body (
                 doc_rowid INTEGER PRIMARY KEY REFERENCES doc_meta(doc_rowid) ON DELETE CASCADE,
                 body TEXT NOT NULL
@@ -81,14 +84,14 @@ impl SearchIndex {
                 excerpt,
                 content='doc_meta',
                 content_rowid='doc_rowid',
-                tokenize='trigram'
+                tokenize='trigram case_sensitive 1'
             );
 
             CREATE VIRTUAL TABLE IF NOT EXISTS doc_body_fts USING fts5(
                 body,
                 content='doc_body',
                 content_rowid='doc_rowid',
-                tokenize='trigram'
+                tokenize='trigram case_sensitive 1'
             );
 
             CREATE TRIGGER IF NOT EXISTS doc_meta_ai AFTER INSERT ON doc_meta BEGIN
@@ -122,7 +125,15 @@ impl SearchIndex {
             END;
             ",
         )?;
-        Ok(Self { conn })
+        // Detect whether existing on-disk FTS5 tables were created with `case_sensitive 1`.
+        // Pre-2E index.db files use default `case_sensitive 0`, which merges distinct normalized
+        // code points like Greek `ς`/`σ` and requires explicit `instr()` post-filtering.
+        let fts_case_sensitive = table_sql_has_case_sensitive(&conn, "doc_meta_fts")?
+            && table_sql_has_case_sensitive(&conn, "doc_body_fts")?;
+        Ok(Self {
+            conn,
+            fts_case_sensitive,
+        })
     }
 
     pub fn upsert_document(&mut self, doc: &IndexDocument) -> CoreResult<()> {
@@ -436,13 +447,17 @@ impl SearchIndex {
 
     /// Returns the complete unordered set of item IDs matching `term` across both metadata
     /// (Stage 1) and body (Stage 2) WITHOUT computing `bm25()` scores or temp B-tree sorting.
-    /// Used by `LibraryWorkspace::query_items_page` when sorting by saved date or title (Slice 2C).
+    /// Used by `LibraryWorkspace::query_items_page` when sorting by saved date or title (Slice 2C/2E).
     pub fn search_matching_item_ids(&self, term: &str) -> CoreResult<HashSet<String>> {
         let normalized = normalize_search_text(term.trim());
         if normalized.is_empty() {
             return Ok(HashSet::new());
         }
         let char_len = normalized.chars().count();
+        let total_docs = usize::try_from(self.document_count()?).unwrap_or(0);
+        if total_docs == 0 {
+            return Ok(HashSet::new());
+        }
         let mut matched = HashSet::new();
 
         if char_len == 2 {
@@ -450,10 +465,16 @@ impl SearchIndex {
                 let mut stmt = self
                     .conn
                     .prepare_cached("SELECT DISTINCT item_id FROM doc_bigrams WHERE gram = ?1")?;
-                let rows = stmt.query_map(params![normalized], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    matched.insert(row?);
+                let mut rows = stmt.query(params![normalized])?;
+                while let Some(row) = rows.next()? {
+                    let id = row_str(row, 0)?;
+                    if !matched.contains(id) {
+                        matched.insert(id.to_string());
+                    }
                 }
+            }
+            if matched.len() >= total_docs {
+                return Ok(matched);
             }
             {
                 let pattern = format!("%{}%", escape_like(&normalized));
@@ -465,9 +486,12 @@ impl SearchIndex {
                     WHERE b.body LIKE ?1 ESCAPE '\\'
                     ",
                 )?;
-                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    matched.insert(row?);
+                let mut rows = stmt.query(params![pattern])?;
+                while let Some(row) = rows.next()? {
+                    let id = row_str(row, 0)?;
+                    if !matched.contains(id) {
+                        matched.insert(id.to_string());
+                    }
                 }
             }
             return Ok(matched);
@@ -488,10 +512,16 @@ impl SearchIndex {
                        OR excerpt LIKE ?1 ESCAPE '\\'
                     ",
                 )?;
-                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    matched.insert(row?);
+                let mut rows = stmt.query(params![pattern])?;
+                while let Some(row) = rows.next()? {
+                    let id = row_str(row, 0)?;
+                    if !matched.contains(id) {
+                        matched.insert(id.to_string());
+                    }
                 }
+            }
+            if matched.len() >= total_docs {
+                return Ok(matched);
             }
             {
                 let mut stmt = self.conn.prepare_cached(
@@ -502,16 +532,20 @@ impl SearchIndex {
                     WHERE b.body LIKE ?1 ESCAPE '\\'
                     ",
                 )?;
-                let rows = stmt.query_map(params![pattern], |row| row.get::<_, String>(0))?;
-                for row in rows {
-                    matched.insert(row?);
+                let mut rows = stmt.query(params![pattern])?;
+                while let Some(row) = rows.next()? {
+                    let id = row_str(row, 0)?;
+                    if !matched.contains(id) {
+                        matched.insert(id.to_string());
+                    }
                 }
             }
             return Ok(matched);
         }
 
         let fts_phrase = format!("\"{}\"", normalized.replace('"', "\"\""));
-        {
+        let needs_instr = !self.fts_case_sensitive || normalized.contains('\0');
+        if needs_instr {
             let mut stmt = self.conn.prepare_cached(
                 "
                 SELECT m.item_id
@@ -522,14 +556,38 @@ impl SearchIndex {
                        OR instr(m.note, ?2) OR instr(m.tags, ?2) OR instr(m.excerpt, ?2))
                 ",
             )?;
-            let rows = stmt.query_map(params![fts_phrase, normalized], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for row in rows {
-                matched.insert(row?);
+            let mut rows = stmt.query(params![fts_phrase, normalized])?;
+            while let Some(row) = rows.next()? {
+                let id = row_str(row, 0)?;
+                if !matched.contains(id) {
+                    matched.insert(id.to_string());
+                }
+            }
+        } else {
+            // All indexed text and queries are NFKC+lowercased and FTS5 uses `case_sensitive 1`,
+            // so trigram phrase MATCH is exact substring matching without reading text columns.
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT m.item_id
+                FROM doc_meta_fts
+                JOIN doc_meta m ON m.doc_rowid = doc_meta_fts.rowid
+                WHERE doc_meta_fts MATCH ?1
+                ",
+            )?;
+            let mut rows = stmt.query(params![fts_phrase])?;
+            while let Some(row) = rows.next()? {
+                let id = row_str(row, 0)?;
+                if !matched.contains(id) {
+                    matched.insert(id.to_string());
+                }
             }
         }
-        {
+        // Every `doc_body` row references `doc_meta`; if Stage 1 already matched all documents,
+        // Stage 2 cannot contribute any new item IDs.
+        if matched.len() >= total_docs {
+            return Ok(matched);
+        }
+        if needs_instr {
             let mut stmt = self.conn.prepare_cached(
                 "
                 SELECT m.item_id
@@ -539,11 +597,28 @@ impl SearchIndex {
                 WHERE doc_body_fts MATCH ?1 AND instr(b.body, ?2)
                 ",
             )?;
-            let rows = stmt.query_map(params![fts_phrase, normalized], |row| {
-                row.get::<_, String>(0)
-            })?;
-            for row in rows {
-                matched.insert(row?);
+            let mut rows = stmt.query(params![fts_phrase, normalized])?;
+            while let Some(row) = rows.next()? {
+                let id = row_str(row, 0)?;
+                if !matched.contains(id) {
+                    matched.insert(id.to_string());
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare_cached(
+                "
+                SELECT m.item_id
+                FROM doc_body_fts
+                JOIN doc_meta m ON m.doc_rowid = doc_body_fts.rowid
+                WHERE doc_body_fts MATCH ?1
+                ",
+            )?;
+            let mut rows = stmt.query(params![fts_phrase])?;
+            while let Some(row) = rows.next()? {
+                let id = row_str(row, 0)?;
+                if !matched.contains(id) {
+                    matched.insert(id.to_string());
+                }
             }
         }
         Ok(matched)
@@ -652,6 +727,26 @@ pub fn prepare_body_doc(item_id: String, raw_body: &str) -> PreparedBodyDoc {
         item_id,
         body: normalize_search_text(raw_body),
     }
+}
+
+fn row_str<'a>(row: &'a rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<&'a str> {
+    row.get_ref(idx)?.as_str().map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(idx, rusqlite::types::Type::Text, Box::new(e))
+    })
+}
+
+fn table_sql_has_case_sensitive(conn: &Connection, table_name: &str) -> CoreResult<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table_name],
+            |r| r.get(0),
+        )
+        .ok();
+    Ok(sql.is_some_and(|ddl| {
+        let lower = ddl.to_ascii_lowercase();
+        lower.contains("case_sensitive 1") || lower.contains("case_sensitive=1")
+    }))
 }
 
 fn set_meta_in_tx(tx: &Transaction<'_>, key: &str, value: &str) -> CoreResult<()> {
@@ -947,5 +1042,96 @@ mod tests {
             let actual_ids: Vec<String> = hits.into_iter().map(|h| h.item_id).collect();
             assert_eq!(actual_ids, tc.expected_ids, "freeTextCase: {}", tc.name);
         }
+    }
+
+    #[test]
+    fn case_sensitive_trigram_distinguishes_sigma_and_supports_legacy_pre_2e_fallback() {
+        // 1. Fresh Slice 2E index uses `case_sensitive 1` and distinguishes Greek final vs medial
+        //    sigma (`abς` vs `abσ`, which remain distinct after NFKC + lowercase) without scanning
+        //    text columns via `instr()`.
+        let mut idx = SearchIndex::open_in_memory().expect("open fresh index");
+        assert!(idx.fts_case_sensitive);
+        for (id, title, body) in [
+            ("final-sigma-meta", "abς", ""),
+            ("final-sigma-body", "", "abς"),
+            ("medial-sigma-meta", "abσ", ""),
+            ("medial-sigma-body", "", "abσ"),
+        ] {
+            idx.upsert_document(&sample_doc(id, title, body, ""))
+                .expect("upsert");
+        }
+        let mut medial_ids: Vec<_> = idx
+            .search_matching_item_ids("abσ")
+            .expect("search abσ")
+            .into_iter()
+            .collect();
+        medial_ids.sort();
+        assert_eq!(medial_ids, ["medial-sigma-body", "medial-sigma-meta"]);
+
+        let mut final_ids: Vec<_> = idx
+            .search_matching_item_ids("abς")
+            .expect("search abς")
+            .into_iter()
+            .collect();
+        final_ids.sort();
+        assert_eq!(final_ids, ["final-sigma-body", "final-sigma-meta"]);
+
+        // 2. Legacy pre-2E index.db created with default `tokenize='trigram'` (case_sensitive 0)
+        //    must be detected on open and fall back to exact `instr()` filtering.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let legacy_path = dir.path().join("index.db");
+        {
+            let conn = Connection::open(&legacy_path).expect("create legacy db");
+            conn.execute_batch(
+                "
+                CREATE TABLE doc_meta (
+                    doc_rowid INTEGER PRIMARY KEY,
+                    item_id TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    quotes TEXT NOT NULL,
+                    note TEXT NOT NULL,
+                    tags TEXT NOT NULL,
+                    excerpt TEXT NOT NULL,
+                    content_hash TEXT NOT NULL
+                );
+                CREATE TABLE doc_body (
+                    doc_rowid INTEGER PRIMARY KEY REFERENCES doc_meta(doc_rowid) ON DELETE CASCADE,
+                    body TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE doc_meta_fts USING fts5(
+                    title, url, quotes, note, tags, excerpt,
+                    content='doc_meta', content_rowid='doc_rowid', tokenize='trigram'
+                );
+                CREATE VIRTUAL TABLE doc_body_fts USING fts5(
+                    body, content='doc_body', content_rowid='doc_rowid', tokenize='trigram'
+                );
+                ",
+            )
+            .expect("seed legacy schema");
+        }
+
+        let mut legacy = SearchIndex::open_file(&legacy_path).expect("open legacy index");
+        assert!(
+            !legacy.fts_case_sensitive,
+            "legacy pre-2E trigram tables must trigger instr() fallback"
+        );
+        for (id, title, body) in [
+            ("a", "abς", ""),
+            ("b", "", "abς"),
+            ("c", "abσ", ""),
+            ("d", "", "abσ"),
+        ] {
+            legacy
+                .upsert_document(&sample_doc(id, title, body, ""))
+                .expect("upsert legacy");
+        }
+        let mut ids: Vec<_> = legacy
+            .search_matching_item_ids("abσ")
+            .expect("legacy sigma search")
+            .into_iter()
+            .collect();
+        ids.sort();
+        assert_eq!(ids, ["c", "d"]);
     }
 }

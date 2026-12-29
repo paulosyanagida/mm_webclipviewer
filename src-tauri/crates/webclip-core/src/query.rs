@@ -437,49 +437,151 @@ pub(crate) fn compute_match_reason_and_snippet_lazy(
 
 /// Natural numeric + case-insensitive comparator matching JS `localeCompare(..., 'ja', { numeric: true })`
 /// on Latin/numeric/Japanese titles.
+///
+/// Zero-allocation streaming implementation (Slice 2E): stops at the first differing character
+/// without materializing `Vec<char>` or temporary `String`s for digit runs.
 pub fn compare_natural(a: &str, b: &str) -> Ordering {
-    let a_chars: Vec<char> = a.nfkc().collect();
-    let b_chars: Vec<char> = b.nfkc().collect();
-    let (mut ia, mut ib) = (0usize, 0usize);
+    if a.is_ascii() && b.is_ascii() {
+        let ab = a.as_bytes();
+        let bb = b.as_bytes();
+        let (mut ia, mut ib) = (0usize, 0usize);
+        while ia < ab.len() && ib < bb.len() {
+            if ab[ia].is_ascii_digit() && bb[ib].is_ascii_digit() {
+                // Arbitrary-length numeric comparison, zero-allocation:
+                // skip leading zeros, compare significant digit counts,
+                // then the first differing digit of equal-length runs.
+                while ia < ab.len() && ab[ia] == b'0' {
+                    ia += 1;
+                }
+                while ib < bb.len() && bb[ib] == b'0' {
+                    ib += 1;
+                }
+                let mut first_diff = Ordering::Equal;
+                let (mut sig_a, mut sig_b) = (0usize, 0usize);
+                while ia < ab.len()
+                    && ib < bb.len()
+                    && ab[ia].is_ascii_digit()
+                    && bb[ib].is_ascii_digit()
+                {
+                    if first_diff == Ordering::Equal {
+                        first_diff = ab[ia].cmp(&bb[ib]);
+                    }
+                    ia += 1;
+                    ib += 1;
+                    sig_a += 1;
+                    sig_b += 1;
+                }
+                while ia < ab.len() && ab[ia].is_ascii_digit() {
+                    ia += 1;
+                    sig_a += 1;
+                }
+                while ib < bb.len() && bb[ib].is_ascii_digit() {
+                    ib += 1;
+                    sig_b += 1;
+                }
+                match sig_a.cmp(&sig_b).then(first_diff) {
+                    Ordering::Equal => continue,
+                    non_eq => return non_eq,
+                }
+            }
+            let ca = ab[ia].to_ascii_lowercase();
+            let cb = bb[ib].to_ascii_lowercase();
+            match ca.cmp(&cb) {
+                Ordering::Equal => {
+                    ia += 1;
+                    ib += 1;
+                }
+                non_eq => return non_eq,
+            }
+        }
+        return if ia < ab.len() {
+            Ordering::Greater
+        } else if ib < bb.len() {
+            Ordering::Less
+        } else {
+            ab.len().cmp(&bb.len())
+        };
+    }
 
-    while ia < a_chars.len() && ib < b_chars.len() {
-        if a_chars[ia].is_ascii_digit() && b_chars[ib].is_ascii_digit() {
-            let start_a = ia;
-            while ia < a_chars.len() && a_chars[ia].is_ascii_digit() {
-                ia += 1;
+    let mut iter_a = a.nfkc().peekable();
+    let mut iter_b = b.nfkc().peekable();
+    let (mut count_a, mut count_b) = (0usize, 0usize);
+
+    while let (Some(&ca), Some(&cb)) = (iter_a.peek(), iter_b.peek()) {
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            // Same arbitrary-length algorithm as the ASCII fast path above:
+            // leading zeros are skipped, then significant digit counts decide,
+            // then the first differing digit of equal-length runs.
+            while iter_a.peek() == Some(&'0') {
+                iter_a.next();
+                count_a += 1;
             }
-            let start_b = ib;
-            while ib < b_chars.len() && b_chars[ib].is_ascii_digit() {
-                ib += 1;
+            while iter_b.peek() == Some(&'0') {
+                iter_b.next();
+                count_b += 1;
             }
-            let num_a: u128 = a_chars[start_a..ia]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            let num_b: u128 = b_chars[start_b..ib]
-                .iter()
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
-            match num_a.cmp(&num_b) {
+            let mut first_diff = Ordering::Equal;
+            let (mut sig_a, mut sig_b) = (0usize, 0usize);
+            loop {
+                let da = iter_a.peek().copied();
+                let db = iter_b.peek().copied();
+                match (da, db) {
+                    (Some(da), Some(db)) if da.is_ascii_digit() && db.is_ascii_digit() => {
+                        if first_diff == Ordering::Equal {
+                            first_diff = da.cmp(&db);
+                        }
+                        iter_a.next();
+                        iter_b.next();
+                        count_a += 1;
+                        count_b += 1;
+                        sig_a += 1;
+                        sig_b += 1;
+                    }
+                    _ => break,
+                }
+            }
+            while let Some(&ch) = iter_a.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                iter_a.next();
+                count_a += 1;
+                sig_a += 1;
+            }
+            while let Some(&ch) = iter_b.peek() {
+                if !ch.is_ascii_digit() {
+                    break;
+                }
+                iter_b.next();
+                count_b += 1;
+                sig_b += 1;
+            }
+            match sig_a.cmp(&sig_b).then(first_diff) {
                 Ordering::Equal => continue,
                 non_eq => return non_eq,
             }
         }
 
-        let ca = a_chars[ia].to_lowercase().next().unwrap_or(a_chars[ia]);
-        let cb = b_chars[ib].to_lowercase().next().unwrap_or(b_chars[ib]);
-        match ca.cmp(&cb) {
+        let la = ca.to_lowercase().next().unwrap_or(ca);
+        let lb = cb.to_lowercase().next().unwrap_or(cb);
+        match la.cmp(&lb) {
             Ordering::Equal => {
-                ia += 1;
-                ib += 1;
+                iter_a.next();
+                iter_b.next();
+                count_a += 1;
+                count_b += 1;
             }
             non_eq => return non_eq,
         }
     }
 
-    a_chars.len().cmp(&b_chars.len())
+    if iter_a.peek().is_some() {
+        Ordering::Greater
+    } else if iter_b.peek().is_some() {
+        Ordering::Less
+    } else {
+        count_a.cmp(&count_b)
+    }
 }
 
 /// Sorts entries deterministically with `id DESC` tie-break (06-search-contract.md §4).
@@ -693,5 +795,73 @@ mod tests {
             Ordering::Less
         );
         assert_eq!(compare_natural("alpha 10", "alpha 2"), Ordering::Greater);
+        assert_eq!(compare_natural("Alpha 2", "alpha 10"), Ordering::Less);
+        assert_eq!(compare_natural("第２回", "第10回"), Ordering::Less);
+        assert_eq!(compare_natural("a01", "a1"), Ordering::Greater);
+        assert_eq!(compare_natural("a01", "a1b"), Ordering::Less);
+        assert_eq!(compare_natural("", "a"), Ordering::Less);
+        assert_eq!(compare_natural("Alpha", "alpha"), Ordering::Equal);
+        // Overflowing u128 runs stay deterministic and never panic.
+        let huge = "9".repeat(50);
+        assert_eq!(
+            compare_natural(&format!("x{huge}a"), &format!("x{huge}b")),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn compares_digit_runs_beyond_u128_exactly() {
+        // Same-length 50-digit runs differing only in the final digit.
+        let base = format!("1{}", "0".repeat(48));
+        assert_eq!(
+            compare_natural(&format!("x{base}1"), &format!("x{base}2")),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare_natural(&format!("x{base}2"), &format!("x{base}1")),
+            Ordering::Greater
+        );
+        // 50 significant digits vs 51: magnitude is decided by digit count, not parse overflow.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}", "9".repeat(50)),
+                &format!("x0{}", "1".repeat(50))
+            ),
+            Ordering::Greater
+        );
+        assert_eq!(
+            compare_natural(
+                &format!("x0{}", "1".repeat(50)),
+                &format!("x{}", "9".repeat(50))
+            ),
+            Ordering::Less
+        );
+        // Leading zeros inside overflowing runs: value comparison must use significant digits.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}{}", "0".repeat(5), "1".repeat(45)),
+                &format!("x{}", "2".repeat(45))
+            ),
+            Ordering::Less
+        );
+        // Numerically equal with different zero padding falls through to the length tiebreak.
+        assert_eq!(
+            compare_natural(
+                &format!("x{}{}", "0".repeat(10), "1".repeat(40)),
+                &format!("x{}", "1".repeat(40))
+            ),
+            Ordering::Greater
+        );
+        // Full-width digits (NFKC path) beyond u128 as well.
+        let fw = |s: &str| -> String {
+            s.chars()
+                .map(|c| char::from_u32(u32::from(c) + 0xFEE0).unwrap_or(c))
+                .collect()
+        };
+        let fw_base = fw(&base);
+        assert_eq!(
+            compare_natural(&format!("第{fw_base}１"), &format!("第{fw_base}２")),
+            Ordering::Less
+        );
     }
 }

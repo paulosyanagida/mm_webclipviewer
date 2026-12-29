@@ -9,7 +9,9 @@ use rusqlite::types::Value;
 use rusqlite::{
     Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
 };
+use serde::{Deserialize, Serialize};
 
+use crate::catalog::CatalogFileFingerprint;
 use crate::index::normalize_search_text;
 use crate::model::{
     AppSettings, BundleChild, CatalogRecord, ClipFormat, ClipItem, CollectionNode, ItemLinkRef,
@@ -18,6 +20,17 @@ use crate::model::{
 };
 use crate::query::compare_natural;
 use crate::{CoreError, CoreResult};
+
+/// Persisted cryptographic fingerprint of the last `catalog.jsonl` full projection into `state.db`
+/// (stored under internal `app_settings` key `catalog_projection_state`, Slice 2E).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogProjectionState {
+    pub sha256: String,
+    pub bytes: u64,
+    pub item_count: u64,
+    pub child_count: u64,
+}
 
 /// Diagnostic SQL statement counters (Slice 1C). Counting is disabled by default so the
 /// trace hook costs one atomic load per statement in production; benchmarks and regression
@@ -136,6 +149,11 @@ CREATE INDEX IF NOT EXISTS idx_items_saved_day_asc ON items(trashed_at, substr(s
 CREATE INDEX IF NOT EXISTS idx_items_collection ON items(collection_id) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_flags ON items(unread, fav, has_note) WHERE trashed_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_canonical_url ON items(canonical_url) WHERE trashed_at IS NULL AND canonical_url <> '';
+CREATE INDEX IF NOT EXISTS idx_items_trashed_id ON items(id) WHERE trashed_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_items_active_fav ON items(fav, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL AND fav = 1;
+CREATE INDEX IF NOT EXISTS idx_items_active_noted ON items(has_note, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL AND has_note = 1;
+CREATE INDEX IF NOT EXISTS idx_items_active_format_saved ON items(format, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_active_title ON items(title, id) WHERE trashed_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS bundle_children (
     id TEXT PRIMARY KEY,
@@ -166,6 +184,9 @@ CREATE TABLE IF NOT EXISTS item_tags (
     tag_name TEXT NOT NULL REFERENCES tags(name) ON DELETE CASCADE,
     PRIMARY KEY (item_id, tag_name)
 );
+
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_name, item_id);
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag_nocase ON item_tags(tag_name COLLATE NOCASE, item_id);
 
 CREATE TABLE IF NOT EXISTS markers (
     id TEXT PRIMARY KEY,
@@ -294,6 +315,18 @@ pub struct StateStore {
     db_path: Option<PathBuf>,
 }
 
+/// Deletes the persisted `catalog.jsonl` projection fingerprint inside `tx` (Slice 2E
+/// hardening): any SQLite transaction that mutates catalog-derived columns without
+/// projecting the authority file must not leave a stale fingerprint behind, or warm
+/// opens would skip re-projection and keep the divergence forever.
+fn invalidate_catalog_projection_tx(tx: &rusqlite::Transaction<'_>) -> CoreResult<()> {
+    tx.execute(
+        "DELETE FROM app_settings WHERE key = 'catalog_projection_state'",
+        [],
+    )?;
+    Ok(())
+}
+
 impl StateStore {
     pub fn open_file(path: &Path) -> CoreResult<Self> {
         if let Some(parent) = path.parent() {
@@ -369,6 +402,8 @@ impl StateStore {
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA cache_size = -65536;
+            PRAGMA temp_store = MEMORY;
             ",
         )?;
 
@@ -433,12 +468,92 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             tx.commit()?;
         }
 
+        // Ensure Slice 2E covering indexes exist on pre-2E v3 databases without issuing any
+        // write statement when already present (preserving read-only workspace open).
+        let existing_perf_indexes: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                'idx_item_tags_tag',
+                'idx_item_tags_tag_nocase',
+                'idx_items_trashed_id',
+                'idx_items_active_fav',
+                'idx_items_active_noted',
+                'idx_items_active_format_saved',
+                'idx_items_active_title'
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        if existing_perf_indexes < 7 {
+            self.conn.execute_batch(
+                "
+                CREATE INDEX IF NOT EXISTS idx_items_trashed_id ON items(id) WHERE trashed_at IS NOT NULL;
+                CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_name, item_id);
+                CREATE INDEX IF NOT EXISTS idx_item_tags_tag_nocase ON item_tags(tag_name COLLATE NOCASE, item_id);
+                CREATE INDEX IF NOT EXISTS idx_items_active_fav ON items(fav, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL AND fav = 1;
+                CREATE INDEX IF NOT EXISTS idx_items_active_noted ON items(has_note, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL AND has_note = 1;
+                CREATE INDEX IF NOT EXISTS idx_items_active_format_saved ON items(format, substr(saved_at, 1, 10) DESC, id DESC) WHERE trashed_at IS NULL;
+                CREATE INDEX IF NOT EXISTS idx_items_active_title ON items(title, id) WHERE trashed_at IS NULL;
+                ",
+            )?;
+        }
+
         Ok(())
+    }
+
+    /// Returns total rows in `items` (active + trashed) via covering index scan.
+    pub fn total_item_count(&self) -> CoreResult<u64> {
+        let count: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Returns `(total_items, total_bundle_children)` for catalog projection consistency checks.
+    pub fn catalog_projection_counts(&self) -> CoreResult<(u64, u64)> {
+        let items = self.total_item_count()?;
+        let children: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM bundle_children", [], |r| r.get(0))?;
+        Ok((items, u64::try_from(children).unwrap_or(0)))
+    }
+
+    /// Reads the persisted `catalog.jsonl` projection fingerprint from `app_settings`.
+    pub fn get_catalog_projection_state(&self) -> CoreResult<Option<CatalogProjectionState>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = 'catalog_projection_state'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<CatalogProjectionState>(&json).ok())
     }
 
     /// Projects `catalog.jsonl` content SSOT records into `state.db.items` and `bundle_children`
     /// without overwriting user-owned state columns (`collection_id`, `unread`, `fav`, `trashed_at`).
     pub fn project_catalog(&mut self, records: &[CatalogRecord]) -> CoreResult<usize> {
+        self.project_catalog_inner(records, None)
+    }
+
+    /// Projects `catalog.jsonl` records and atomically records the exact content fingerprint
+    /// inside the same SQLite transaction so unchanged warm opens can skip re-projection.
+    pub fn project_catalog_with_fingerprint(
+        &mut self,
+        records: &[CatalogRecord],
+        fingerprint: &CatalogFileFingerprint,
+    ) -> CoreResult<usize> {
+        self.project_catalog_inner(records, Some(fingerprint))
+    }
+
+    fn project_catalog_inner(
+        &mut self,
+        records: &[CatalogRecord],
+        fingerprint: Option<&CatalogFileFingerprint>,
+    ) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         let mut projected = 0usize;
         {
@@ -535,6 +650,28 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 }
                 projected += 1;
             }
+        }
+        if let Some(fp) = fingerprint {
+            let item_count: i64 = tx.query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+            let child_count: i64 =
+                tx.query_row("SELECT COUNT(*) FROM bundle_children", [], |r| r.get(0))?;
+            let state = CatalogProjectionState {
+                sha256: fp.sha256.clone(),
+                bytes: fp.bytes,
+                item_count: u64::try_from(item_count).unwrap_or(0),
+                child_count: u64::try_from(child_count).unwrap_or(0),
+            };
+            let json = serde_json::to_string(&state)?;
+            tx.execute(
+                "
+                INSERT INTO app_settings (key, value_json)
+                VALUES ('catalog_projection_state', ?1)
+                ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+                ",
+                params![json],
+            )?;
+        } else {
+            invalidate_catalog_projection_tx(&tx)?;
         }
         tx.commit()?;
         Ok(projected)
@@ -1025,6 +1162,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 stmt.execute(params![bundle_id, child_id, order])?;
             }
         }
+        invalidate_catalog_projection_tx(&tx)?;
         tx.commit()?;
         self.get_bundle_children(bundle_id)
     }
@@ -1112,6 +1250,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 del_src.execute(params![src.id])?;
             }
         }
+        invalidate_catalog_projection_tx(&tx)?;
         tx.commit()?;
         self.get_item(bundle_id)
     }
@@ -1160,6 +1299,88 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 row.item.tags = tags;
             }
         }
+        Ok(out)
+    }
+
+    /// Lightweight startup loader for `capture_patch_baseline()` (Slice 2E): reads only the
+    /// patch-relevant user-state columns (`collection`, `unread`, `fav`, `has_note`, `trashed_at`,
+    /// `tags`) in 3 constant SQL queries without allocating unused `ClipItem` text fields or
+    /// per-tag `item_id` copies.
+    pub fn load_patch_baseline_scalars(
+        &self,
+    ) -> CoreResult<HashMap<String, PatchBaselineScalarRow>> {
+        let mut col_names: HashMap<String, String> = HashMap::new();
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached("SELECT id, name FROM collections")?;
+            let rows =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (id, name) = row?;
+                col_names.insert(id, name);
+            }
+        }
+
+        let estimated = usize::try_from(self.total_item_count().unwrap_or(0)).unwrap_or(0);
+        let mut out: HashMap<String, PatchBaselineScalarRow> = HashMap::with_capacity(estimated);
+        {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT id, collection_id, unread, fav, has_note, trashed_at FROM items",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let id: String = r.get(0)?;
+                let col_id = r.get_ref(1)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                let collection = col_names
+                    .get(col_id)
+                    .cloned()
+                    .unwrap_or_else(|| "未分類".to_string());
+                let unread = r.get::<_, i64>(2)? != 0;
+                let fav = r.get::<_, i64>(3)? != 0;
+                let has_note = r.get::<_, i64>(4)? != 0;
+                let trashed_at: Option<String> = r.get(5)?;
+                out.insert(
+                    id,
+                    PatchBaselineScalarRow {
+                        collection,
+                        unread,
+                        fav,
+                        has_note,
+                        trashed_at,
+                        tags: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        if !out.is_empty() {
+            // Covering scan in `idx_item_tags_tag_nocase(tag_name COLLATE NOCASE, item_id)` order
+            // (zero temp B-tree sort and zero `item_id` String clones).
+            let mut tag_stmt = self.conn.prepare_cached(
+                "SELECT item_id, tag_name FROM item_tags ORDER BY tag_name COLLATE NOCASE ASC",
+            )?;
+            let mut tag_rows = tag_stmt.query([])?;
+            while let Some(r) = tag_rows.next()? {
+                let item_id = r.get_ref(0)?.as_str().map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })?;
+                if let Some(entry) = out.get_mut(item_id) {
+                    entry.tags.push(r.get::<_, String>(1)?);
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -1220,13 +1441,27 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
     }
 
     pub fn list_known_tags(&self) -> CoreResult<Vec<String>> {
+        let has_trash: i64 = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE trashed_at IS NOT NULL)",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_trash == 0 {
+            let mut stmt = self.conn.prepare_cached(
+                "SELECT tag_name FROM item_tags GROUP BY tag_name ORDER BY tag_name COLLATE NOCASE ASC",
+            )?;
+            let tags = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<Result<Vec<String>, _>>()?;
+            return Ok(tags);
+        }
         let mut stmt = self.conn.prepare_cached(
             "
-            SELECT DISTINCT it.tag_name
-            FROM item_tags it
-            JOIN items i ON i.id = it.item_id
-            WHERE i.trashed_at IS NULL
-            ORDER BY it.tag_name COLLATE NOCASE ASC
+            SELECT tag_name
+            FROM item_tags
+            WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NOT NULL)
+            GROUP BY tag_name
+            ORDER BY tag_name COLLATE NOCASE ASC
             ",
         )?;
         let tags = stmt
@@ -1236,48 +1471,61 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
     }
 
     pub fn get_nav_counts(&self) -> CoreResult<NavCounts> {
-        let (all, unread, fav, noted, trash): (u64, u64, u64, u64, u64) = self.conn.query_row(
+        // Query 1: Force covering partial-index scan on `idx_items_flags` (without INDEXED BY,
+        // SQLite's un-analyzed planner picks non-covering `idx_items_active_saved (trashed_at=?)`
+        // and performs 30k random table lookups into `items`).
+        let (all, unread, fav, noted): (u64, u64, u64, u64) = self.conn.query_row(
             "
             SELECT
-                COALESCE(SUM(CASE WHEN trashed_at IS NULL THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND unread = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND fav = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN trashed_at IS NULL AND has_note = 1 THEN 1 ELSE 0 END), 0),
-                COALESCE(SUM(CASE WHEN trashed_at IS NOT NULL THEN 1 ELSE 0 END), 0)
-            FROM items
+                COUNT(*),
+                COALESCE(SUM(CASE WHEN unread = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN fav = 1 THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN has_note = 1 THEN 1 ELSE 0 END), 0)
+            FROM items INDEXED BY idx_items_flags
+            WHERE trashed_at IS NULL
             ",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )?;
+        let trash: u64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM items WHERE trashed_at IS NOT NULL",
+            [],
+            |r| r.get(0),
         )?;
 
+        // Query 2: Initialize all collections to 0, then fill counts via covering `idx_items_collection`
+        // (avoids 30k random `items` lookups + temp B-tree for GROUP BY).
         let mut collections = BTreeMap::new();
         {
+            let mut stmt = self.conn.prepare_cached("SELECT id FROM collections")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                collections.insert(row?, 0u64);
+            }
+        }
+        {
             let mut stmt = self.conn.prepare_cached(
-                "
-                SELECT c.id, COUNT(i.id)
-                FROM collections c
-                LEFT JOIN items i ON i.collection_id = c.id AND i.trashed_at IS NULL
-                GROUP BY c.id
-                ",
+                "SELECT collection_id, COUNT(*) FROM items INDEXED BY idx_items_collection WHERE trashed_at IS NULL GROUP BY collection_id",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
             for row in rows {
                 let (id, cnt) = row?;
-                collections.insert(id, cnt);
+                if let Some(slot) = collections.get_mut(&id) {
+                    *slot = cnt;
+                }
             }
         }
 
+        // Query 3: Covering scan on `idx_item_tags_tag(tag_name, item_id)`.
+        // `(item_id, tag_name)` is PK so COUNT(*) is exact without a DISTINCT temp B-tree.
         let mut tags = BTreeMap::new();
         {
-            let mut stmt = self.conn.prepare_cached(
-                "
-                SELECT it.tag_name, COUNT(DISTINCT it.item_id)
-                FROM item_tags it
-                JOIN items i ON i.id = it.item_id
-                WHERE i.trashed_at IS NULL
-                GROUP BY it.tag_name
-                ",
-            )?;
+            let sql = if trash == 0 {
+                "SELECT tag_name, COUNT(*) FROM item_tags GROUP BY tag_name"
+            } else {
+                "SELECT tag_name, COUNT(*) FROM item_tags WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NOT NULL) GROUP BY tag_name"
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
             for row in rows {
                 let (tag, cnt) = row?;
@@ -1285,20 +1533,18 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             }
         }
 
+        // Query 4: Covering scan on `idx_markers_color(color, item_id)`.
         let mut colors = BTreeMap::new();
         for c in MarkerColor::ALL {
             colors.insert(c.as_str().to_string(), 0u64);
         }
         {
-            let mut stmt = self.conn.prepare_cached(
-                "
-                SELECT m.color, COUNT(DISTINCT m.item_id)
-                FROM markers m
-                JOIN items i ON i.id = m.item_id
-                WHERE i.trashed_at IS NULL
-                GROUP BY m.color
-                ",
-            )?;
+            let sql = if trash == 0 {
+                "SELECT color, COUNT(DISTINCT item_id) FROM markers GROUP BY color"
+            } else {
+                "SELECT color, COUNT(DISTINCT item_id) FROM markers WHERE item_id NOT IN (SELECT id FROM items WHERE trashed_at IS NOT NULL) GROUP BY color"
+            };
+            let mut stmt = self.conn.prepare_cached(sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)))?;
             for row in rows {
                 let (color, cnt) = row?;
@@ -1661,17 +1907,22 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                         "
                     );
                     let mut stmt = self.conn.prepare(&sql)?;
-                    let rows =
-                        stmt.query_map(params_from_iter(params.iter()), |r| r.get::<_, String>(0))?;
+                    let mut rows = stmt.query(params_from_iter(params.iter()))?;
                     let mut total_count = 0u64;
                     let mut page_ids = Vec::with_capacity(limit.unwrap_or(64).min(256));
                     let max_take = limit.unwrap_or(usize::MAX);
-                    for row_res in rows {
-                        let id = row_res?;
-                        if ids.contains(&id) {
+                    while let Some(row) = rows.next()? {
+                        let id = row.get_ref(0)?.as_str().map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                0,
+                                rusqlite::types::Type::Text,
+                                Box::new(e),
+                            )
+                        })?;
+                        if ids.contains(id) {
                             let idx = usize::try_from(total_count).unwrap_or(usize::MAX);
                             if idx >= offset && page_ids.len() < max_take {
-                                page_ids.push(id);
+                                page_ids.push(id.to_string());
                             }
                             total_count += 1;
                         }
@@ -1727,28 +1978,38 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             SortOption::TitleAsc | SortOption::TitleDesc => {
                 // Japanese natural numeric order requires Rust's `compare_natural`. Load only
                 // lightweight `(id, title)` pairs, partition in O(N), and bulk-load only the page.
+                let index_hint =
+                    if where_sql == "i.trashed_at IS NULL" && collections_join.is_empty() {
+                        "INDEXED BY idx_items_active_title"
+                    } else {
+                        ""
+                    };
                 let sql = format!(
                     "
                     SELECT i.id, i.title
-                    FROM items i
+                    FROM items i {index_hint}
                     {collections_join}
                     WHERE {where_sql}
                     "
                 );
                 let mut stmt = self.conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(params.iter()), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let mut rows = stmt.query(params_from_iter(params.iter()))?;
                 let filter_set = if inline_candidates.is_none() {
                     candidate_ids
                 } else {
                     None
                 };
                 let mut pairs: Vec<(String, String)> = Vec::new();
-                for row_res in rows {
-                    let pair = row_res?;
-                    if filter_set.is_none_or(|set| set.contains(&pair.0)) {
-                        pairs.push(pair);
+                while let Some(row) = rows.next()? {
+                    let id = row.get_ref(0)?.as_str().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?;
+                    if filter_set.is_none_or(|set| set.contains(id)) {
+                        pairs.push((id.to_string(), row.get::<_, String>(1)?));
                     }
                 }
                 let total_count = u64::try_from(pairs.len()).unwrap_or(0);
@@ -2188,10 +2449,18 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         now_iso: &str,
     ) -> CoreResult<Option<ClipItem>> {
         let canonical = normalize_canonical_url(url);
-        let changed = self.conn.execute(
-            "UPDATE items SET url = ?2, canonical_url = ?3, host = ?4, updated_at = ?5 WHERE id = ?1",
-            params![item_id, url.trim(), canonical, host.trim(), now_iso],
-        )?;
+        let changed = {
+            let tx = self.conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE items SET url = ?2, canonical_url = ?3, host = ?4, updated_at = ?5 WHERE id = ?1",
+                params![item_id, url.trim(), canonical, host.trim(), now_iso],
+            )?;
+            if changed > 0 {
+                invalidate_catalog_projection_tx(&tx)?;
+            }
+            tx.commit()?;
+            changed
+        };
         if changed == 0 {
             return Ok(None);
         }
@@ -2227,16 +2496,23 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         size_bytes: u64,
         now_iso: &str,
     ) -> CoreResult<Option<ClipItem>> {
-        self.conn.execute(
-            "UPDATE items SET title = ?2, excerpt = ?3, size_bytes = ?4, updated_at = ?5 WHERE id = ?1",
-            params![
-                item_id,
-                title,
-                excerpt,
-                i64::try_from(size_bytes).unwrap_or(0),
-                now_iso
-            ],
-        )?;
+        {
+            let tx = self.conn.transaction()?;
+            let changed = tx.execute(
+                "UPDATE items SET title = ?2, excerpt = ?3, size_bytes = ?4, updated_at = ?5 WHERE id = ?1",
+                params![
+                    item_id,
+                    title,
+                    excerpt,
+                    i64::try_from(size_bytes).unwrap_or(0),
+                    now_iso
+                ],
+            )?;
+            if changed > 0 {
+                invalidate_catalog_projection_tx(&tx)?;
+            }
+            tx.commit()?;
+        }
         self.get_item_including_trashed(item_id)
     }
 
@@ -2355,7 +2631,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
     if let Some(tag) = &filter.nav_tag {
         let p1 = params.len() + 1;
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name = ?{p1} COLLATE NOCASE)"
+            "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_name = ?{p1} COLLATE NOCASE)"
         ));
         params.push(Value::Text(tag.clone()));
     }
@@ -2363,7 +2639,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
     if let Some(color) = filter.nav_color {
         let p1 = params.len() + 1;
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM markers m WHERE m.item_id = i.id AND m.color = ?{p1})"
+            "i.id IN (SELECT m.item_id FROM markers m WHERE m.color = ?{p1})"
         ));
         params.push(Value::Text(color.as_str().to_string()));
     }
@@ -2390,7 +2666,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
         let start = params.len() + 1;
         let ph = sql_placeholders(start, filter.toolbar_tags.len());
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name COLLATE NOCASE IN ({ph}))"
+            "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_name COLLATE NOCASE IN ({ph}))"
         ));
         for tag in &filter.toolbar_tags {
             params.push(Value::Text(tag.clone()));
@@ -2401,7 +2677,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
         let start = params.len() + 1;
         let ph = sql_placeholders(start, filter.toolbar_colors.len());
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM markers m WHERE m.item_id = i.id AND m.color IN ({ph}))"
+            "i.id IN (SELECT m.item_id FROM markers m WHERE m.color IN ({ph}))"
         ));
         for color in &filter.toolbar_colors {
             params.push(Value::Text(color.as_str().to_string()));
@@ -2421,7 +2697,7 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
         let start = params.len() + 1;
         let ph = sql_placeholders(start, group.len());
         clauses.push(format!(
-            "EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = i.id AND it.tag_name COLLATE NOCASE IN ({ph}))"
+            "i.id IN (SELECT it.item_id FROM item_tags it WHERE it.tag_name COLLATE NOCASE IN ({ph}))"
         ));
         for tag in group {
             params.push(Value::Text(tag.clone()));
@@ -2439,6 +2715,16 @@ fn build_structured_where(filter: &StructuredListFilter) -> (String, Vec<Value>)
     }
 
     (clauses.join(" AND "), params)
+}
+
+#[derive(Debug, Clone)]
+pub struct PatchBaselineScalarRow {
+    pub collection: String,
+    pub unread: bool,
+    pub fav: bool,
+    pub has_note: bool,
+    pub trashed_at: Option<String>,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -2811,5 +3097,259 @@ mod tests {
                 || (owner == second.id && quote == "second owner quote"),
             "marker owner and content diverged after the race: owner={owner}, quote={quote}"
         );
+    }
+
+    #[test]
+    fn nav_counts_and_known_tags_match_with_and_without_trash() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let mut store = StateStore::open_file(&db_path).expect("open state");
+        store
+            .upsert_collection("col-dev", "開発", None, None, 10)
+            .expect("col");
+
+        let mut rec1 = sample_catalog_record("wc-1");
+        rec1.url = "https://example.test/1".into();
+        let mut rec2 = sample_catalog_record("wc-2");
+        rec2.url = "https://example.test/2".into();
+        store.project_catalog(&[rec1, rec2]).expect("project");
+        store.set_item_collection("wc-1", "col-dev").expect("move");
+        store.toggle_item_fav("wc-1").expect("fav");
+        store.set_item_has_note("wc-1", true).expect("note");
+        store
+            .bulk_add_tag(&["wc-1".into(), "wc-2".into()], "shared")
+            .expect("shared tag");
+        store
+            .bulk_add_tag(&["wc-2".into()], "trash-only")
+            .expect("trash-only tag");
+        store
+            .upsert_marker(&Marker {
+                id: "m1".into(),
+                item_id: "wc-1".into(),
+                child_id: None,
+                order: 1.0,
+                color: MarkerColor::Teal,
+                quote: "q1".into(),
+                note: None,
+                anchor: "§1".into(),
+                created: "2026-12-27".into(),
+                manual: None,
+            })
+            .expect("m1");
+        store
+            .upsert_marker(&Marker {
+                id: "m2".into(),
+                item_id: "wc-2".into(),
+                child_id: None,
+                order: 1.0,
+                color: MarkerColor::Teal,
+                quote: "q2".into(),
+                note: None,
+                anchor: "§1".into(),
+                created: "2026-12-27".into(),
+                manual: None,
+            })
+            .expect("m2");
+        store
+            .upsert_marker(&Marker {
+                id: "m3".into(),
+                item_id: "wc-2".into(),
+                child_id: None,
+                order: 2.0,
+                color: MarkerColor::Purple,
+                quote: "q3".into(),
+                note: None,
+                anchor: "§2".into(),
+                created: "2026-12-27".into(),
+                manual: None,
+            })
+            .expect("m3");
+
+        // Fast path: trash == 0
+        let c0 = store.get_nav_counts().expect("counts trash=0");
+        assert_eq!(c0.all, 2);
+        assert_eq!(c0.trash, 0);
+        assert_eq!(c0.fav, 1);
+        assert_eq!(c0.noted, 1);
+        assert_eq!(c0.collections.get("col-dev"), Some(&1));
+        assert_eq!(c0.collections.get("unsorted"), Some(&1));
+        assert_eq!(c0.tags.get("shared"), Some(&2));
+        assert_eq!(c0.tags.get("trash-only"), Some(&1));
+        assert_eq!(c0.colors.get("teal"), Some(&2));
+        assert_eq!(c0.colors.get("purple"), Some(&1));
+        assert_eq!(
+            store.list_known_tags().expect("tags trash=0"),
+            vec!["shared", "trash-only"]
+        );
+
+        // Trashed path: trash > 0 must exclude wc-2 from counts and known tags
+        store
+            .soft_delete_item("wc-2", "2026-12-27T12:00:00Z", "local")
+            .expect("trash");
+        let c1 = store.get_nav_counts().expect("counts trash=1");
+        assert_eq!(c1.all, 1);
+        assert_eq!(c1.trash, 1);
+        assert_eq!(c1.collections.get("col-dev"), Some(&1));
+        assert_eq!(c1.collections.get("unsorted"), Some(&0));
+        assert_eq!(c1.tags.get("shared"), Some(&1));
+        assert_eq!(c1.tags.get("trash-only"), None);
+        assert_eq!(c1.colors.get("teal"), Some(&1));
+        assert_eq!(c1.colors.get("purple"), Some(&0));
+        assert_eq!(
+            store.list_known_tags().expect("tags trash=1"),
+            vec!["shared"]
+        );
+
+        // Simulate pre-2E v3 database missing Slice 2E covering indexes and verify lazy upgrade
+        store
+            .connection()
+            .execute_batch(
+                "
+                DROP INDEX idx_item_tags_tag;
+                DROP INDEX idx_item_tags_tag_nocase;
+                DROP INDEX idx_items_trashed_id;
+                DROP INDEX idx_items_active_fav;
+                DROP INDEX idx_items_active_noted;
+                DROP INDEX idx_items_active_format_saved;
+                DROP INDEX idx_items_active_title;
+                ",
+            )
+            .expect("drop perf indexes");
+        drop(store);
+
+        let reopened = StateStore::open_file(&db_path).expect("reopen upgrades indexes");
+        let upgraded: i64 = reopened
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN (
+                    'idx_item_tags_tag',
+                    'idx_item_tags_tag_nocase',
+                    'idx_items_trashed_id',
+                    'idx_items_active_fav',
+                    'idx_items_active_noted',
+                    'idx_items_active_format_saved',
+                    'idx_items_active_title'
+                )",
+                [],
+                |r| r.get(0),
+            )
+            .expect("count upgraded indexes");
+        assert_eq!(upgraded, 7);
+        assert_eq!(reopened.get_nav_counts().expect("reopened counts").trash, 1);
+    }
+
+    #[test]
+    fn catalog_column_mutations_invalidate_projection_fingerprint() {
+        let fingerprint = CatalogFileFingerprint {
+            bytes: 1234,
+            sha256: "deadbeef".repeat(8),
+        };
+        let seed = |store: &mut StateStore| {
+            let rec = sample_catalog_record("wc-fingerprint-seed");
+            store
+                .project_catalog_with_fingerprint(&[rec], &fingerprint)
+                .expect("seed fingerprint");
+            assert!(
+                store
+                    .get_catalog_projection_state()
+                    .expect("read fp")
+                    .is_some(),
+                "fingerprint must be present after seeded projection"
+            );
+        };
+        let assert_invalidated = |store: &StateStore, label: &str| {
+            assert!(
+                store
+                    .get_catalog_projection_state()
+                    .expect("read fp")
+                    .is_none(),
+                "catalog_projection_state must be invalidated by {label}"
+            );
+        };
+
+        // 1. fingerprint-less project_catalog invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .project_catalog(&[sample_catalog_record("wc-fingerprint-seed")])
+            .expect("plain project");
+        assert_invalidated(&store, "project_catalog without fingerprint");
+
+        // 2. reorder_bundle_children invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .reorder_bundle_children(
+                "wc-fingerprint-seed",
+                &[
+                    "wc-fingerprint-seed-p2".to_string(),
+                    "wc-fingerprint-seed-p1".to_string(),
+                ],
+            )
+            .expect("reorder");
+        assert_invalidated(&store, "reorder_bundle_children");
+
+        // 3. create_bundle_from_items invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        for suffix in ["src-a", "src-b"] {
+            let mut plain = sample_catalog_record(&format!("wc-fp-{suffix}"));
+            plain.format = ClipFormat::Html;
+            plain.children = Vec::new();
+            store.project_catalog(&[plain]).expect("project source");
+        }
+        store
+            .project_catalog_with_fingerprint(
+                &[sample_catalog_record("wc-fingerprint-seed")],
+                &fingerprint,
+            )
+            .expect("reseed fingerprint");
+        assert!(
+            store
+                .get_catalog_projection_state()
+                .expect("read fp")
+                .is_some()
+        );
+        store
+            .create_bundle_from_items(
+                "wc-fp-new-bundle",
+                Some("結合"),
+                &["wc-fp-src-a".to_string(), "wc-fp-src-b".to_string()],
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("create bundle");
+        assert_invalidated(&store, "create_bundle_from_items");
+
+        // 4. update_item_url invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .update_item_url(
+                "wc-fingerprint-seed",
+                "https://type.example.jp/changed",
+                "type.example.jp",
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("update url");
+        assert_invalidated(&store, "update_item_url");
+
+        // 5. update_item_content_projection invalidates.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+        seed(&mut store);
+        store
+            .update_item_content_projection(
+                "wc-fingerprint-seed",
+                "retitled",
+                "excerpt",
+                42,
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("update content projection");
+        assert_invalidated(&store, "update_item_content_projection");
     }
 }
