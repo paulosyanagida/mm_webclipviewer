@@ -45,9 +45,11 @@ import {
   NoteIcon,
   PaletteIcon,
   PdfFormatIcon,
+  QuoteIcon,
   RestoreIcon,
   SearchIcon,
   SortIcon,
+  StarIcon,
   TagIcon,
   TrashIcon,
   VideoFormatIcon,
@@ -680,14 +682,21 @@ export function ListPane({
         )}
         <span className="vw-row-flags">
           {entry.quoteCount > 0 && (
-            <span title={`引用 ${entry.quoteCount}`}>❞ {entry.quoteCount}</span>
+            <span className="vw-q-count" title={`引用 ${entry.quoteCount}`}>
+              <QuoteIcon size={12} />
+              {entry.quoteCount}
+            </span>
           )}
           {entry.hasNote && (
             <span role="img" title="メモあり" aria-label="メモあり">
               <NoteIcon size={12} />
             </span>
           )}
-          {it.fav && <span title="お気に入り">★</span>}
+          {it.fav && (
+            <span role="img" title="お気に入り" aria-label="お気に入り">
+              <StarIcon size={12} filled />
+            </span>
+          )}
         </span>
       </div>
     );
@@ -840,7 +849,7 @@ export function ListPane({
                   title="お気に入り"
                   aria-label="お気に入り"
                 >
-                  ★
+                  <StarIcon size={12} filled />
                 </span>
               )}
             </span>
