@@ -103,6 +103,14 @@ export function App({ backend }: AppProps) {
       ? (state.bundleChildrenById[activeItem.id] ?? EMPTY_BUNDLE_CHILDREN)
       : EMPTY_BUNDLE_CHILDREN;
 
+  // REQ-SHELL-05b: narrow viewports never present Split — resizing into narrow while
+  // in Split auto-restores the single-column Markdown surface.
+  useEffect(() => {
+    if (viewport === 'narrow' && state.docViewMode === 'split') {
+      actions.setDocViewMode('md');
+    }
+  }, [actions, state.docViewMode, viewport]);
+
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
       actions.setLeftStage(1);
@@ -310,7 +318,7 @@ export function App({ backend }: AppProps) {
       } else if (e.key === '2' && isHtmlCapable) {
         e.preventDefault();
         ctx.actions.setDocViewMode('html');
-      } else if (e.key === '3' && isHtmlCapable) {
+      } else if (e.key === '3' && isHtmlCapable && ctx.viewport !== 'narrow') {
         e.preventDefault();
         ctx.actions.setDocViewMode('split');
       } else if (e.key === 'e' && currentItem) {
@@ -597,7 +605,7 @@ export function App({ backend }: AppProps) {
         )}
 
         {showDocPane && (
-          <div className={`vw-doc-cluster${showInspector && !isNarrow ? ' has-inspector' : ''}`}>
+          <div className="vw-doc-cluster">
             {state.detailErrorMessage && (
               <div className="vw-detail-error" role="alert">
                 <span className="vw-detail-error-text">
@@ -611,7 +619,6 @@ export function App({ backend }: AppProps) {
             <DocViewerPane
               item={activeItem ?? null}
               markers={state.selectedMarkers}
-              hasNote={state.selectedNote.trim().length > 0}
               originalHtml={state.selectedOriginalHtml}
               bundleChildren={activeBundleChildren}
               activeBundleChildId={state.activeBundleChildId}
@@ -641,9 +648,12 @@ export function App({ backend }: AppProps) {
               onUndo={handleUndo}
               onCopyUrl={handleCopyUrl}
               onRevealInFinder={handleRevealInFinder}
+              inspectorSlot={
+                showInspector && inspectorProps && !isNarrow ? (
+                  <InspectorPane {...inspectorProps} />
+                ) : undefined
+              }
             />
-
-            {showInspector && inspectorProps && !isNarrow && <InspectorPane {...inspectorProps} />}
           </div>
         )}
       </main>

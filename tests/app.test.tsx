@@ -481,7 +481,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     ).toBeInTheDocument();
 
     // Switch to isolated HTML iframe (strict sandbox="")
-    fireEvent.click(screen.getByRole('button', { name: '元 HTML 表示へ切替' }));
+    fireEvent.click(screen.getByRole('button', { name: '元 HTML 表示' }));
     const htmlIframe = screen.getByTitle('元 HTML（隔離表示）');
     expect(htmlIframe).toHaveAttribute('sandbox', '');
     expect(htmlIframe).toHaveAttribute('referrerpolicy', 'no-referrer');

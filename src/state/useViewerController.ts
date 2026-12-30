@@ -1349,10 +1349,18 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setNavState('all');
   }, []);
 
+  const docViewModeRef = useRef<DocViewMode>(docViewMode);
+  useEffect(() => {
+    docViewModeRef.current = docViewMode;
+  }, [docViewMode]);
   const setDocViewMode = useCallback((mode: DocViewMode) => {
+    const prev = docViewModeRef.current;
+    if (prev === mode) return;
+    docViewModeRef.current = mode;
     setDocViewModeState(mode);
-    // REQ-DOC-03a: entering Split auto-collapses right inspector (can be re-opened independently)
-    if (mode === 'split') {
+    // REQ-DOC-03a: entering Split auto-collapses right inspector (can be re-opened independently).
+    // Re-selecting the active mode must not collapse it again (it may have been re-opened manually).
+    if (prev !== 'split' && mode === 'split') {
       setInspectorTab(null);
     }
   }, []);

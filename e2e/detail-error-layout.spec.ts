@@ -71,9 +71,11 @@ for (const target of TARGETS) {
               .querySelector('.vw-doc-cluster > section, .vw-doc-cluster > .vw-doc-pane')
               ?.getBoundingClientRect();
             const aside = document
-              .querySelector('.vw-doc-cluster > aside')
+              .querySelector('.vw-doc-workspace > aside')
               ?.getBoundingClientRect();
-            return { cluster, band, docPane, aside };
+            const topbar = document.querySelector('.vw-doc-topbar')?.getBoundingClientRect();
+            const stage = document.querySelector('.vw-doc-stage-wrap')?.getBoundingClientRect();
+            return { cluster, band, docPane, aside, topbar, stage };
           });
           expect(geometry.cluster, 'doc cluster must exist').toBeTruthy();
           expect(geometry.band, 'error band must exist').toBeTruthy();
@@ -105,13 +107,20 @@ for (const target of TARGETS) {
           // ...and sits ABOVE the inspector column rather than displacing the body pane into it.
           expect(geometry.band.bottom).toBeLessThanOrEqual(geometry.aside.top + 2);
 
-          // The inspector keeps its 320px column and stays to the RIGHT of the document pane.
-          expect(Math.round(geometry.aside.width)).toBe(320);
+          // The inspector keeps its 280px column (mm_2.0_ui `--side-w`) nested below the
+          // full-width top bar: it starts at or under the bar's bottom edge and shares
+          // its top edge with the document stage.
+          expect(Math.round(geometry.aside.width)).toBe(280);
+          if (geometry.topbar) {
+            expect(geometry.aside.top).toBeGreaterThanOrEqual(geometry.topbar.bottom - 1);
+            expect(Math.abs(geometry.topbar.right - geometry.aside.right)).toBeLessThanOrEqual(2);
+          }
+          if (geometry.stage) {
+            expect(Math.abs(geometry.stage.top - geometry.aside.top)).toBeLessThanOrEqual(2);
+          }
           if (geometry.docPane) {
             expect(geometry.docPane.x).toBeLessThan(geometry.aside.x);
             expect(geometry.docPane.width).toBeGreaterThan(geometry.aside.width);
-            // Body and inspector share the row below the band.
-            expect(Math.abs(geometry.docPane.top - geometry.aside.top)).toBeLessThanOrEqual(2);
           }
 
           // Operability: the inspector still reacts — switch to the links tab and back.

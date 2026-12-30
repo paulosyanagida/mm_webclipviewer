@@ -324,7 +324,7 @@ for (const target of TARGETS) {
       await expect(page.getByRole('heading', { level: 1 })).toContainText('XSS Security Clip');
 
       // Switch to isolated HTML mode
-      await page.getByRole('button', { name: '元 HTML 表示へ切替' }).click();
+      await page.getByRole('button', { name: '元 HTML 表示' }).click();
       const frame = page.locator('iframe[title="元 HTML（隔離表示）"]');
       await expect(frame).toBeVisible();
       await expect(frame).toHaveAttribute('sandbox', '');
