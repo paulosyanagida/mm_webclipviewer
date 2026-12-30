@@ -48,6 +48,19 @@ export function App({ backend }: AppProps) {
   const gChordTimerRef = useRef<number | null>(null);
   const gChordArmedRef = useRef(false);
 
+  // Drop-handler context: like the keyboard shortcuts, the drag/drop listeners are
+  // bound once and must never read stale dialog state through a stale closure.
+  const dropCtxRef = useRef({
+    purgeDialogItems: state.purgeDialogItems,
+    closeSettingsForImport: () => {},
+  });
+  dropCtxRef.current = {
+    purgeDialogItems: state.purgeDialogItems,
+    closeSettingsForImport: () => {
+      if (state.settingsOpen) actions.setSettingsOpen(false);
+    },
+  };
+
   useEffect(() => {
     const onResize = () => setViewport(getViewportTier());
     window.addEventListener('resize', onResize);
@@ -77,6 +90,11 @@ export function App({ backend }: AppProps) {
       setFileDragOverlay(false);
       const file = e.dataTransfer?.files?.[0];
       if (file) {
+        // Never interrupt the permanent-delete confirmation; otherwise mirror the
+        // SettingsDialog manual-import flow — close settings first so the native
+        // top-layer <dialog> never occludes the import dialog.
+        if (dropCtxRef.current.purgeDialogItems !== null) return;
+        dropCtxRef.current.closeSettingsForImport();
         setDroppedFile(file);
         actions.setImportDialogOpen(true);
       }
@@ -179,6 +197,8 @@ export function App({ backend }: AppProps) {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         clearGChord();
+        if (!ctx.paletteOpen && ctx.purgeDialogItems) return;
+        if (!ctx.paletteOpen && ctx.settingsOpen) ctx.actions.setSettingsOpen(false);
         ctx.actions.setPaletteOpen(!ctx.paletteOpen);
         return;
       }
@@ -213,13 +233,13 @@ export function App({ backend }: AppProps) {
           ctx.actions.cancelPurge();
           return;
         }
+        if (ctx.settingsOpen) {
+          ctx.actions.setSettingsOpen(false);
+          return;
+        }
         if (ctx.importDialogOpen) {
           ctx.actions.setImportDialogOpen(false);
           setDroppedFile(null);
-          return;
-        }
-        if (ctx.settingsOpen) {
-          ctx.actions.setSettingsOpen(false);
           return;
         }
         if (ctx.patchDialogOpen) {

@@ -576,6 +576,68 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     expect(screen.getByRole('complementary', { name: 'インスペクター: メモ' })).toBeInTheDocument();
   });
 
+  it('quote toolbar implements roving tabindex with arrow/Home/End navigation (REQ-KBD-03)', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await screen.findByRole('heading', { level: 1 });
+    const firstMarkBtn = await screen.findByRole('button', { name: /引用を開く: trigram/ });
+    fireEvent.click(firstMarkBtn);
+
+    const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
+    const toolbar = within(insp).getAllByRole('toolbar', { name: '引用操作' })[0] as HTMLElement;
+    const buttons = () => [...toolbar.querySelectorAll('button')] as HTMLButtonElement[];
+
+    // Exactly one tab stop inside the toolbar at all times.
+    const zeroCount = () => buttons().filter((b) => b.tabIndex === 0).length;
+    const minusOneCount = () => buttons().filter((b) => b.tabIndex === -1).length;
+    expect(zeroCount(), 'toolbar enters the Tab order exactly once (roving tabindex)').toBe(1);
+    expect(minusOneCount()).toBe(buttons().length - 1);
+
+    // ArrowRight / ArrowLeft / Home / End move focus within the toolbar.
+    const first = buttons()[0] as HTMLButtonElement;
+    first.focus();
+    fireEvent.keyDown(first, { key: 'ArrowRight' });
+    expect(document.activeElement, 'ArrowRight moves focus to the next button').toBe(buttons()[1]);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'End' });
+    const last = buttons()[buttons().length - 1] as HTMLButtonElement;
+    expect(document.activeElement, 'End moves focus to the last button').toBe(last);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Home' });
+    expect(document.activeElement, 'Home moves focus to the first button').toBe(buttons()[0]);
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowLeft' });
+    expect(document.activeElement, 'ArrowLeft wraps focus from the first button to the last').toBe(
+      last,
+    );
+
+    // Expanding +12 keeps exactly one tab stop and focus on the still-mounted expander.
+    const expand = within(toolbar).getByRole('button', { name: '全12色を表示' });
+    (expand as HTMLButtonElement).focus();
+    fireEvent.click(expand);
+    await waitFor(() => {
+      expect(within(toolbar).getByRole('button', { name: '主要色に戻す' })).toBeInTheDocument();
+    });
+    expect(zeroCount(), 'exactly one tab stop survives palette expansion').toBe(1);
+    const activeAfter = document.activeElement as HTMLElement | null;
+    expect(
+      activeAfter !== null &&
+        toolbar.contains(activeAfter) &&
+        (activeAfter as HTMLButtonElement).tabIndex === 0,
+      'focus stays on a valid toolbar button after expansion',
+    ).toBe(true);
+    // Arrow navigation still covers every visible swatch after expansion.
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Home' });
+    expect(document.activeElement, 'Home after expansion lands on the first swatch').toBe(
+      buttons()[0],
+    );
+
+    // Collapsing back keeps the contract too.
+    fireEvent.click(within(toolbar).getByRole('button', { name: '主要色に戻す' }));
+    await waitFor(() => {
+      expect(within(toolbar).getByRole('button', { name: '全12色を表示' })).toBeInTheDocument();
+    });
+    expect(zeroCount(), 'exactly one tab stop survives palette collapse').toBe(1);
+  });
+
   it('supports 12-color marker updates, restored inline Quote Notes, manual inserter, and Z Undo (ADR-01/02, REQ-KBD-02)', async () => {
     const backend = new MemoryBackend();
     render(<App backend={backend} />);
@@ -587,7 +649,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     fireEvent.click(firstMarkBtn);
 
     const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
-    const cards = insp.querySelectorAll('.vw-qcard');
+    const cards = insp.querySelectorAll('.vw-qblock');
     expect(cards).toHaveLength(2);
     const firstCard = cards[0] as HTMLElement;
 

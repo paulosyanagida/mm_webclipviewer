@@ -1734,23 +1734,20 @@ button {
 .vw-callout {
   margin: 1em 0;
   padding: 10px 14px;
+  border: 0;
   border-radius: var(--radius-medium, 6px);
-  border-left: 3px solid var(--status-info);
   background: var(--state-bg-info);
 }
 
 .vw-callout.is-tip {
-  border-left-color: var(--status-success);
   background: var(--state-bg-success);
 }
 
 .vw-callout.is-warning {
-  border-left-color: var(--status-warning);
   background: var(--state-bg-warning);
 }
 
 .vw-callout.is-caution {
-  border-left-color: var(--status-error);
   background: var(--state-bg-error);
 }
 
@@ -2119,69 +2116,171 @@ button {
   flex-wrap: wrap;
 }
 
-.vw-qcard {
-  padding: 8px 10px;
+/* UI-3B (mm_2.0_ui b1b86733 `.qmd-block`): boxless quote block — transparent background,
+   the blockquote itself carries the 3px marker-color border. */
+.vw-qblock {
+  position: relative;
+}
+
+.vw-qquote-wrap {
+  position: relative;
+}
+
+.vw-qquote {
+  margin: 0;
+  padding: 2px 0 2px 12px;
   border-left: 3px solid var(--marker-yellow);
-  border-radius: 0 var(--radius) var(--radius) 0;
-  background: var(--surface-raised);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
+  background: transparent;
+  font-size: var(--typescale-ui-body-size, 13px);
+  line-height: 1.65;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
 }
 
-.vw-qcard.is-focused {
+.vw-qblock.is-focused .vw-qquote {
   outline: 1px solid var(--border-focus);
+  outline-offset: 2px;
 }
 
-.vw-qcard.c-yellow {
+.vw-qblock.c-yellow .vw-qquote {
   border-left-color: var(--marker-yellow);
 }
-.vw-qcard.c-orange {
+.vw-qblock.c-orange .vw-qquote {
   border-left-color: var(--marker-orange);
 }
-.vw-qcard.c-red {
+.vw-qblock.c-red .vw-qquote {
   border-left-color: var(--marker-red);
 }
-.vw-qcard.c-pink {
+.vw-qblock.c-pink .vw-qquote {
   border-left-color: var(--marker-pink);
 }
-.vw-qcard.c-purple {
+.vw-qblock.c-purple .vw-qquote {
   border-left-color: var(--marker-purple);
 }
-.vw-qcard.c-indigo {
+.vw-qblock.c-indigo .vw-qquote {
   border-left-color: var(--marker-indigo);
 }
-.vw-qcard.c-blue {
+.vw-qblock.c-blue .vw-qquote {
   border-left-color: var(--marker-blue);
 }
-.vw-qcard.c-cyan {
+.vw-qblock.c-cyan .vw-qquote {
   border-left-color: var(--marker-cyan);
 }
-.vw-qcard.c-teal {
+.vw-qblock.c-teal .vw-qquote {
   border-left-color: var(--marker-teal);
 }
-.vw-qcard.c-green {
+.vw-qblock.c-green .vw-qquote {
   border-left-color: var(--marker-green);
 }
-.vw-qcard.c-brown {
+.vw-qblock.c-brown .vw-qquote {
   border-left-color: var(--marker-brown);
 }
-.vw-qcard.c-gray {
+.vw-qblock.c-gray .vw-qquote {
   border-left-color: var(--marker-gray);
 }
 
-.vw-qcard-quote {
-  margin: 0;
-  font-size: var(--typescale-ui-body-size, 13px);
-  line-height: 1.6;
-  color: var(--text-primary);
+/* Hover/focus floating toolbar (`.block-float-bar`): transparent until the block is
+   hovered or focused-within; the ::after bridge keeps it open while the pointer
+   travels from the quote text up into the bar. `.is-expanded` (+12 palette) pins it
+   open and lets it wrap inside the 280px inspector. */
+.vw-block-float-bar {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  right: 0;
+  z-index: var(--layer-popover);
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  max-inline-size: 100%;
+  padding: 2px 4px;
+  border: 1px solid var(--border-control);
+  border-radius: var(--radius-surface);
+  background: var(--surface-floating);
+  box-shadow: var(--elevation-4);
+  white-space: nowrap;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(2px);
+  transition:
+    opacity var(--motion-duration-small) var(--motion-easing-appear),
+    transform var(--motion-duration-small) var(--motion-easing-appear);
+}
+
+.vw-block-float-bar::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 10px;
+}
+
+.vw-qquote-wrap:hover > .vw-block-float-bar,
+.vw-qquote-wrap:focus-within > .vw-block-float-bar,
+.vw-block-float-bar.is-expanded {
+  opacity: 1;
+  pointer-events: auto;
+  transform: translateY(0);
+}
+
+.vw-block-float-bar.is-expanded {
+  flex-wrap: wrap;
+  white-space: normal;
+  justify-content: flex-end;
+}
+
+/* The first quote flips its bar downward (`top` instead of `bottom`) so even the
+   fully expanded +12 palette can never clip at the canvas scrollport top edge. */
+.vw-qblock.is-flip .vw-block-float-bar {
+  bottom: auto;
+  top: calc(100% + 4px);
+  transform: translateY(-2px);
+}
+
+.vw-qblock.is-flip .vw-block-float-bar::after {
+  top: auto;
+  bottom: 100%;
+}
+
+.vw-qblock.is-flip .vw-qquote-wrap:hover > .vw-block-float-bar,
+.vw-qblock.is-flip .vw-qquote-wrap:focus-within > .vw-block-float-bar,
+.vw-qblock.is-flip .vw-block-float-bar.is-expanded {
+  transform: translateY(0);
+}
+
+/* UI-3B: coarse pointers have no hover — the quote toolbar pins open in-flow above the
+   blockquote (never overlapping the text) with 44px touch targets. This block MUST stay
+   after the absolute-positioned base/flip rules above so it wins the cascade. */
+@media (pointer: coarse) {
+  .vw-block-float-bar,
+  .vw-qblock.is-flip .vw-block-float-bar {
+    position: static;
+    margin-bottom: 4px;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+    white-space: normal;
+    flex-wrap: wrap;
+  }
+
+  .vw-block-float-bar::after,
+  .vw-qblock.is-flip .vw-block-float-bar::after {
+    content: none;
+  }
+
+  .vw-block-float-bar .vw-swatch-btn,
+  .vw-block-float-bar .vw-qcard-mini-btn,
+  .vw-block-float-bar .vw-qcard-del {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
 }
 
 .vw-qcard-note-view {
-  width: 100%;
-  padding: 6px 0 0;
+  width: calc(100% - 15px);
+  margin: 2px 0 0 15px;
+  padding: 2px 0;
   border: 0;
-  border-top: 1px solid var(--border-subtle);
   background: transparent;
   color: var(--text-muted);
   font-size: var(--typescale-ui-body-dense-size, 12px);
@@ -2192,14 +2291,6 @@ button {
 
 .vw-qcard-note-view:hover {
   color: var(--text-primary);
-}
-
-.vw-qcard-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
 }
 
 .vw-qcard-colors,
@@ -2295,22 +2386,20 @@ button {
 
 .vw-cm-host .cm-live-callout {
   padding-left: 10px;
-  border-left: 3px solid var(--status-info);
+  border: 0;
+  border-radius: var(--radius-medium);
   background: var(--state-bg-info);
 }
 
 .vw-cm-host .cm-live-callout.is-tip {
-  border-left-color: var(--status-success);
   background: var(--state-bg-success);
 }
 
 .vw-cm-host .cm-live-callout.is-warning {
-  border-left-color: var(--status-warning);
   background: var(--state-bg-warning);
 }
 
 .vw-cm-host .cm-live-callout.is-caution {
-  border-left-color: var(--status-error);
   background: var(--state-bg-error);
 }
 
@@ -2566,7 +2655,7 @@ button {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.vw-child-note-row .vw-patch-scope {
+.vw-child-note-row .vw-portable-note {
   padding: 4px 8px;
   font-size: var(--typescale-ui-body-dense-size, 12px);
   line-height: 1.4;
@@ -3376,25 +3465,41 @@ dialog.vw-alert-dialog::backdrop {
 }
 
 /* REQ-MGMT-03: 5-Category Settings Modal */
+/* UI-3B: native top-layer <dialog> (mm_2.0_ui `.modal-dialog.modal-wide`) —
+   UA padding/border reset, centered by margin:auto, scrim via ::backdrop. */
 .vw-settings-dialog {
-  position: relative;
-  z-index: 1;
-  width: min(640px, calc(100vw - 32px));
-  max-height: calc(100vh - 64px);
+  margin: auto;
+  padding: 0;
+  width: min(860px, calc(100vw - 32px));
+  max-width: calc(100vw - 32px);
+  /* Fixed block size: async save feedback must never grow the dialog — a re-centering
+     dialog shifts every row under a stable click point (ADR-14/15 click stability). */
+  block-size: min(600px, calc(100dvh - 32px));
   border: 1px solid var(--border-control);
   border-radius: var(--radius-overlay, 12px);
   background: var(--surface-elevated);
+  color: var(--text-primary);
   box-shadow: var(--elevation-5);
+  overflow: hidden;
+}
+
+.vw-settings-dialog::backdrop {
+  background: var(--surface-scrim);
+}
+
+.vw-settings-shell {
   display: flex;
   flex-direction: column;
+  height: 100%;
   overflow: hidden;
 }
 
 .vw-settings-layout {
   display: grid;
-  grid-template-columns: 148px minmax(0, 1fr);
-  min-height: 340px;
-  max-height: calc(100vh - 120px);
+  grid-template-columns: 200px minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
 }
 
 .vw-settings-nav {
@@ -3431,33 +3536,26 @@ dialog.vw-alert-dialog::backdrop {
 }
 
 .vw-settings-body {
-  padding: 16px 18px;
+  padding: 8px 18px 16px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
   gap: 14px;
+  min-height: 0;
 }
 
 .vw-settings-sec {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 0;
 }
 
-.vw-settings-row,
+/* Two-column `.setting` grid (mm_2.0_ui): label + description in the left column,
+   controls in the right column spanning both rows. */
 .vw-settings-meta {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.vw-settings-fieldset {
-  border: 0;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 
 .vw-settings-label {
@@ -3480,13 +3578,41 @@ dialog.vw-alert-dialog::backdrop {
   flex-wrap: wrap;
 }
 
+.vw-settings-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 4px 16px;
+  align-items: center;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border-control);
+}
+
+.vw-settings-row:last-child {
+  border-bottom: 0;
+}
+
+.vw-settings-row > .vw-settings-label,
+.vw-settings-row > .vw-settings-desc,
+.vw-settings-row > .vw-settings-meta {
+  grid-column: 1;
+}
+
+.vw-settings-row > .vw-settings-inline {
+  grid-column: 2;
+  grid-row: 1 / 3;
+}
+
+.vw-settings-row > .vw-patch-report {
+  grid-column: 1 / -1;
+}
+
 .vw-settings-inline > .vw-inline-input {
   flex: 1;
   min-width: 160px;
 }
 
 .vw-settings-inline > .vw-text-input-frame {
-  min-width: min(160px, 100%);
+  min-width: min(280px, 100%);
 }
 
 .vw-seg-group {
@@ -3537,6 +3663,51 @@ dialog.vw-alert-dialog::backdrop {
   background: var(--state-bg-info);
   color: var(--status-info);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+/* Narrow (<=720px): the reference drill-in is intentionally NOT used — the category nav
+   folds into a wrapping top strip and the body stays visible with single-column rows,
+   so the editor-command input and its Save button are immediately reachable (ADR-14/15). */
+@media (max-width: 720px) {
+  .vw-settings-dialog {
+    width: calc(100vw - 16px);
+    max-width: calc(100vw - 16px);
+  }
+
+  .vw-settings-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    min-height: 0;
+    min-block-size: 0;
+  }
+
+  .vw-settings-nav {
+    flex-direction: row;
+    flex-wrap: wrap;
+    border-right: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .vw-settings-body {
+    min-height: 0;
+  }
+
+  .vw-settings-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .vw-settings-row > .vw-settings-inline {
+    grid-column: 1;
+    grid-row: auto;
+    justify-content: flex-start;
+  }
+
+  .vw-settings-inline > .vw-text-input-frame {
+    flex: 0 1 auto;
+    width: 220px;
+    max-width: 100%;
+    min-width: 0;
+  }
 }
 
 /* Import Dialog & Global File Drop Overlay */
@@ -3607,19 +3778,21 @@ dialog.vw-alert-dialog::backdrop {
 
 .vw-toast {
   position: fixed;
-  right: 16px;
-  bottom: 16px;
+  left: 50%;
+  right: auto;
+  bottom: 20px;
+  transform: translateX(-50%);
   z-index: var(--layer-toast, 50);
   display: flex;
   align-items: center;
   gap: 8px;
-  max-width: min(520px, calc(100vw - 32px));
-  padding: 10px;
+  max-inline-size: min(520px, calc(100vw - 24px));
+  padding: 8px 12px;
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-overlay, 12px);
-  background: var(--surface-elevated);
+  border-radius: var(--radius-surface);
+  background: var(--surface-floating);
   color: var(--text-primary);
-  box-shadow: var(--elevation-4);
+  box-shadow: var(--elevation-3);
 }
 
 .vw-error-toast {

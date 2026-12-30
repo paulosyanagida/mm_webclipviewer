@@ -365,13 +365,17 @@ for (const target of TARGETS) {
       const quotesAside = page.getByRole('complementary', { name: 'インスペクター: 引用 2' });
       await expect(quotesAside).toBeVisible();
 
-      // Expand 12-color palette on first quote card and switch to orange -> live `<mark>` updates immediately
-      const firstCard = quotesAside.locator('.vw-qcard').first();
+      // Expand 12-color palette on first quote card and switch to orange -> live `<mark>` updates
+      // immediately. UI-3B: the operation bar is hover/focus-gated (`.vw-block-float-bar`), so
+      // hover the block first — the expanded +12 palette then pins the bar open.
+      const firstCard = quotesAside.locator('.vw-qblock').first();
+      await firstCard.hover();
       await firstCard.getByRole('button', { name: '全12色を表示' }).click();
       await firstCard.getByRole('button', { name: '色を橙に変更' }).click();
       await expect(firstMark).toHaveClass(/c-orange/);
 
       // Edit inline quote note (ADR-02)
+      await firstCard.hover();
       await firstCard.getByRole('button', { name: 'メモ編集' }).click();
       const noteInput = firstCard.getByRole('textbox', { name: '引用メモを編集' });
       await noteInput.fill('E2E 更新済み引用メモ');
@@ -379,6 +383,7 @@ for (const target of TARGETS) {
       await expect(firstCard).toContainText('E2E 更新済み引用メモ');
 
       // Delete first quote without confirmation dialog, then press `z` to Undo cleanly
+      await firstCard.hover();
       await firstCard.getByRole('button', { name: '引用を削除' }).click();
       await expect(
         page.getByRole('complementary', { name: 'インスペクター: 引用 1' }),
