@@ -82,6 +82,12 @@ export interface BackendPort {
   applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
   getAppSettings(): Promise<AppSettings>;
   saveAppSettings(settings: AppSettings): Promise<AppSettings>;
+  /**
+   * UI-4: OS-installed font family names (deduplicated + sorted). Optional — only the
+   * Tauri backend implements this over IPC; browser runtimes use user-gated
+   * `queryLocalFonts` in the UI layer instead (transient user activation requirement).
+   */
+  listSystemFonts?(): Promise<readonly string[]>;
   exportBackup(): Promise<BackupResult>;
   clearCache(): Promise<void>;
   /** Non-blocking Two-Phase `index.db` rebuild progress, failure, and retry status (Slice 2D / TD-10). */

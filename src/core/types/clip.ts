@@ -265,12 +265,42 @@ export interface ItemLinksData {
 }
 
 export type ReadingFontSize = 16 | 17 | 18;
-export type ReadingFontFamily = 'sans' | 'serif';
+export type ReadingFontFamily = 'sans' | 'serif' | 'custom';
+
+/** UI-4: cap for the custom reading-font family name (defense in depth, mirrors Rust). */
+export const READING_FONT_CUSTOM_MAX_LENGTH = 128;
+
+/**
+ * Normalizes an untrusted reading-font-family value to the valid tri-state.
+ * Unknown or missing values fall back to 'sans' so a corrupt payload never sticks.
+ */
+export function normalizeReadingFontFamily(value: unknown): ReadingFontFamily {
+  return value === 'serif' || value === 'custom' ? value : 'sans';
+}
+
+/**
+ * Sanitizes the user-supplied custom font family name. The value is injected into a
+ * CSS custom property, so anything that could break the declaration structure —
+ * semicolons, braces, backslashes, quotes — plus control characters (incl. newlines)
+ * is stripped outright; the result is trimmed and length-capped. Kept in sync with
+ * the Rust sanitizer in `webclip-core/src/state.rs`.
+ */
+export function sanitizeReadingFontCustom(raw: string): string {
+  return raw
+    .replace(READING_FONT_CUSTOM_STRIP_PATTERN, '')
+    .trim()
+    .slice(0, READING_FONT_CUSTOM_MAX_LENGTH);
+}
+
+// Control characters (incl. newlines) and CSS structure-breakers stripped from font names.
+// biome-ignore lint/suspicious/noControlCharactersInRegex: intentional — stripping control characters is the entire purpose of this pattern
+const READING_FONT_CUSTOM_STRIP_PATTERN = /[\u0000-\u001f\u007f;{}\\"']/g;
 
 export interface AppSettings {
   readonly theme: ThemeMode;
   readonly readingFontSize: ReadingFontSize;
   readonly readingFontFamily: ReadingFontFamily;
+  readonly readingFontCustom: string;
   readonly externalEditorCommand: string;
   readonly watchDebounceMs: number;
   readonly maxImportSizeMb: number;
@@ -280,6 +310,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   theme: 'Dark',
   readingFontSize: 17,
   readingFontFamily: 'sans',
+  readingFontCustom: '',
   externalEditorCommand: '',
   watchDebounceMs: 300,
   maxImportSizeMb: 100,

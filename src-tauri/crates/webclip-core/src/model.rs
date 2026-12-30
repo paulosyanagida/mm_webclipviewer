@@ -477,10 +477,12 @@ pub struct ItemLinksData {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[serde(default)]
 pub struct AppSettings {
     pub theme: String,
     pub reading_font_size: u32,
     pub reading_font_family: String,
+    pub reading_font_custom: String,
     pub external_editor_command: String,
     pub watch_debounce_ms: u32,
     pub max_import_size_mb: u32,
@@ -492,6 +494,7 @@ impl Default for AppSettings {
             theme: "Dark".into(),
             reading_font_size: 17,
             reading_font_family: "sans".into(),
+            reading_font_custom: String::new(),
             external_editor_command: String::new(),
             watch_debounce_ms: 300,
             max_import_size_mb: 100,

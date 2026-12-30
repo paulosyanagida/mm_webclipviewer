@@ -45,9 +45,11 @@ import {
   type MarkerColor,
   type NavCounts,
   normalizeMarkerColor,
+  normalizeReadingFontFamily,
   type PatchApplyReport,
   type PortableSnapshot,
   type RuntimeCapabilities,
+  sanitizeReadingFontCustom,
   type WebclipPatch,
 } from '../../core/types/clip';
 import {
@@ -83,7 +85,11 @@ function loadStoredSettings(): AppSettings {
         parsed.readingFontSize === 18
           ? parsed.readingFontSize
           : 17,
-      readingFontFamily: parsed.readingFontFamily === 'serif' ? 'serif' : 'sans',
+      readingFontFamily: normalizeReadingFontFamily(parsed.readingFontFamily),
+      readingFontCustom:
+        typeof parsed.readingFontCustom === 'string'
+          ? sanitizeReadingFontCustom(parsed.readingFontCustom)
+          : '',
       externalEditorCommand:
         typeof parsed.externalEditorCommand === 'string' ? parsed.externalEditorCommand : '',
       watchDebounceMs:
@@ -1037,7 +1043,8 @@ export class MemoryBackend implements BackendPort {
         settings.readingFontSize === 18
           ? settings.readingFontSize
           : 17,
-      readingFontFamily: settings.readingFontFamily === 'serif' ? 'serif' : 'sans',
+      readingFontFamily: normalizeReadingFontFamily(settings.readingFontFamily),
+      readingFontCustom: sanitizeReadingFontCustom(settings.readingFontCustom),
       externalEditorCommand: settings.externalEditorCommand.trim(),
       watchDebounceMs: Math.max(100, Math.min(5000, Math.round(settings.watchDebounceMs))),
       maxImportSizeMb: Math.max(1, Math.min(2048, Math.round(settings.maxImportSizeMb))),

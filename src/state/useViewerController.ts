@@ -48,6 +48,7 @@ import {
   type UndoEntry,
   type UndoStackState,
 } from '../core/undo/undoStack';
+import { buildReadingFontCssValue, isReadingFontInstalled } from './readingFont';
 
 export type LeftStage = 2 | 1 | 0;
 
@@ -230,6 +231,14 @@ export interface ViewerState {
   readonly lastBackup: BackupResult | null;
   readonly undoCount: number;
   readonly statusAnnouncement: string;
+  /**
+   * UI-4: OS font families loaded through the controller-owned backend
+   * (`list_system_fonts` IPC on Desktop, `queryLocalFonts` results reported from the
+   * settings dialog in browser runtimes). Single source of truth — both the body
+   * font application below and the settings dialog not-found warning evaluate the
+   * same list, so their verdicts can never diverge.
+   */
+  readonly systemFonts: readonly string[] | null;
 }
 
 export interface ViewerActions {
@@ -243,6 +252,10 @@ export interface ViewerActions {
   readonly toggleTheme: () => void;
   readonly setTheme: (theme: ThemeMode) => void;
   readonly updateSettings: (patch: Partial<AppSettings>) => Promise<boolean>;
+  /** UI-4: reflect a font list obtained outside the IPC path (queryLocalFonts). */
+  readonly setSystemFonts: (fonts: readonly string[]) => void;
+  /** UI-4: load OS font families through the controller-owned backend (Desktop IPC). */
+  readonly loadSystemFonts: () => Promise<readonly string[] | null>;
   readonly setSettingsOpen: (open: boolean) => void;
   readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
@@ -435,6 +448,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
 } {
   const [backend, setBackend] = useState<BackendPort | null>(injectedBackend ?? null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
+  const [systemFonts, setSystemFontsState] = useState<readonly string[] | null>(null);
   const [leftStage, setLeftStage] = useState<LeftStage>(2);
   const [navDrawerOpen, setNavDrawerOpen] = useState(false);
   const [mobilePane, setMobilePane] = useState<'list' | 'doc'>('list');
@@ -585,12 +599,68 @@ export function useViewerController(injectedBackend?: BackendPort): {
     };
   }, [backend]);
 
-  // Apply theme, reading font size (16/17/18px), and font family (sans/serif) to document root
+  // Apply theme, reading font size (16/17/18px), and font family to the document root.
+  // UI-4: a custom family applies only when the name is non-empty AND verifiably
+  // installed on this device — anything else falls back to the default gothic so a
+  // missing or phantom font never degrades body rendering. The custom family reaches
+  // `.vw-doc-article` alone; UI chrome is untouched (ADR-13/14/15).
+  // UI-4: the controller owns the backend, so it — not the dialog — loads the OS font
+  // list. Production renders <App /> without a backend prop; the previous prop-based
+  // wiring therefore never invoked the IPC at all (Devin 5100492980). Loading happens
+  // whenever the custom family is active (startup restore and fresh selection alike),
+  // so the body application below and the dialog warning share one verdict source.
+  const loadSystemFonts = useCallback(async (): Promise<readonly string[] | null> => {
+    if (!backend?.listSystemFonts) return null;
+    try {
+      const fonts = await backend.listSystemFonts();
+      setSystemFontsState(fonts);
+      return fonts;
+    } catch {
+      return null;
+    }
+  }, [backend]);
+
+  useEffect(() => {
+    if (!backend?.listSystemFonts) return;
+    if (settings.readingFontFamily !== 'custom') return;
+    if (systemFonts !== null) return;
+    void loadSystemFonts();
+  }, [backend, settings.readingFontFamily, systemFonts, loadSystemFonts]);
+
+  // Browser runtimes cannot auto-call queryLocalFonts (transient user activation),
+  // so the settings dialog performs it on button press and reports the result here —
+  // the same controller state the IPC path writes to.
+  const setSystemFonts = useCallback((fonts: readonly string[]) => {
+    setSystemFontsState(fonts);
+  }, []);
+
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
     document.documentElement.style.setProperty('--reading-size', `${settings.readingFontSize}px`);
-    document.documentElement.dataset.readingFont = settings.readingFontFamily;
-  }, [settings.readingFontFamily, settings.readingFontSize, settings.theme]);
+    const family = settings.readingFontFamily;
+    if (family === 'custom') {
+      const name = settings.readingFontCustom.trim();
+      if (name && isReadingFontInstalled(name, { systemFonts })) {
+        document.documentElement.dataset.readingFont = 'custom';
+        document.documentElement.style.setProperty(
+          '--reading-font-custom',
+          buildReadingFontCssValue(name),
+        );
+      } else {
+        document.documentElement.dataset.readingFont = 'sans';
+        document.documentElement.style.removeProperty('--reading-font-custom');
+      }
+    } else {
+      document.documentElement.dataset.readingFont = family;
+      document.documentElement.style.removeProperty('--reading-font-custom');
+    }
+  }, [
+    settings.readingFontFamily,
+    settings.readingFontCustom,
+    settings.readingFontSize,
+    settings.theme,
+    systemFonts,
+  ]);
 
   useEffect(() => {
     saveStoredPaneWidths(paneWidths);
@@ -2393,6 +2463,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       toggleTheme,
       setTheme,
       updateSettings,
+      setSystemFonts,
+      loadSystemFonts,
       setSettingsOpen,
       setImportDialogOpen,
       setNav,
@@ -2592,6 +2664,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       updateMarkerColor,
       updateMarkerNote,
       updateSettings,
+      setSystemFonts,
+      loadSystemFonts,
     ],
   );
 
@@ -2656,6 +2730,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       lastBackup,
       undoCount,
       statusAnnouncement,
+      systemFonts,
     },
     actions,
   };

@@ -1,0 +1,105 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DEFAULT_APP_SETTINGS,
+  normalizeReadingFontFamily,
+  sanitizeReadingFontCustom,
+} from '../src/core/types/clip';
+import { buildReadingFontCssValue, isReadingFontInstalled } from '../src/state/readingFont';
+
+describe('sanitizeReadingFontCustom (UI-4 CSS-injection hardening)', () => {
+  it('trims surrounding whitespace', () => {
+    expect(sanitizeReadingFontCustom('  Noto Serif JP  ')).toBe('Noto Serif JP');
+  });
+
+  it('strips CSS-structure-breaking characters', () => {
+    // A hostile payload trying to break out of the font-family declaration.
+    expect(sanitizeReadingFontCustom('evil"; } body { color: red;')).toBe('evil  body  color: red');
+    expect(sanitizeReadingFontCustom('a;b{c}d\\e"f\'g')).toBe('abcdefg');
+  });
+
+  it('strips control characters and newlines', () => {
+    expect(sanitizeReadingFontCustom('line1\nline2\r\nline3\ttab')).toBe('line1line2line3tab');
+    expect(sanitizeReadingFontCustom('ab\u0000c')).toBe('abc');
+  });
+
+  it('caps the length at 128 characters', () => {
+    const long = 'a'.repeat(200);
+    expect(sanitizeReadingFontCustom(long)).toHaveLength(128);
+  });
+
+  it('keeps legitimate font names intact', () => {
+    expect(sanitizeReadingFontCustom('Hiragino Mincho ProN')).toBe('Hiragino Mincho ProN');
+    expect(sanitizeReadingFontCustom('Noto Sans JP')).toBe('Noto Sans JP');
+    expect(sanitizeReadingFontCustom('Yu Gothic UI')).toBe('Yu Gothic UI');
+  });
+});
+
+describe('normalizeReadingFontFamily', () => {
+  it('accepts the three valid families', () => {
+    expect(normalizeReadingFontFamily('sans')).toBe('sans');
+    expect(normalizeReadingFontFamily('serif')).toBe('serif');
+    expect(normalizeReadingFontFamily('custom')).toBe('custom');
+  });
+
+  it('falls back to sans for anything else', () => {
+    expect(normalizeReadingFontFamily('monospace')).toBe('sans');
+    expect(normalizeReadingFontFamily('')).toBe('sans');
+    expect(normalizeReadingFontFamily(undefined)).toBe('sans');
+    expect(normalizeReadingFontFamily(42)).toBe('sans');
+  });
+});
+
+describe('DEFAULT_APP_SETTINGS UI-4 extension', () => {
+  it('includes an empty readingFontCustom by default', () => {
+    expect(DEFAULT_APP_SETTINGS.readingFontCustom).toBe('');
+    expect(DEFAULT_APP_SETTINGS.readingFontFamily).toBe('sans');
+  });
+});
+
+describe('isReadingFontInstalled', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('prefers the loaded system font list with case-insensitive matching', () => {
+    expect(isReadingFontInstalled('noto serif jp', { systemFonts: ['Noto Serif JP'] })).toBe(true);
+    expect(isReadingFontInstalled('Noto Serif JP', { systemFonts: ['noto serif jp'] })).toBe(true);
+    expect(isReadingFontInstalled('Missing', { systemFonts: ['Noto Serif JP'] })).toBe(false);
+  });
+
+  it('trims the candidate before matching', () => {
+    expect(isReadingFontInstalled('  Noto Serif JP  ', { systemFonts: ['Noto Serif JP'] })).toBe(
+      true,
+    );
+  });
+
+  it('returns false for an empty name without any detection context', () => {
+    expect(isReadingFontInstalled('')).toBe(false);
+    expect(isReadingFontInstalled('   ')).toBe(false);
+  });
+
+  it('honors a mocked document.fonts.check negative even without a list', () => {
+    const check = vi.fn().mockReturnValue(false);
+    vi.stubGlobal('document', { ...document, fonts: { check } });
+    expect(isReadingFontInstalled('SomeFont')).toBe(false);
+  });
+
+  it('falls back to document.fonts.check in canvas-less environments (jsdom)', () => {
+    // jsdom has no canvas 2D context — the helper must defer to document.fonts.check.
+    const check = vi.fn().mockReturnValue(true);
+    vi.stubGlobal('document', { ...document, fonts: { check } });
+    expect(isReadingFontInstalled('SomeFont')).toBe(true);
+    expect(check).toHaveBeenCalled();
+  });
+
+  it('returns false when nothing can determine availability', () => {
+    vi.stubGlobal('document', { ...document, fonts: undefined });
+    expect(isReadingFontInstalled('SomeFont')).toBe(false);
+  });
+});
+
+describe('buildReadingFontCssValue', () => {
+  it('quotes the family name for safe custom-property use', () => {
+    expect(buildReadingFontCssValue('Noto Serif JP')).toBe('"Noto Serif JP"');
+  });
+});

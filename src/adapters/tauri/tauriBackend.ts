@@ -230,6 +230,10 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.saveAppSettings(settings));
   }
 
+  async listSystemFonts(): Promise<readonly string[]> {
+    return this.callIpc(() => this.ipc.listSystemFonts());
+  }
+
   async exportBackup(): Promise<BackupResult> {
     return this.callIpc(() => this.ipc.exportBackup());
   }

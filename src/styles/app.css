@@ -723,6 +723,12 @@ button {
     width: 44px;
     height: 44px;
   }
+
+  /* Settings segment controls (テーマ / 読書文字サイズ / 本文書体 incl. UI-4 PC のフォント…). */
+  .vw-seg-group .vw-seg-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
 }
 
 .vw-view-seg button:not([aria-pressed="true"]):not(:disabled):hover {
@@ -1395,6 +1401,14 @@ button {
 
 [data-reading-font="serif"] .vw-doc-article {
   font-family: var(--font-serif);
+}
+
+/* UI-4: the verified custom family applies to the reading body only — never to UI
+   chrome (ADR-13/14/15). `--reading-font-custom` is set by the controller solely when
+   the font is confirmed installed; otherwise the whole declaration falls back to
+   var(--font-ui). Inner code/pre keep their own var(--font-mono) rules. */
+[data-reading-font="custom"] .vw-doc-article {
+  font-family: var(--reading-font-custom, var(--font-ui)), var(--font-ui);
 }
 
 .vw-doc-article h1 {
@@ -3564,6 +3578,13 @@ dialog.vw-alert-dialog::backdrop {
   color: var(--text-primary);
 }
 
+.vw-settings-font-warning {
+  margin: 4px 0 0;
+  font-size: var(--typescale-ui-caption-size, 12px);
+  color: var(--status-warning);
+  grid-column: 2;
+}
+
 .vw-settings-desc {
   margin: 0;
   font-size: var(--typescale-ui-caption-size, 12px);
@@ -3700,6 +3721,10 @@ dialog.vw-alert-dialog::backdrop {
     grid-column: 1;
     grid-row: auto;
     justify-content: flex-start;
+  }
+
+  .vw-settings-font-warning {
+    grid-column: 1;
   }
 
   .vw-settings-inline > .vw-text-input-frame {

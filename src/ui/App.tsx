@@ -205,6 +205,8 @@ export function App({ backend }: AppProps) {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         clearGChord();
+        // Never interrupt the permanent-delete confirmation (UI-4 review follow-up).
+        if (!ctx.settingsOpen && ctx.purgeDialogItems) return;
         ctx.actions.setSettingsOpen(!ctx.settingsOpen);
         return;
       }
@@ -228,6 +230,10 @@ export function App({ backend }: AppProps) {
         }
       }
       if (e.key === 'Escape') {
+        // IME conversion-in-progress: Escape belongs to the IME (it cancels the
+        // conversion), never to dialog dismissal or selection clearing. keyCode 229
+        // covers browsers that report the composing state only through it.
+        if (e.isComposing || e.keyCode === 229) return;
         clearGChord();
         if (ctx.purgeDialogItems) {
           ctx.actions.cancelPurge();
@@ -799,6 +805,8 @@ export function App({ backend }: AppProps) {
         indexRebuildStatus={state.indexRebuildStatus}
         onClose={() => actions.setSettingsOpen(false)}
         onUpdateSettings={actions.updateSettings}
+        systemFonts={state.systemFonts}
+        onSystemFontsLoaded={actions.setSystemFonts}
         onExportBackup={actions.exportBackup}
         onClearCache={actions.clearCache}
         onStartIndexRebuild={actions.startIndexRebuild}

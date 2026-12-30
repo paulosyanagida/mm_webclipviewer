@@ -548,6 +548,31 @@ pub fn resolve_note_conflict(
         .map_err(|e| e.to_string())
 }
 
+/// UI-4: scans the OS font database and returns family names deduplicated, sorted
+/// case-insensitively, with macOS dot-prefixed internal system fonts filtered out.
+/// Pure-Rust (`fontdb`) so it builds and runs identically on Ubuntu and macOS CI.
+pub fn collect_system_font_families() -> Vec<String> {
+    let mut db = fontdb::Database::new();
+    db.load_system_fonts();
+    let mut families: Vec<String> = db
+        .faces()
+        .filter_map(|face| face.families.first().map(|(name, _)| name.clone()))
+        .filter(|name| !name.is_empty() && !name.starts_with('.'))
+        .collect();
+    families.sort_by_key(|a| a.to_lowercase());
+    families.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
+    families
+}
+
+/// UI-4: `list_system_fonts` IPC — the scan can touch hundreds of font files, so it
+/// runs off the UI thread via `spawn_blocking`.
+#[tauri::command]
+pub async fn list_system_fonts() -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(collect_system_font_families)
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub fn get_app_settings(state: State<'_, WorkspaceState>) -> Result<AppSettings, String> {
     let ws = state.workspace.lock().map_err(|e| e.to_string())?;
@@ -691,9 +716,9 @@ mod tests {
 
     use super::{
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
-        discard_ingest_asset, find_item_positions_in_query, get_index_rebuild_status,
-        get_items_by_ids, ingest_clip, query_item_ids, query_items_page, search_link_candidates,
-        start_index_rebuild,
+        collect_system_font_families, discard_ingest_asset, find_item_positions_in_query,
+        get_index_rebuild_status, get_items_by_ids, ingest_clip, query_item_ids, query_items_page,
+        search_link_candidates, start_index_rebuild,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -1119,5 +1144,34 @@ mod tests {
         drop(webview);
         drop(app);
         let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn list_system_fonts_returns_deduped_sorted_noiseless_families() {
+        let families = collect_system_font_families();
+
+        // Non-empty on the Ubuntu / macOS CI runners (both ship system fonts).
+        assert!(
+            !families.is_empty(),
+            "system font scan must find at least one family on CI runners"
+        );
+
+        // Sorted case-insensitively, no duplicates, no empty or dot-prefixed noise.
+        let lowered: Vec<String> = families.iter().map(|f| f.to_lowercase()).collect();
+        let mut sorted = lowered.clone();
+        sorted.sort();
+        assert_eq!(
+            lowered, sorted,
+            "families must be sorted case-insensitively"
+        );
+        let mut dedup = lowered.clone();
+        dedup.dedup();
+        assert_eq!(lowered, dedup, "families must not contain duplicates");
+        for name in &families {
+            assert!(!name.is_empty(), "family names must not be empty");
+            assert!(
+                !name.starts_with('.'),
+                "dot-prefixed system fonts are filtered: {name}"
+            );
+        }
     }
 }
