@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef } from 'react';
 import type { ClipItem } from '../core/types/clip';
+import { PortableNote } from './PortableNote';
 
 export interface PermanentDeleteDialogProps {
   readonly items: readonly ClipItem[] | null;
+  readonly isPortable?: boolean;
   readonly onCancel: () => void;
   readonly onConfirm: () => void;
 }
@@ -33,7 +35,12 @@ function formatBytes(bytes: number): string {
  * - Lists target items, total size, and explicit Raindrop permanent deletion warning.
  * - Places initial focus on the safe "キャンセル" button.
  */
-export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentDeleteDialogProps) {
+export function PermanentDeleteDialog({
+  items,
+  isPortable = false,
+  onCancel,
+  onConfirm,
+}: PermanentDeleteDialogProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -87,6 +94,12 @@ export function PermanentDeleteDialog({ items, onCancel, onConfirm }: PermanentD
           履歴も消去されます）。ローカルの実ファイル・引用・メモが完全に消去され、
           <strong>Raindrop 連携済み項目は Raindrop 側からも完全削除されます。</strong>
         </p>
+
+        {isPortable && (
+          <PortableNote label="Portable mode の完全削除について">
+            Portable mode の完全削除はセッション限定で、差分パッチには含まれません。
+          </PortableNote>
+        )}
 
         <div className="vw-alert-summary">
           <span>対象: {items.length} 件</span>

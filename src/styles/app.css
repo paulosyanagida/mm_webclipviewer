@@ -98,30 +98,6 @@ button {
   border-bottom: 1px solid var(--border-subtle);
 }
 
-.vw-app.has-portable-banner {
-  grid-template-rows: var(--title-h) auto minmax(0, 1fr);
-}
-
-.vw-portable-banner {
-  display: block;
-  min-height: 28px;
-  padding: 4px 10px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--surface-sunken);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.35;
-}
-
-.vw-portable-banner strong {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-.vw-portable-banner span {
-  min-width: 0;
-}
-
 .vw-spacer {
   flex: 1;
   min-width: 0;
@@ -184,18 +160,19 @@ button {
 
 /* Unified Workspace Grid with PaneResizers */
 .vw-main {
+  position: relative;
   display: grid;
   min-height: 0;
   min-width: 0;
 }
 
 .vw-main.stage-2 {
-  grid-template-columns: var(--nav-w) 4px var(--list-w) 4px minmax(0, 1fr);
+  grid-template-columns: var(--nav-w) var(--list-w) minmax(0, 1fr);
 }
 
 .vw-main.stage-1,
 .vw-main.is-medium {
-  grid-template-columns: var(--list-w) 4px minmax(0, 1fr);
+  grid-template-columns: var(--list-w) minmax(0, 1fr);
 }
 
 .vw-main.stage-0,
@@ -204,28 +181,45 @@ button {
 }
 
 .vw-resizer {
-  position: relative;
-  width: 4px;
-  height: 100%;
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 8px;
+  height: auto;
   margin: 0;
   border: 0;
+  transform: translateX(-4px);
   cursor: col-resize;
   background: transparent;
   touch-action: none;
+  z-index: var(--layer-raised);
 }
 
 .vw-resizer::before {
   content: "";
   position: absolute;
-  inset: 0 1px 0 2px;
-  background: var(--border-subtle);
+  inset: 0 3px;
+  background: transparent;
   transition: background var(--motion-duration-small, 120ms) ease-out;
 }
 
 .vw-resizer:hover::before,
-.vw-resizer:focus-visible::before {
-  inset: 0 1px;
+.vw-resizer:focus-visible::before,
+.vw-resizer.is-dragging::before {
   background: var(--border-focus);
+}
+
+.vw-main.stage-2 .vw-resizer.is-edge-nav {
+  left: var(--nav-w);
+}
+
+.vw-main.stage-2 .vw-resizer.is-edge-list {
+  left: calc(var(--nav-w) + var(--list-w));
+}
+
+.vw-main.stage-1 .vw-resizer.is-edge-list,
+.vw-main.is-medium .vw-resizer.is-edge-list {
+  left: var(--list-w);
 }
 
 .vw-pane {
@@ -244,6 +238,10 @@ button {
 /* Left Nav (28px --size-row-nav, 0.5px indent guides, footer-pinned Trash) */
 .vw-nav {
   background: var(--surface-raised);
+}
+
+.vw-nav:not(.is-drawer) {
+  border-right: 1px solid var(--border-subtle);
 }
 
 .vw-nav.is-drawer {
@@ -460,6 +458,10 @@ button {
 /* List Pane */
 .vw-list-pane {
   background: var(--surface-base);
+}
+
+.vw-list-pane:not(:last-child) {
+  border-right: 1px solid var(--border-subtle);
 }
 
 .vw-list-tools {
@@ -705,6 +707,16 @@ button {
 }
 
 @media (pointer: coarse) {
+  .vw-portable-chip {
+    position: relative;
+  }
+
+  .vw-portable-chip::after {
+    content: "";
+    position: absolute;
+    inset: -11px -6px;
+  }
+
   .vw-view-seg button {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -727,6 +739,64 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+.vw-portable-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  padding: 0 8px;
+  margin-inline-start: 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-full);
+  background: var(--surface-field);
+  color: var(--text-secondary);
+  cursor: pointer;
+  flex: none;
+}
+
+.vw-portable-chip:hover {
+  background: var(--state-hover-on-field);
+}
+
+.vw-portable-chip[aria-expanded="true"] {
+  background: var(--state-selected);
+  color: var(--text-selected);
+}
+
+.vw-portable-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: var(--layer-popover);
+  width: 300px;
+  max-width: calc(100vw - 16px);
+  padding: 10px 12px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  border: 1px solid var(--border-control);
+  box-shadow: var(--elevation-4);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.vw-portable-pop p {
+  margin: 0;
+}
+
+.vw-portable-note {
+  padding: 6px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium, 6px);
+  background: var(--surface-base);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.5;
 }
 
 .vw-menu-anchor {
@@ -2486,6 +2556,20 @@ button {
   background: var(--surface-field);
   color: var(--text-primary);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+/* ADR-12: pre-operation reorder warning row inside an expanded bundle (Portable mode only).
+   Shares the child rows' 44px indent and bottom hairline; compact so it does not disturb
+   the 56px child-row measurement grid. */
+.vw-child-note-row {
+  padding: 4px 8px 4px 44px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.vw-child-note-row .vw-patch-scope {
+  padding: 4px 8px;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.4;
 }
 
 /* REQ-LIST-04: Bundle child row — pure 44px left indent, zero thumbnail, zero left guide line */

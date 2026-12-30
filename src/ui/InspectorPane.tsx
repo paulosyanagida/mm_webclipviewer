@@ -36,6 +36,7 @@ import {
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { NoteEditor } from './NoteEditor';
+import { PortableNote } from './PortableNote';
 
 const PRIMARY_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
 
@@ -313,6 +314,8 @@ export function InspectorPane({
   const [draftQuote, setDraftQuote] = useState('');
   const [draftColor, setDraftColor] = useState<MarkerColor>('yellow');
   const [draftShowAllColors, setDraftShowAllColors] = useState(false);
+
+  const isPortable = capabilities?.runtime === 'singlehtml-memory';
 
   // Info tab inline editing state (REQ-INSP-01)
   const [tagPickerOpen, setTagPickerOpen] = useState(() => tab === 'info' && focusTagInputSeq > 0);
@@ -1032,25 +1035,32 @@ export function InspectorPane({
               </dt>
               <dd className="vw-info-url">
                 {editingUrl ? (
-                  <input
-                    ref={urlInputRef}
-                    type="url"
-                    className="vw-inline-input"
-                    aria-label="URL を編集"
-                    value={urlDraft}
-                    onChange={(e) => setUrlDraft(e.target.value)}
-                    onBlur={() => void commitUrl()}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        void commitUrl();
-                      } else if (e.key === 'Escape') {
-                        e.preventDefault();
-                        setUrlDraft(item.url);
-                        setEditingUrl(false);
-                      }
-                    }}
-                  />
+                  <>
+                    <input
+                      ref={urlInputRef}
+                      type="url"
+                      className="vw-inline-input"
+                      aria-label="URL を編集"
+                      value={urlDraft}
+                      onChange={(e) => setUrlDraft(e.target.value)}
+                      onBlur={() => void commitUrl()}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void commitUrl();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setUrlDraft(item.url);
+                          setEditingUrl(false);
+                        }
+                      }}
+                    />
+                    {isPortable && (
+                      <PortableNote label="Portable mode の URL 変更について">
+                        Portable mode の URL 変更はセッション限定で、差分パッチには含まれません。
+                      </PortableNote>
+                    )}
+                  </>
                 ) : (
                   <div className="vw-info-url-row">
                     {/^https?:\/\//i.test(item.url) ? (
@@ -1140,6 +1150,11 @@ export function InspectorPane({
       {/* Links & Backlinks Tab (REQ-INSP-05): always show 0 counts, zero `なし` placeholders */}
       {tab === 'links' && (
         <div className="vw-scroll vw-insp-info">
+          {isPortable && (
+            <PortableNote label="Portable mode のリンク変更について">
+              Portable mode のリンク変更はセッション限定で、差分パッチには含まれません。
+            </PortableNote>
+          )}
           <section className="vw-links-sec" aria-label="リンク">
             <div className="vw-links-head-row">
               <span className="vw-links-head">リンク {links.outgoing.length}</span>

@@ -473,12 +473,13 @@ export function App({ backend }: AppProps) {
 
   return (
     <div
-      className={`vw-app${state.capabilities?.runtime === 'singlehtml-memory' ? ' has-portable-banner' : ''}`}
+      className="vw-app"
       style={gridStyle}
       data-runtime={state.capabilities?.runtime ?? 'booting'}
       data-viewport={viewport}
     >
       <TitleBar
+        isPortable={state.capabilities?.runtime === 'singlehtml-memory'}
         leftStage={state.leftStage}
         navDrawerOpen={state.navDrawerOpen}
         isCompactViewport={!isWide}
@@ -490,15 +491,6 @@ export function App({ backend }: AppProps) {
         onOpenSettings={handleOpenSettings}
       />
 
-      {state.capabilities?.runtime === 'singlehtml-memory' && (
-        <div className="vw-portable-banner" role="note" aria-label="Portable mode の保存範囲">
-          <strong>Portable mode:</strong>{' '}
-          <span>
-            閲覧と仮注記用です。新規取り込み・URL/本文編集・構造変更はセッション限定の下書きです。差分パッチに含まれるのは既存アイテムへの注記と状態変更だけです。
-          </span>
-        </div>
-      )}
-
       <main className={mainClassName}>
         {showDockedNav && (
           <>
@@ -509,6 +501,7 @@ export function App({ backend }: AppProps) {
               navCounts={state.navCounts}
               onSelectNav={actions.setNav}
               onCreateCollection={handleCreateCollection}
+              isPortable={state.capabilities?.runtime === 'singlehtml-memory'}
             />
             <PaneResizer
               label="左ナビの幅を調整"
@@ -517,6 +510,7 @@ export function App({ backend }: AppProps) {
               max={PANE_BOUNDS.nav.max}
               onChange={(w) => actions.setPaneWidth('nav', w)}
               onReset={actions.resetPaneWidths}
+              edge="nav"
             />
           </>
         )}
@@ -599,6 +593,7 @@ export function App({ backend }: AppProps) {
                 max={PANE_BOUNDS.list.max}
                 onChange={(w) => actions.setPaneWidth('list', w)}
                 onReset={actions.resetPaneWidths}
+                edge="list"
               />
             )}
           </>
@@ -691,6 +686,7 @@ export function App({ backend }: AppProps) {
             navCounts={state.navCounts}
             onSelectNav={actions.setNav}
             onCreateCollection={handleCreateCollection}
+            isPortable={state.capabilities?.runtime === 'singlehtml-memory'}
             isDrawer
           />
         </div>
@@ -811,6 +807,7 @@ export function App({ backend }: AppProps) {
 
       <PermanentDeleteDialog
         items={state.purgeDialogItems}
+        isPortable={state.capabilities?.runtime === 'singlehtml-memory'}
         onCancel={actions.cancelPurge}
         onConfirm={() => void actions.confirmPurgeItems()}
       />
