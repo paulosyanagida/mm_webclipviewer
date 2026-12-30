@@ -38,6 +38,73 @@ describe('SettingsDialog persistence failure surfacing (REQ-NFR-02)', () => {
     expect(screen.queryByText(/バックアップを作成しました/)).toBeNull();
   });
 
+  // UI-3B: native top-layer <dialog> contract — the element is a real <dialog> with the
+  // open attribute, Escape (cancel) and backdrop clicks close through onClose, and inner
+  // clicks never leak into a close.
+  it('renders as a native <dialog> with open attribute and closes via the close button', () => {
+    const onClose = vi.fn();
+    const { container } = render(
+      <SettingsDialog
+        open
+        settings={DEFAULT_APP_SETTINGS}
+        capabilities={null}
+        lastBackup={null}
+        onClose={onClose}
+        onUpdateSettings={async () => true}
+        onExportBackup={async () => null}
+        onClearCache={async () => {}}
+        onOpenImportDialog={() => {}}
+      />,
+    );
+
+    const dlg = container.querySelector('dialog.vw-settings-dialog');
+    expect(dlg).not.toBeNull();
+    expect(dlg?.tagName.toLowerCase()).toBe('dialog');
+    expect(dlg?.hasAttribute('open')).toBe(true);
+    expect(dlg?.getAttribute('aria-labelledby')).toBe('vw-settings-title');
+    // No legacy scrim wrapper remains inside the settings dialog tree.
+    expect(container.querySelector('.vw-scrim')).toBeNull();
+    expect(container.querySelector('.vw-scrim-backdrop')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: '設定を閉じる' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes on the native cancel event (Escape) and on backdrop clicks, but not on inner clicks', () => {
+    const onClose = vi.fn();
+    const { container } = render(
+      <SettingsDialog
+        open
+        settings={DEFAULT_APP_SETTINGS}
+        capabilities={null}
+        lastBackup={null}
+        onClose={onClose}
+        onUpdateSettings={async () => true}
+        onExportBackup={async () => null}
+        onClearCache={async () => {}}
+        onOpenImportDialog={() => {}}
+      />,
+    );
+
+    const dlg = container.querySelector('dialog.vw-settings-dialog') as HTMLElement;
+    expect(dlg).not.toBeNull();
+
+    // cancel event (what Escape fires on a modal dialog) -> onClose, default prevented
+    const cancelEvent = new Event('cancel', { cancelable: true });
+    dlg.dispatchEvent(cancelEvent);
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(cancelEvent.defaultPrevented).toBe(true);
+
+    // Inner click (target is a child, not the dialog itself) -> no close
+    const inner = dlg.querySelector('.vw-settings-shell') as HTMLElement;
+    fireEvent.click(inner);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Backdrop click — the browser retargets backdrop hits to the <dialog> element itself
+    fireEvent.click(dlg);
+    expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
   it('does not report success when settings persistence fails (REQ-NFR-02)', async () => {
     const onUpdateSettings = vi.fn().mockRejectedValue(new Error('settings write failed'));
     render(

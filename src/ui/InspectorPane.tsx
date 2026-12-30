@@ -124,6 +124,7 @@ export interface InspectorPaneProps {
 interface QuoteCardProps {
   readonly marker: Marker;
   readonly isFocused: boolean;
+  readonly flipBar: boolean;
   readonly onChangeColor: (color: MarkerColor) => void;
   readonly onSaveQuoteNote: (note: string) => Promise<boolean> | boolean;
   readonly onDelete: () => void;
@@ -132,6 +133,7 @@ interface QuoteCardProps {
 function QuoteCard({
   marker,
   isFocused,
+  flipBar,
   onChangeColor,
   onSaveQuoteNote,
   onDelete,
@@ -169,95 +171,104 @@ function QuoteCard({
       });
   };
 
+  // UI-3B (mm_2.0_ui b1b86733 `.qmd-block`): boxless quote — the blockquote itself carries
+  // the 3px marker-color border over a transparent background, and the operation bar floats
+  // above the block on hover/focus instead of consuming permanent in-flow space.
   return (
     <div
       ref={cardRef}
-      className={`vw-qcard c-${marker.color}${isFocused ? ' is-focused' : ''}`}
+      className={`vw-qblock c-${marker.color}${isFocused ? ' is-focused' : ''}${flipBar ? ' is-flip' : ''}`}
       data-marker-id={marker.id}
     >
-      <blockquote className="vw-qcard-quote">{marker.quote}</blockquote>
-
-      {/* Restored inline Quote Note UI (ADR-02): silent when empty, understated when populated */}
-      {editingNote ? (
-        <div className="vw-qcard-note-edit">
-          <textarea
-            className="vw-qcard-note-input"
-            aria-label="引用メモを編集"
-            rows={2}
-            value={draftNote}
-            onChange={(e) => setDraftNote(e.target.value)}
-            onBlur={commitNote}
-            onKeyDown={(e) => {
-              if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                e.preventDefault();
-                commitNote();
-              } else if (e.key === 'Escape') {
-                e.preventDefault();
-                setDraftNote(marker.note ?? '');
-                setEditingNote(false);
-              }
-            }}
-          />
-        </div>
-      ) : (
-        marker.note && (
-          <button
-            type="button"
-            className="vw-qcard-note-view"
-            aria-label="引用メモを編集"
-            onClick={() => setEditingNote(true)}
-          >
-            {marker.note}
-          </button>
-        )
-      )}
-
-      <div className="vw-qcard-bar">
-        <fieldset className="vw-qcard-colors" aria-label="マーカー色を変更">
-          {visibleColors.map((c) => (
-            <button
-              key={c}
-              type="button"
-              className={`vw-swatch-btn${marker.color === c ? ' is-active' : ''}`}
-              aria-pressed={marker.color === c}
-              aria-label={`色を${COLOR_LABELS[c]}に変更`}
-              title={COLOR_LABELS[c]}
-              onClick={() => onChangeColor(c)}
-            >
-              <span className={`vw-swatch sw-${c}`} aria-hidden="true" />
-            </button>
-          ))}
-          <button
-            type="button"
-            className="vw-qcard-mini-btn"
-            aria-label={showAllColors ? '主要色に戻す' : '全12色を表示'}
-            title={showAllColors ? '主要色に戻す' : '全12色を表示'}
-            onClick={() => setShowAllColors((v) => !v)}
-          >
-            <span className="vw-control-label">{showAllColors ? '−' : '+12'}</span>
-          </button>
-        </fieldset>
-
-        <div className="vw-qcard-actions">
-          {!editingNote && (
+      <div className="vw-qquote-wrap">
+        <div
+          className={`vw-block-float-bar${showAllColors ? ' is-expanded' : ''}`}
+          role="toolbar"
+          aria-label="引用操作"
+        >
+          <fieldset className="vw-qcard-colors" aria-label="マーカー色を変更">
+            {visibleColors.map((c) => (
+              <button
+                key={c}
+                type="button"
+                className={`vw-swatch-btn${marker.color === c ? ' is-active' : ''}`}
+                aria-pressed={marker.color === c}
+                aria-label={`色を${COLOR_LABELS[c]}に変更`}
+                title={COLOR_LABELS[c]}
+                onClick={() => onChangeColor(c)}
+              >
+                <span className={`vw-swatch sw-${c}`} aria-hidden="true" />
+              </button>
+            ))}
             <button
               type="button"
               className="vw-qcard-mini-btn"
+              aria-label={showAllColors ? '主要色に戻す' : '全12色を表示'}
+              title={showAllColors ? '主要色に戻す' : '全12色を表示'}
+              onClick={() => setShowAllColors((v) => !v)}
+            >
+              <span className="vw-control-label">{showAllColors ? '−' : '+12'}</span>
+            </button>
+          </fieldset>
+
+          <div className="vw-qcard-actions">
+            {!editingNote && (
+              <button
+                type="button"
+                className="vw-qcard-mini-btn"
+                onClick={() => setEditingNote(true)}
+              >
+                <span className="vw-control-label">{marker.note ? 'メモ編集' : 'メモを追加'}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="vw-qcard-del"
+              aria-label="引用を削除"
+              title="引用を削除（Z で元に戻す）"
+              onClick={onDelete}
+            >
+              <CloseIcon size={11} />
+            </button>
+          </div>
+        </div>
+
+        <blockquote className="vw-qquote">{marker.quote}</blockquote>
+
+        {/* Restored inline Quote Note UI (ADR-02): silent when empty, understated when populated */}
+        {editingNote ? (
+          <div className="vw-qcard-note-edit">
+            <textarea
+              className="vw-qcard-note-input"
+              aria-label="引用メモを編集"
+              rows={2}
+              value={draftNote}
+              onChange={(e) => setDraftNote(e.target.value)}
+              onBlur={commitNote}
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                  e.preventDefault();
+                  commitNote();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setDraftNote(marker.note ?? '');
+                  setEditingNote(false);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          marker.note && (
+            <button
+              type="button"
+              className="vw-qcard-note-view"
+              aria-label="引用メモを編集"
               onClick={() => setEditingNote(true)}
             >
-              <span className="vw-control-label">{marker.note ? 'メモ編集' : 'メモを追加'}</span>
+              {marker.note}
             </button>
-          )}
-          <button
-            type="button"
-            className="vw-qcard-del"
-            aria-label="引用を削除"
-            title="引用を削除（Z で元に戻す）"
-            onClick={onDelete}
-          >
-            <CloseIcon size={11} />
-          </button>
-        </div>
+          )
+        )}
       </div>
     </div>
   );
@@ -863,13 +874,14 @@ export function InspectorPane({
 
       {/* Quotes Tab */}
       {tab === 'quotes' && (
-        <div className="vw-scroll vw-insp-canvas">
+        <div className="vw-scroll vw-insp-canvas vw-insp-canvas-quotes">
           {renderManualInserter(0)}
           {markers.map((marker, idx) => (
             <Fragment key={marker.id}>
               <QuoteCard
                 marker={marker}
                 isFocused={focusedMarkerId === marker.id}
+                flipBar={idx === 0}
                 onChangeColor={(color) => void onUpdateMarkerColor(item.id, marker.id, color)}
                 onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
                 onDelete={() => void onDeleteMarker(item.id, marker.id)}

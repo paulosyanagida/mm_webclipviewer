@@ -587,7 +587,7 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     fireEvent.click(firstMarkBtn);
 
     const insp = screen.getByRole('complementary', { name: 'インスペクター: 引用 2' });
-    const cards = insp.querySelectorAll('.vw-qcard');
+    const cards = insp.querySelectorAll('.vw-qblock');
     expect(cards).toHaveLength(2);
     const firstCard = cards[0] as HTMLElement;
 

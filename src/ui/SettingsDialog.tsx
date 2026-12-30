@@ -70,8 +70,43 @@ export function SettingsDialog({
   const [busyAction, setBusyAction] = useState<'backup' | 'cache' | 'rebuild' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const editorCompositionRef = useRef(false);
   const editorInputVersionRef = useRef(0);
+
+  // Latest-callback ref so the native listeners below never capture a stale onClose.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  // UI-3B: native top-layer <dialog> — same safety pattern as PermanentDeleteDialog:
+  // showModal() where available, plain `open` attribute as the jsdom fallback.
+  // Backdrop dismissal is an imperative hit-test (clicks on the backdrop target the
+  // <dialog> element itself; inner clicks bubble from their real targets), so it is
+  // a native listener rather than a JSX onClick control. Keyboard users close via
+  // the native cancel event (Escape) handled in JSX below.
+  useEffect(() => {
+    // `open` is a genuine dependency: the component returns null while closed, so the
+    // first mount has no element at all — the effect must re-run when it appears.
+    if (!open) return;
+    const el = dialogRef.current;
+    if (!el) return;
+    if (typeof el.showModal === 'function') {
+      if (!el.open) el.showModal();
+    } else {
+      el.setAttribute('open', '');
+    }
+    const onBackdropClick = (e: MouseEvent) => {
+      if (e.target === el) onCloseRef.current();
+    };
+    el.addEventListener('click', onBackdropClick);
+    return () => {
+      el.removeEventListener('click', onBackdropClick);
+      if (el.open) {
+        if (typeof el.close === 'function') el.close();
+        else el.removeAttribute('open');
+      }
+    };
+  }, [open]);
 
   useEffect(() => {
     setEditorCmd(settings.externalEditorCommand);
@@ -86,13 +121,6 @@ export function SettingsDialog({
   }, [open]);
 
   if (!open) return null;
-
-  const onDialogKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      e.preventDefault();
-      onClose();
-    }
-  };
 
   const finishSettingsSave = async (save: () => Promise<boolean>, successMessage: string) => {
     try {
@@ -236,23 +264,22 @@ export function SettingsDialog({
         : 'Single-HTML（スタンドアロン・スナップショット）';
 
   return (
-    <div className="vw-scrim">
-      <button
-        type="button"
-        className="vw-scrim-backdrop"
-        aria-label="設定を閉じる"
-        tabIndex={-1}
-        onClick={onClose}
-      />
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="設定"
-        className="vw-settings-dialog"
-        onKeyDown={onDialogKeyDown}
-      >
+    <dialog
+      ref={dialogRef}
+      className="vw-settings-dialog"
+      aria-labelledby="vw-settings-title"
+      onCancel={(e) => {
+        // The app-level Escape ordering (dialogs first, selection last) stays intact —
+        // prevent the native close so React state remains the single source of truth.
+        e.preventDefault();
+        onClose();
+      }}
+    >
+      <div className="vw-settings-shell">
         <div className="vw-patch-head">
-          <h2 className="vw-patch-title">設定</h2>
+          <h2 className="vw-patch-title" id="vw-settings-title">
+            設定
+          </h2>
           <button
             ref={closeBtnRef}
             type="button"
@@ -452,63 +479,69 @@ export function SettingsDialog({
 
             {category === 'appearance' && (
               <div className="vw-settings-sec">
-                <fieldset className="vw-settings-fieldset">
-                  <legend className="vw-settings-label">テーマ</legend>
-                  <div className="vw-seg-group">
-                    {(['Dark', 'Light'] as readonly ThemeMode[]).map((mode) => (
-                      <button
-                        key={mode}
-                        type="button"
-                        className="vw-seg-btn"
-                        aria-pressed={settings.theme === mode}
-                        onClick={() => applyInstantSettings({ theme: mode })}
-                      >
-                        <span className="vw-control-label">
-                          {mode === 'Dark' ? 'Dark' : 'Light'}
-                        </span>
-                      </button>
-                    ))}
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">テーマ</span>
+                  <div className="vw-settings-inline">
+                    <div className="vw-seg-group">
+                      {(['Dark', 'Light'] as readonly ThemeMode[]).map((mode) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          className="vw-seg-btn"
+                          aria-pressed={settings.theme === mode}
+                          onClick={() => applyInstantSettings({ theme: mode })}
+                        >
+                          <span className="vw-control-label">
+                            {mode === 'Dark' ? 'Dark' : 'Light'}
+                          </span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </fieldset>
+                </div>
 
-                <fieldset className="vw-settings-fieldset">
-                  <legend className="vw-settings-label">読書文字サイズ</legend>
-                  <div className="vw-seg-group">
-                    {READING_SIZES.map((size) => (
-                      <button
-                        key={size}
-                        type="button"
-                        className="vw-seg-btn"
-                        aria-pressed={settings.readingFontSize === size}
-                        onClick={() => applyInstantSettings({ readingFontSize: size })}
-                      >
-                        <span className="vw-control-label">{size}px</span>
-                      </button>
-                    ))}
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">読書文字サイズ</span>
+                  <div className="vw-settings-inline">
+                    <div className="vw-seg-group">
+                      {READING_SIZES.map((size) => (
+                        <button
+                          key={size}
+                          type="button"
+                          className="vw-seg-btn"
+                          aria-pressed={settings.readingFontSize === size}
+                          onClick={() => applyInstantSettings({ readingFontSize: size })}
+                        >
+                          <span className="vw-control-label">{size}px</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </fieldset>
+                </div>
 
-                <fieldset className="vw-settings-fieldset">
-                  <legend className="vw-settings-label">本文書体</legend>
-                  <div className="vw-seg-group">
-                    {(
-                      [
-                        ['sans', 'ゴシック'],
-                        ['serif', '明朝'],
-                      ] as readonly (readonly [ReadingFontFamily, string])[]
-                    ).map(([family, label]) => (
-                      <button
-                        key={family}
-                        type="button"
-                        className="vw-seg-btn"
-                        aria-pressed={settings.readingFontFamily === family}
-                        onClick={() => applyInstantSettings({ readingFontFamily: family })}
-                      >
-                        <span className="vw-control-label">{label}</span>
-                      </button>
-                    ))}
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label">本文書体</span>
+                  <div className="vw-settings-inline">
+                    <div className="vw-seg-group">
+                      {(
+                        [
+                          ['sans', 'ゴシック'],
+                          ['serif', '明朝'],
+                        ] as readonly (readonly [ReadingFontFamily, string])[]
+                      ).map(([family, label]) => (
+                        <button
+                          key={family}
+                          type="button"
+                          className="vw-seg-btn"
+                          aria-pressed={settings.readingFontFamily === family}
+                          onClick={() => applyInstantSettings({ readingFontFamily: family })}
+                        >
+                          <span className="vw-control-label">{label}</span>
+                        </button>
+                      ))}
+                    </div>
                   </div>
-                </fieldset>
+                </div>
               </div>
             )}
 
@@ -632,6 +665,6 @@ export function SettingsDialog({
           </div>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }
