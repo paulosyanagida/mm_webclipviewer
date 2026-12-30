@@ -739,7 +739,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       // User cancel (AbortError) is a quiet no-op — Portable mode stays untouched.
       if (err instanceof DOMException && err.name === 'AbortError') return false;
       if (err instanceof Error && err.name === 'AbortError') return false;
-      reportOperationError('ローカルフォルダーを開く', err);
+      reportOperationError('ローカルフォルダーとの接続', err);
       return false;
     }
     try {
@@ -751,7 +751,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       if (previous instanceof FsWorkspaceBackend) previous.dispose();
       return true;
     } catch (err) {
-      reportOperationError('ローカルフォルダーを開く', err);
+      reportOperationError('ローカルフォルダーとの接続', err);
       return false;
     }
   }, [backend, reportOperationError, resetBackendSessionState]);
