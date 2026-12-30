@@ -1,4 +1,13 @@
-import { Fragment, type KeyboardEvent, memo, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Fragment,
+  type KeyboardEvent,
+  memo,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   parseDocumentBlocks,
   parseInlineMarkdown,
@@ -51,7 +60,6 @@ const PRIMARY_PICKER_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple
 export interface DocViewerPaneProps {
   readonly item: ClipItem | null;
   readonly markers: readonly Marker[];
-  readonly hasNote: boolean;
   readonly originalHtml: string | null;
   readonly bundleChildren: readonly BundleChild[];
   readonly activeBundleChildId: string | null;
@@ -81,6 +89,8 @@ export interface DocViewerPaneProps {
   readonly onUndo: () => void;
   readonly onCopyUrl: (url: string) => void;
   readonly onRevealInFinder?: (itemId: string) => void;
+  // Nested right inspector rendered below the full-width top bar (mm_2.0_ui `.doc-workspace`).
+  readonly inspectorSlot?: ReactNode;
 }
 
 interface SelectionPopover {
@@ -227,7 +237,6 @@ function renderBlock(
 function DocViewerPaneImpl({
   item,
   markers,
-  hasNote,
   originalHtml,
   bundleChildren,
   activeBundleChildId,
@@ -257,6 +266,7 @@ function DocViewerPaneImpl({
   onUndo,
   onCopyUrl,
   onRevealInFinder,
+  inspectorSlot,
 }: DocViewerPaneProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
@@ -668,30 +678,42 @@ function DocViewerPaneImpl({
           </button>
         )}
 
-        {/* Format-specific left controls ONLY (REQ-DOC-02) */}
+        {/* Format-specific left controls ONLY (REQ-DOC-02) — mm_2.0_ui `.seg` segmented control */}
         {item && isHtmlCapable && (
-          <div className="vw-doc-mode-group">
+          <fieldset className="vw-doc-mode-seg" aria-label="表示モード">
             <button
               type="button"
-              className="vw-mode-btn"
+              className="vw-doc-mode-seg-btn"
               aria-pressed={docViewMode === 'html'}
-              aria-label={docViewMode === 'html' ? 'Markdown 表示へ切替' : '元 HTML 表示へ切替'}
-              title={docViewMode === 'html' ? 'Markdown 表示へ切替' : '元 HTML 表示へ切替'}
-              onClick={() => onSetDocViewMode(docViewMode === 'html' ? 'md' : 'html')}
+              aria-label="元 HTML 表示"
+              title="元 HTML 表示"
+              onClick={() => onSetDocViewMode('html')}
             >
-              <span className="vw-control-label">{docViewMode === 'html' ? 'MD' : 'HTML'}</span>
+              <span className="vw-control-label">HTML</span>
             </button>
             <button
               type="button"
-              className="vw-ib"
-              aria-pressed={docViewMode === 'split'}
-              aria-label="並行表示（元 HTML と Markdown）"
-              title="並行表示（元 HTML と Markdown）"
-              onClick={() => onSetDocViewMode(docViewMode === 'split' ? 'md' : 'split')}
+              className="vw-doc-mode-seg-btn"
+              aria-pressed={docViewMode === 'md'}
+              aria-label="Markdown 表示"
+              title="Markdown 表示"
+              onClick={() => onSetDocViewMode('md')}
             >
-              <SplitIcon size={13} />
+              <span className="vw-control-label">MD</span>
             </button>
-          </div>
+            {!isNarrow && (
+              <button
+                type="button"
+                className="vw-doc-mode-seg-btn"
+                aria-pressed={docViewMode === 'split'}
+                aria-label="並行表示（元 HTML と Markdown）"
+                title="並行表示（元 HTML と Markdown）"
+                onClick={() => onSetDocViewMode('split')}
+              >
+                <SplitIcon size={13} />
+              </button>
+            )}
+          </fieldset>
         )}
 
         {item?.format === 'image' && (
@@ -789,18 +811,17 @@ function DocViewerPaneImpl({
             )}
             <button
               type="button"
-              className="vw-ib vw-ib-badged"
+              className="vw-ib"
               aria-pressed={inspectorTab === 'quotes'}
               aria-label="引用タブ"
               title="引用（12色マーカー）"
               onClick={() => onToggleInspectorTab('quotes')}
             >
               <QuoteIcon size={13} />
-              {markers.length > 0 && <span className="vw-ib-count">{markers.length}</span>}
             </button>
             <button
               type="button"
-              className={`vw-ib${hasNote ? ' has-indicator' : ''}`}
+              className="vw-ib"
               aria-pressed={inspectorTab === 'note'}
               aria-label="メモタブ"
               title="メモ（m）"
@@ -941,66 +962,69 @@ function DocViewerPaneImpl({
         </div>
       )}
 
-      <div className="vw-doc-stage-wrap">
-        {renderBody()}
+      <div className="vw-doc-workspace">
+        <div className="vw-doc-stage-wrap">
+          {renderBody()}
 
-        {/* Bottom-Center Floating Page Pill (REQ-DOC-04: Bundle / Multi-page only) */}
-        {isBundle && (
-          <nav
-            className={`vw-page-pill${pillVisible || pillPinned ? ' is-visible' : ''}`}
-            aria-label="ページ送り"
-            onMouseEnter={() => {
-              setPillPinned(true);
-              setPillVisible(true);
-            }}
-            onMouseLeave={() => {
-              setPillPinned(false);
-              schedulePillFade();
-            }}
-          >
-            <button
-              type="button"
-              className="vw-ib"
-              disabled={activeBundleIdx <= 0}
-              aria-label="前のページ"
-              onClick={() => jumpToBundlePage(activeBundleIdx)}
-            >
-              <ChevronLeftIcon size={12} />
-            </button>
-            <input
-              type="text"
-              inputMode="numeric"
-              className="vw-page-input"
-              aria-label="ページ番号"
-              value={pageDraft ?? String(activeBundleIdx + 1)}
-              onFocus={() => {
+          {/* Bottom-Center Floating Page Pill (REQ-DOC-04: Bundle / Multi-page only) */}
+          {isBundle && (
+            <nav
+              className={`vw-page-pill${pillVisible || pillPinned ? ' is-visible' : ''}`}
+              aria-label="ページ送り"
+              onMouseEnter={() => {
                 setPillPinned(true);
                 setPillVisible(true);
-                setPageDraft(String(activeBundleIdx + 1));
               }}
-              onChange={(e) => setPageDraft(e.target.value)}
-              onBlur={() => {
+              onMouseLeave={() => {
                 setPillPinned(false);
-                if (skipBlurCommitRef.current) {
-                  skipBlurCommitRef.current = false;
-                  return;
-                }
-                handlePageInputCommit(false);
+                schedulePillFade();
               }}
-              onKeyDown={handlePageInputKeyDown}
-            />
-            <span className="vw-page-total">/ {bundleChildren.length}</span>
-            <button
-              type="button"
-              className="vw-ib"
-              disabled={activeBundleIdx >= bundleChildren.length - 1}
-              aria-label="次のページ"
-              onClick={() => jumpToBundlePage(activeBundleIdx + 2)}
             >
-              <ChevronRightIcon size={12} />
-            </button>
-          </nav>
-        )}
+              <button
+                type="button"
+                className="vw-ib"
+                disabled={activeBundleIdx <= 0}
+                aria-label="前のページ"
+                onClick={() => jumpToBundlePage(activeBundleIdx)}
+              >
+                <ChevronLeftIcon size={12} />
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                className="vw-page-input"
+                aria-label="ページ番号"
+                value={pageDraft ?? String(activeBundleIdx + 1)}
+                onFocus={() => {
+                  setPillPinned(true);
+                  setPillVisible(true);
+                  setPageDraft(String(activeBundleIdx + 1));
+                }}
+                onChange={(e) => setPageDraft(e.target.value)}
+                onBlur={() => {
+                  setPillPinned(false);
+                  if (skipBlurCommitRef.current) {
+                    skipBlurCommitRef.current = false;
+                    return;
+                  }
+                  handlePageInputCommit(false);
+                }}
+                onKeyDown={handlePageInputKeyDown}
+              />
+              <span className="vw-page-total">/ {bundleChildren.length}</span>
+              <button
+                type="button"
+                className="vw-ib"
+                disabled={activeBundleIdx >= bundleChildren.length - 1}
+                aria-label="次のページ"
+                onClick={() => jumpToBundlePage(activeBundleIdx + 2)}
+              >
+                <ChevronRightIcon size={12} />
+              </button>
+            </nav>
+          )}
+        </div>
+        {inspectorSlot}
       </div>
     </section>
   );

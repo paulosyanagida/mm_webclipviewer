@@ -130,8 +130,8 @@ button {
 .vw-ib {
   min-inline-size: 24px;
   min-block-size: 24px;
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   padding: 0;
   display: inline-grid;
   place-items: center;
@@ -152,6 +152,12 @@ button {
 .vw-ib[aria-selected="true"] {
   background: var(--state-selected);
   color: var(--text-selected);
+}
+
+/* Titlebar chrome stays at the denser 24x24 hit target (mm_2.0_ui `.titlebar .ib`). */
+.vw-titlebar .vw-ib {
+  width: 24px;
+  height: 24px;
 }
 
 .vw-list-pane .vw-ib:hover:where(:not(:disabled):not([aria-pressed="true"])),
@@ -1254,6 +1260,17 @@ button {
 /* Document Pane */
 .vw-doc-pane {
   background: var(--surface-base);
+  flex: 1;
+}
+
+/* mm_2.0_ui `.doc-workspace`: content stage + nested right inspector side by side
+   below the full-width document top bar. */
+.vw-doc-workspace {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
 }
 
 .vw-doc-topbar {
@@ -1493,24 +1510,54 @@ button {
 }
 
 /* Phase 2A: Document Cluster, Isolated HTML/MD/Split, Image & Video Stages (REQ-DOC-01..03c) */
+/* Vertical flex column: the detail error band keeps its compact content height and the
+   document pane fills the rest. The right inspector is nested inside the document
+   workspace (below the full-width top bar), so the cluster itself is a single column. */
 .vw-doc-cluster {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
 }
 
-/* With the detail error band present the grid has two rows: the band stays compact
-   (auto) and the document area takes the rest. Without explicit tracks, auto rows are
-   stretched to fill the tall cluster and the band balloons vertically on empty or
-   short articles. */
-.vw-doc-cluster:has(> .vw-detail-error) {
-  grid-template-rows: auto minmax(0, 1fr);
+/* HTML/MD/Split segmented control (mm_2.0_ui `.seg`): field surface track with 1px
+   separations; the pressed segment wins over hover per Active/Selected > Hover. */
+.vw-doc-mode-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px;
+  margin: 0;
+  min-inline-size: 0;
+  background: var(--surface-field);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-medium);
 }
 
-.vw-doc-cluster.has-inspector {
-  grid-template-columns: minmax(0, 1fr) 320px;
+.vw-doc-mode-seg-btn {
+  min-inline-size: 26px;
+  min-block-size: 24px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: var(--typescale-ui-badge-size, 10px);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.vw-doc-mode-seg-btn:not([aria-pressed="true"]):hover {
+  background: var(--state-hover-on-field);
+  color: var(--text-primary);
+}
+
+.vw-doc-mode-seg-btn[aria-pressed="true"] {
+  background: var(--state-selected);
+  color: var(--text-selected);
 }
 
 .vw-doc-mode-group,
@@ -1523,7 +1570,6 @@ button {
   padding: 0;
 }
 
-.vw-mode-btn,
 .vw-zoom-val {
   height: 24px;
   display: inline-flex;
@@ -1540,44 +1586,9 @@ button {
   font-variant-numeric: tabular-nums;
 }
 
-.vw-mode-btn:hover,
 .vw-zoom-val:hover {
   background: var(--state-hover-on-base);
   color: var(--text-primary);
-}
-
-.vw-mode-btn[aria-pressed="true"] {
-  background: var(--state-selected-on-base);
-  border-color: var(--border-control);
-  color: var(--text-primary);
-}
-
-.vw-ib-badged {
-  width: auto;
-  min-width: 26px;
-  padding: 0 5px;
-  gap: 3px;
-}
-
-.vw-ib-count {
-  font-size: var(--typescale-ui-badge-size, 10px);
-  font-variant-numeric: tabular-nums;
-  color: var(--text-muted);
-}
-
-.vw-ib.has-indicator {
-  position: relative;
-}
-
-.vw-ib.has-indicator::after {
-  content: "";
-  position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 4px;
-  height: 4px;
-  border-radius: var(--radius-full, 999px);
-  background: var(--text-primary);
 }
 
 .vw-doc-md-pane {
@@ -1928,7 +1939,14 @@ button {
 /* Nested 5-Tab Right Inspector (REQ-INSP-01..05) */
 .vw-insp-pane {
   border-left: 1px solid var(--border-subtle);
-  background: var(--surface-base);
+  background: var(--surface-raised);
+}
+
+/* Nested inside `.vw-doc-workspace` at the reference width (mm_2.0_ui `--side-w`).
+   The narrow sheet keeps the aside full-width via its own stretch layout. */
+.vw-doc-workspace > .vw-insp-pane {
+  width: 280px;
+  flex: none;
 }
 
 .vw-insp-head {
@@ -1958,6 +1976,7 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  background: var(--surface-base);
 }
 
 .vw-q-inserter {
@@ -3590,6 +3609,32 @@ dialog.vw-alert-dialog::backdrop {
     min-block-size: 44px;
     width: 44px;
     height: 44px;
+  }
+
+  .vw-titlebar .vw-ib {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    width: 44px;
+    height: 44px;
+  }
+
+  .vw-back-btn,
+  .vw-zoom-val {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  .vw-doc-mode-seg-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  .vw-doc-topbar {
+    height: auto;
+    min-height: var(--title-h);
+    padding-block: 4px;
+    flex-wrap: wrap;
+    row-gap: 4px;
   }
 }
 

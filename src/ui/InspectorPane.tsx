@@ -879,7 +879,7 @@ export function InspectorPane({
 
       {/* Note Tab + ADR-09 External Conflict Protection Banner */}
       {tab === 'note' && (
-        <div className="vw-insp-note-wrap">
+        <div className="vw-insp-canvas vw-insp-note-wrap">
           {activeConflict && (
             <div className="vw-conflict-banner" role="alert">
               <div className="vw-conflict-title">外部エディターでメモが更新されました</div>

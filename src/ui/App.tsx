@@ -597,7 +597,7 @@ export function App({ backend }: AppProps) {
         )}
 
         {showDocPane && (
-          <div className={`vw-doc-cluster${showInspector && !isNarrow ? ' has-inspector' : ''}`}>
+          <div className="vw-doc-cluster">
             {state.detailErrorMessage && (
               <div className="vw-detail-error" role="alert">
                 <span className="vw-detail-error-text">
@@ -611,7 +611,6 @@ export function App({ backend }: AppProps) {
             <DocViewerPane
               item={activeItem ?? null}
               markers={state.selectedMarkers}
-              hasNote={state.selectedNote.trim().length > 0}
               originalHtml={state.selectedOriginalHtml}
               bundleChildren={activeBundleChildren}
               activeBundleChildId={state.activeBundleChildId}
@@ -641,9 +640,12 @@ export function App({ backend }: AppProps) {
               onUndo={handleUndo}
               onCopyUrl={handleCopyUrl}
               onRevealInFinder={handleRevealInFinder}
+              inspectorSlot={
+                showInspector && inspectorProps && !isNarrow ? (
+                  <InspectorPane {...inspectorProps} />
+                ) : undefined
+              }
             />
-
-            {showInspector && inspectorProps && !isNarrow && <InspectorPane {...inspectorProps} />}
           </div>
         )}
       </main>
