@@ -516,6 +516,7 @@ export function App({ backend }: AppProps) {
         {showListPane && (
           <>
             <ListPane
+              capabilities={state.capabilities}
               entries={state.entries}
               entriesByIndex={state.entriesByIndex}
               revealRow={state.revealRow}
