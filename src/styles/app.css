@@ -698,6 +698,15 @@ button {
   cursor: pointer;
 }
 
+@media (pointer: coarse) {
+  .vw-view-seg button {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+    width: 44px;
+    height: 44px;
+  }
+}
+
 .vw-view-seg button:not([aria-pressed="true"]):not(:disabled):hover {
   background: var(--state-hover-on-base);
   color: var(--text-primary);
@@ -754,6 +763,13 @@ button {
   display: flex;
   flex-direction: column;
   gap: 1px;
+}
+
+/* The filter triggers cluster on the left, so their popovers must open left-aligned
+   (the base `.vw-menu` is right-aligned for trailing toolbar buttons). */
+.vw-tool-row .vw-menu {
+  left: 0;
+  right: auto;
 }
 
 .vw-menu-row {
@@ -945,7 +961,7 @@ button {
 }
 
 /* Card-mode corner position (mm_2.0_ui b1b86733 `.card-cover .corner-check`). */
-.vw-card-thumb .vw-row-check {
+.is-card .vw-row-check {
   top: 4px;
   left: 4px;
 }
@@ -998,7 +1014,8 @@ button {
   color: var(--text-secondary);
 }
 
-.vw-thumb-bundle-btn {
+.vw-thumb-bundle-btn,
+.vw-thumb-open {
   padding: 0;
   border: 0;
   background: transparent;
@@ -1025,8 +1042,19 @@ button {
   min-width: 0;
 }
 
+.vw-row.is-card .vw-row-main {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  flex: 1;
+}
+
 .vw-row.is-card .vw-row-body {
   padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 /* UI-2A card cover (mm_2.0_ui b1b86733 `.card-cover`): 16:10 ratio, field surface,

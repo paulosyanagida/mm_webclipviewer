@@ -718,17 +718,6 @@ export function ListPane({
           key={it.id}
           className={`vw-row is-card${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
         >
-          <div className="vw-card-thumb">
-            {src ? (
-              <img className="vw-thumb-img" src={src} alt="" loading="lazy" />
-            ) : (
-              <span className="vw-card-thumb-glyph" aria-hidden="true">
-                <Glyph size={28} />
-              </span>
-            )}
-            {renderRowCheck(it)}
-            {pill && <span className="vw-card-pill">{pill}</span>}
-          </div>
           <button
             type="button"
             role="option"
@@ -736,11 +725,27 @@ export function ListPane({
             className="vw-row-main"
             onClick={(e) => handleRowPrimaryClick(e, it.id)}
           >
+            <div className="vw-card-thumb">
+              {src ? (
+                <img className="vw-thumb-img" src={src} alt="" loading="lazy" />
+              ) : (
+                <span className="vw-card-thumb-glyph" aria-hidden="true">
+                  <Glyph size={28} />
+                </span>
+              )}
+              {pill && <span className="vw-card-pill">{pill}</span>}
+            </div>
             <div className="vw-row-body">
               <div className="vw-row-title">{it.title}</div>
               {subLine}
+              {entry.matchReason && (
+                <div className="vw-row-match">
+                  {entry.matchReason}一致: {entry.matchSnippet}
+                </div>
+              )}
             </div>
           </button>
+          {renderRowCheck(it)}
         </div>
       );
     }
@@ -768,7 +773,15 @@ export function ListPane({
               {renderThumb(it)}
             </button>
           ) : (
-            renderThumb(it)
+            <button
+              type="button"
+              tabIndex={-1}
+              className="vw-thumb-open"
+              aria-label={`${it.title} を開く`}
+              onClick={(e) => handleRowPrimaryClick(e, it.id)}
+            >
+              {renderThumb(it)}
+            </button>
           )}
           {renderRowCheck(it)}
         </div>

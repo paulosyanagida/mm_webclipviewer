@@ -395,5 +395,195 @@ for (const target of TARGETS) {
           .getByRole('button', { name: /UI2A検証/ }),
       ).toBeVisible();
     });
+    test('fix-round: filter popovers stay inside the viewport at 390/1024 and coarse 390', async ({
+      page,
+    }) => {
+      for (const width of [1024, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+        await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+
+        for (const label of ['並び替え', '形式で絞り込み', 'タグで絞り込み', '色で絞り込み']) {
+          await page.getByRole('button', { name: label, exact: true }).click();
+          const menu = page.locator('.vw-tool-row .vw-menu').first();
+          await expect(menu).toBeVisible();
+          const box = await menu.boundingBox();
+          expect(box, `${label} menu should have a box at ${width}px`).not.toBeNull();
+          expect(
+            box?.x ?? -1,
+            `${label} menu must not clip left at ${width}px (x=${box?.x})`,
+          ).toBeGreaterThanOrEqual(0);
+          expect(
+            (box?.x ?? 0) + (box?.width ?? 0),
+            `${label} menu must not overflow right at ${width}px`,
+          ).toBeLessThanOrEqual(width);
+          await page.keyboard.press('Escape');
+        }
+
+        // Menus remain applicable: applying the PDF format filter narrows the count.
+        await page.getByRole('button', { name: '形式で絞り込み', exact: true }).click();
+        await page
+          .locator('.vw-tool-row .vw-menu')
+          .getByRole('menuitemcheckbox', { name: 'PDF' })
+          .click();
+        await expect(page.getByRole('status', { name: '件数' })).toHaveText('1');
+        await page.keyboard.press('Escape');
+        await page.getByRole('button', { name: '形式で絞り込み', exact: true }).click();
+        await page
+          .locator('.vw-tool-row .vw-menu')
+          .getByRole('menuitemcheckbox', { name: 'すべて' })
+          .click();
+        await expect(page.getByRole('status', { name: '件数' })).toHaveText('6');
+        await page.keyboard.press('Escape');
+      }
+    });
+
+    test('fix-round: card cover clicks select/modify selection and corner check stays independent', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+      await page.getByRole('button', { name: 'カード表示', exact: true }).click();
+      await expect(page.locator('.vw-row.is-card').first()).toBeVisible();
+
+      // Plain click on the cover center selects the clip (document switches).
+      await page
+        .getByRole('option', { name: /Tauri 2 のIPCを薄く保つ設計メモ/ })
+        .first()
+        .click();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('Tauri 2');
+      const firstCover = page
+        .locator('.vw-row.is-card', { hasText: 'SQLite FTS5 trigram' })
+        .locator('.vw-card-thumb');
+      await firstCover.click({ position: { x: 80, y: 50 } });
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+
+      // Ctrl/Cmd+click on the cover toggles the row check instead of navigating.
+      const secondCover = page
+        .locator('.vw-row.is-card', { hasText: 'Tauri 2 のIPC' })
+        .locator('.vw-card-thumb');
+      await secondCover.click({
+        position: { x: 80, y: 50 },
+        modifiers: ['ControlOrMeta'],
+      });
+      await expect(page.locator('.vw-list-pane.has-checks')).toBeVisible();
+      await expect(
+        page.getByRole('checkbox', { name: 'Tauri 2 のIPCを薄く保つ設計メモ を選択' }),
+      ).toBeChecked();
+      // Document did not navigate away.
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+
+      // Shift+click range-checks without navigating.
+      const thirdCover = page
+        .locator('.vw-row.is-card', { hasText: 'Designing Calm Interfaces' })
+        .locator('.vw-card-thumb');
+      await thirdCover.click({ position: { x: 80, y: 50 }, modifiers: ['Shift'] });
+      await expect(
+        page.getByRole('checkbox', { name: 'Designing Calm Interfaces — 2026 edition を選択' }),
+      ).toBeChecked();
+
+      // Corner checkbox toggles independently (no document switch).
+      await page.getByRole('checkbox', { name: '和文組版の行間と字間の基準 を選択' }).click();
+      await expect(
+        page.getByRole('checkbox', { name: '和文組版の行間と字間の基準 を選択' }),
+      ).toBeChecked();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('SQLite FTS5 trigram');
+      await page.getByRole('button', { name: '選択を解除' }).click();
+      await page.getByRole('button', { name: 'リスト表示', exact: true }).click();
+    });
+
+    test('fix-round: non-bundle list-row thumbnail click opens the clip', async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+
+      const thumb = page
+        .locator('.vw-row:not(.is-card)', { hasText: 'Tauri 2 のIPCを薄く保つ設計メモ' })
+        .locator('.vw-thumb')
+        .first();
+      await thumb.click();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('Tauri 2');
+
+      // Ctrl/Cmd on the thumbnail checks the row instead of navigating.
+      const thumb2 = page
+        .locator('.vw-row:not(.is-card)', { hasText: 'Designing Calm Interfaces' })
+        .locator('.vw-thumb')
+        .first();
+      await thumb2.click({ modifiers: ['ControlOrMeta'] });
+      await expect(
+        page.getByRole('checkbox', { name: 'Designing Calm Interfaces — 2026 edition を選択' }),
+      ).toBeChecked();
+      await expect(page.getByRole('heading', { level: 1 })).toContainText('Tauri 2');
+      await page.getByRole('button', { name: '選択を解除' }).click();
+    });
+
+    test('fix-round: card view shows free-word match reason/snippet without overlap (REQ-LIST-01c)', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+
+      await page.getByRole('searchbox', { name: '検索' }).fill('trigram');
+      await expect(page.locator('.vw-row-match').first()).toBeVisible();
+      await page.getByRole('button', { name: 'カード表示', exact: true }).click();
+      await expect(page.locator('.vw-row.is-card').first()).toBeVisible();
+
+      // Card bodies carry the same match line as list rows.
+      const cardMatch = page.locator('.vw-row.is-card .vw-row-match').first();
+      await expect(cardMatch).toBeVisible();
+      await expect(cardMatch).toContainText('一致:');
+
+      // Cards must not overlap once the virtualizer settles with the taller content.
+      await expect
+        .poll(async () =>
+          page.evaluate(() => {
+            const rects = [...document.querySelectorAll('.vw-row.is-card')].map((c) =>
+              c.getBoundingClientRect(),
+            );
+            let overlaps = 0;
+            for (let i = 0; i < rects.length; i += 1) {
+              for (let j = i + 1; j < rects.length; j += 1) {
+                const a = rects[i];
+                const b = rects[j];
+                if (!a || !b) continue;
+                if (a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom) {
+                  overlaps += 1;
+                }
+              }
+            }
+            return overlaps;
+          }),
+        )
+        .toBe(0);
+      await page.getByRole('searchbox', { name: '検索' }).fill('');
+      await page.getByRole('button', { name: 'リスト表示', exact: true }).click();
+    });
+
+    test('fix-round: coarse-pointer seg buttons keep 44×44px hit areas without overflow', async ({
+      browser,
+    }) => {
+      const context = await browser.newContext({
+        viewport: { width: 390, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const page = await context.newPage();
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+
+      for (const label of ['リスト表示', 'カード表示']) {
+        const box = await page.getByRole('button', { name: label, exact: true }).boundingBox();
+        expect(box, `${label} should have a box`).not.toBeNull();
+        expect(box?.width ?? 0, `${label} hit width`).toBeGreaterThanOrEqual(44);
+        expect(box?.height ?? 0, `${label} hit height`).toBeGreaterThanOrEqual(44);
+      }
+      const overflow = await page.evaluate(
+        () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+      );
+      expect(overflow).toBeLessThanOrEqual(0);
+      await context.close();
+    });
   });
 }
