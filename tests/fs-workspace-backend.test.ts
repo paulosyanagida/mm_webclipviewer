@@ -402,6 +402,27 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
       backend2.dispose();
     });
 
+    it('re-roots cyclic or self-referencing collections instead of dropping them', async () => {
+      const tree = buildWorkspaceTree();
+      const state = JSON.parse(tree['workspace-state.json'] as string) as {
+        collections: Record<string, unknown>[];
+      };
+      // a↔b cycle plus a self-parented row — all must survive as top-level nodes.
+      state.collections.push(
+        { id: 'cyc-a', name: '循環A', parent_id: 'cyc-b', sort_order: 2, is_system: false },
+        { id: 'cyc-b', name: '循環B', parent_id: 'cyc-a', sort_order: 3, is_system: false },
+        { id: 'self-p', name: '自己参照', parent_id: 'self-p', sort_order: 4, is_system: false },
+      );
+      tree['workspace-state.json'] = JSON.stringify(state);
+      const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+      const cols = await backend.listCollections();
+      const names = cols.map((c) => c.name);
+      expect(names).toContain('循環A');
+      expect(names).toContain('循環B');
+      expect(names).toContain('自己参照');
+      backend.dispose();
+    });
+
     it('starts up cleanly without workspace-state.json using safe defaults', async () => {
       const backend = await connectBackend({ withState: false });
       const cols = await backend.listCollections();

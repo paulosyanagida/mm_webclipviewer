@@ -61,35 +61,48 @@ function parseCollectionRow(raw: unknown): CollectionRow | null {
 
 /**
  * Rebuilds the nested collection tree from flat SQL-mirroring rows. Ordering follows
- * `sort_order` then id at every level; rows whose parent is missing or cyclic are
- * re-rooted at the top level rather than dropped, so a partially corrupt mirror never
- * hides a collection the user created.
+ * `sort_order` then id at every level; rows whose parent is missing, self-referencing,
+ * or cyclic are re-rooted at the top level rather than dropped, so a partially corrupt
+ * mirror never hides a collection the user created.
  */
 function buildCollectionTree(rows: readonly CollectionRow[]): readonly CollectionNode[] {
   const byId = new Map(rows.map((r) => [r.id, r]));
+  // Resolve each row's effective parent: the declared parent must exist AND the ancestor
+  // chain must reach a root without cycling — otherwise the row is re-rooted so a corrupt
+  // mirror never hides a collection the user created.
+  const effectiveParent = (row: CollectionRow): string | null => {
+    if (row.parentId === null || !byId.has(row.parentId) || row.parentId === row.id) return null;
+    const chain = new Set<string>([row.id]);
+    let cursor: string | null = row.parentId;
+    while (cursor !== null) {
+      if (chain.has(cursor)) return null;
+      chain.add(cursor);
+      const next: CollectionRow | undefined = byId.get(cursor);
+      if (!next) return null;
+      cursor = next.parentId !== null && byId.has(next.parentId) ? next.parentId : null;
+    }
+    return row.parentId;
+  };
   const childrenOf = new Map<string | null, CollectionRow[]>();
   for (const row of rows) {
-    const parent = row.parentId !== null && byId.has(row.parentId) ? row.parentId : null;
+    const parent = effectiveParent(row);
     const list = childrenOf.get(parent) ?? [];
     list.push(row);
     childrenOf.set(parent, list);
   }
-  const build = (parentId: string | null, seen: ReadonlySet<string>): CollectionNode[] => {
+  // Acyclicity is guaranteed by effectiveParent, so this recursion is depth-bounded.
+  const build = (parentId: string | null): CollectionNode[] => {
     const rowsAtLevel = [...(childrenOf.get(parentId) ?? [])].sort(
       (a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id),
     );
-    return rowsAtLevel.map((row) => {
-      const nextSeen = new Set(seen).add(row.id);
-      const children = parentId !== null && seen.has(row.id) ? [] : build(row.id, nextSeen);
-      return {
-        id: row.id,
-        name: row.name,
-        ...(row.isSystem ? { isSystem: true } : {}),
-        children,
-      };
-    });
+    return rowsAtLevel.map((row) => ({
+      id: row.id,
+      name: row.name,
+      ...(row.isSystem ? { isSystem: true } : {}),
+      children: build(row.id),
+    }));
   };
-  return build(null, new Set());
+  return build(null);
 }
 
 function parseItemState(raw: unknown): WorkspaceItemStateWire | null {
