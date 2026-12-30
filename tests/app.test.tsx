@@ -77,18 +77,75 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     setViewportWidth(1440);
   });
 
-  it('shows a pre-operation Portable mode persistence boundary notice in singlehtml-memory (REQ-DUAL-03a)', async () => {
+  it('shows the ADR-12 Portable chip + pre-operation warnings (no persistent banner) in singlehtml-memory (REQ-DUAL-03a)', async () => {
     render(<App backend={new MemoryBackend()} />);
 
     await waitFor(() => {
-      expect(screen.getByRole('note', { name: 'Portable mode の保存範囲' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
+    });
+
+    // The persistent banner is removed; the titlebar chip explains the boundary on demand.
+    expect(document.querySelector('.vw-portable-banner')).not.toBeInTheDocument();
+    const chip = screen.getByRole('button', { name: 'Portable mode の保存範囲' });
+    fireEvent.click(chip);
+    const popover = screen.getByRole('dialog', { name: 'Portable mode の保存範囲' });
+    expect(popover).toHaveTextContent('差分パッチ');
+    expect(popover).toHaveTextContent('セッション限定');
+    fireEvent.keyDown(window, { key: 'Escape' });
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: 'Portable mode の保存範囲' }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Pre-operation warning: URL inline edit (info tab).
+    fireEvent.click(screen.getByRole('button', { name: '情報タブ' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'URL を編集' }));
+    expect(
+      screen.getByRole('note', { name: 'Portable mode の URL 変更について' }),
+    ).toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole('textbox', { name: 'URL を編集' }), { key: 'Escape' });
+
+    // Pre-operation warning: links tab picker.
+    fireEvent.click(screen.getByRole('button', { name: 'リンクタブ' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'リンクを追加' }));
+    expect(
+      screen.getByRole('note', { name: 'Portable mode のリンク変更について' }),
+    ).toBeInTheDocument();
+
+    // Pre-operation warning: bulk operation header.
+    fireEvent.click(screen.getAllByRole('checkbox', { name: /を選択$/ })[0] as HTMLElement);
+    expect(
+      screen.getByRole('note', { name: 'Portable mode の構造変更について' }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows no Portable chip or warnings on the Desktop (tauri) runtime', async () => {
+    const base = new MemoryBackend();
+    const backend = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === 'capabilities') {
+          return () => ({ ...target.capabilities(), runtime: 'tauri' as const });
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    }) as MemoryBackend;
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toBeInTheDocument();
     });
     expect(
-      screen.getByText(/新規取り込み・URL\/本文編集・構造変更はセッション限定/),
-    ).toBeInTheDocument();
+      screen.queryByRole('button', { name: 'Portable mode の保存範囲' }),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector('.vw-portable-banner')).not.toBeInTheDocument();
+
+    // No pre-operation warnings either — bulk operations are fully persisted on Desktop.
+    fireEvent.click(screen.getAllByRole('checkbox', { name: /を選択$/ })[0] as HTMLElement);
     expect(
-      screen.getByText(/差分パッチに含まれるのは既存アイテムへの注記と状態変更だけ/),
-    ).toBeInTheDocument();
+      screen.queryByRole('note', { name: 'Portable mode の構造変更について' }),
+    ).not.toBeInTheDocument();
   });
 
   it('renders Wide 3-pane workspace, cycles left stage (2 -> 1 -> 0 -> 2), and toggles Dark/Light theme', async () => {

@@ -19,6 +19,7 @@ import {
   TagIcon,
   TrashIcon,
 } from './icons';
+import { PortableNote } from './PortableNote';
 
 export const COLOR_LABELS: Readonly<Record<MarkerColor, string>> = {
   yellow: '黄',
@@ -45,6 +46,7 @@ export interface LeftNavProps {
   readonly onSelectNav: (nav: NavFilter) => void;
   readonly onCreateCollection?: (name: string) => Promise<boolean>;
   readonly isDrawer?: boolean;
+  readonly isPortable?: boolean;
 }
 
 /**
@@ -61,6 +63,7 @@ function LeftNavImpl({
   onSelectNav,
   onCreateCollection,
   isDrawer = false,
+  isPortable = false,
 }: LeftNavProps) {
   const [colsOpen, setColsOpen] = useState(true);
   const [tagsOpen, setTagsOpen] = useState(true);
@@ -205,6 +208,11 @@ function LeftNavImpl({
           </div>
           {creatingCol && (
             <div className="vw-nav-create-form">
+              {isPortable && (
+                <PortableNote label="Portable mode のコレクション作成について">
+                  Portable mode のコレクション作成はセッション限定です。
+                </PortableNote>
+              )}
               <input
                 ref={newColInputRef}
                 type="text"

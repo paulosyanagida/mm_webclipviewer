@@ -55,6 +55,7 @@ import {
   VideoFormatIcon,
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
+import { PortableNote } from './PortableNote';
 
 /** UI-2A: per-format monoline glyphs for the inline-SVG thumbnail fallback
  *  (mm_2.0_ui b1b86733 `FMT` icon mapping). */
@@ -1283,6 +1284,12 @@ export function ListPane({
         </div>
       ) : (
         <section ref={bulkBarRef} className="vw-bulk-header" aria-label="一括操作">
+          {capabilities?.runtime === 'singlehtml-memory' && (
+            <PortableNote label="Portable mode の構造変更について">
+              Portable mode
+              の構造変更（バンドル作成・コレクション移動・削除）はセッション限定で、差分パッチには含まれません。
+            </PortableNote>
+          )}
           <div className="vw-bulk-top">
             <input
               type="checkbox"

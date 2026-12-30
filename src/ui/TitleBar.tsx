@@ -1,9 +1,10 @@
-import { memo } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { ThemeMode } from '../core/types/clip';
 import type { LeftStage } from '../state/useViewerController';
 import { MoonIcon, PanelLeftIcon, SettingsIcon, SunIcon, SyncIcon, TerminalIcon } from './icons';
 
 export interface TitleBarProps {
+  readonly isPortable: boolean;
   readonly leftStage: LeftStage;
   readonly navDrawerOpen: boolean;
   readonly isCompactViewport: boolean;
@@ -22,6 +23,7 @@ export interface TitleBarProps {
  * - Right: `[terminal]` (⌘K), `[sync]` (差分パッチ書出／取込・同期センター入口), `[sun/moon]` (hidden <=599px), `[gear]` (⌘,).
  */
 function TitleBarImpl({
+  isPortable,
   leftStage,
   navDrawerOpen,
   isCompactViewport,
@@ -45,6 +47,46 @@ function TitleBarImpl({
   const leftPressed = isCompactViewport ? navDrawerOpen : leftStage > 0;
   const themeLabel = theme === 'Dark' ? 'Light モードへ切替' : 'Dark モードへ切替';
 
+  // ADR-12: the Portable chip replaces the old persistent banner — the popover
+  // explains the persistence boundary on demand instead of consuming a permanent row.
+  const [chipOpen, setChipOpen] = useState(false);
+  const [popShift, setPopShift] = useState(0);
+  const chipAnchorRef = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!chipOpen) {
+      setPopShift(0);
+      return;
+    }
+    const pop = chipAnchorRef.current?.querySelector<HTMLElement>('.vw-portable-pop');
+    if (!pop) return;
+    const r = pop.getBoundingClientRect();
+    const vw = window.innerWidth;
+    if (r.right > vw - 8) {
+      setPopShift(vw - 8 - r.right);
+    } else if (r.left < 8) {
+      setPopShift(8 - r.left);
+    }
+  }, [chipOpen]);
+
+  useEffect(() => {
+    if (!chipOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (chipAnchorRef.current && !chipAnchorRef.current.contains(e.target as Node)) {
+        setChipOpen(false);
+      }
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') setChipOpen(false);
+    };
+    window.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [chipOpen]);
+
   return (
     <header className="vw-titlebar">
       <button
@@ -57,6 +99,38 @@ function TitleBarImpl({
       >
         <PanelLeftIcon />
       </button>
+
+      {isPortable && (
+        <div className="vw-menu-anchor" ref={chipAnchorRef}>
+          <button
+            type="button"
+            className="vw-portable-chip"
+            aria-haspopup="dialog"
+            aria-expanded={chipOpen}
+            aria-label="Portable mode の保存範囲"
+            title="Portable mode の保存範囲"
+            onClick={() => setChipOpen((v) => !v)}
+          >
+            <span className="vw-control-label">Portable</span>
+          </button>
+          {chipOpen && (
+            <div
+              className="vw-portable-pop"
+              role="dialog"
+              aria-label="Portable mode の保存範囲"
+              style={popShift !== 0 ? { transform: `translateX(${popShift}px)` } : undefined}
+            >
+              <p>
+                閲覧・検索と仮注記（タグ・お気に入り・既読・12
+                色マーカー・引用内メモ・独立メモ）が利用でき、差分パッチ（.webclip-patch.json）で持ち出せます。
+              </p>
+              <p>
+                新規取り込み・URL/本文編集・構造変更（コレクション作成・バンドル作成・子ページ並べ替え・リンク変更・完全削除）はこのセッション限定で永続化されません。
+              </p>
+            </div>
+          )}
+        </div>
+      )}
 
       <span className="vw-spacer" />
 
