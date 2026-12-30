@@ -11,6 +11,7 @@
  * of silently dropping user intent. Original binaries are served as temporary ObjectURLs
  * only — never persisted to IndexedDB — and revoked on item switch / `dispose()`.
  */
+import { isWebCanonicalUrl, normalizeCanonicalUrl } from '../../core/ingest/ingestLogic';
 import { parseQuotationMarkdown, stripNoteDiskHeader } from '../../core/markdown/companion';
 import { hashTextDeterministic } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
@@ -469,8 +470,14 @@ export class FsWorkspaceBackend implements BackendPort {
     );
   }
 
-  async checkDuplicateClip(_url: string): Promise<ClipItem | null> {
-    return null;
+  async checkDuplicateClip(url: string): Promise<ClipItem | null> {
+    // Duplicate detection is a read — same canonical-URL semantics as the memory backend.
+    const canonicalUrl = normalizeCanonicalUrl(url);
+    if (!canonicalUrl || !isWebCanonicalUrl(canonicalUrl)) return null;
+    return (
+      this.items.find((it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl) ??
+      null
+    );
   }
 
   async exportPatch(): Promise<WebclipPatch> {
@@ -636,7 +643,46 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   async exportBackup(): Promise<BackupResult> {
-    throw readOnlyError();
+    // Backup export is a READ-side snapshot, not a workspace mutation — implement it
+    // honestly. Content must be complete before serializing, so settle the background
+    // index first; a partial snapshot would silently drop markers/notes the user has.
+    await this.whenIndexed();
+    if (this.disposed) throw readOnlyError();
+    const createdAt = new Date().toISOString();
+    const notesObj: Record<string, string> = {};
+    const markersFlat: Marker[] = [];
+    for (const item of this.items) {
+      const cache = this.contentCache.get(item.id);
+      if (cache?.note) notesObj[item.id] = cache.note;
+      if (cache?.markers) markersFlat.push(...cache.markers);
+    }
+    const bundleChildrenObj: Record<string, readonly BundleChild[]> = {};
+    for (const bundleId of this.bundleChildren.keys()) {
+      // Include child page HTML so the snapshot is a faithful content copy.
+      bundleChildrenObj[bundleId] = await this.getBundleChildren(bundleId);
+    }
+    const linksArr: [string, string][] = [...this.links].map((pair) => {
+      const [s, t] = pair.split('\t');
+      return [s ?? '', t ?? ''];
+    });
+    const snapshot = {
+      schema: 1 as const,
+      exportedAt: createdAt,
+      collections: this.collections,
+      items: this.items,
+      bundleChildren: bundleChildrenObj,
+      links: linksArr,
+      markers: markersFlat,
+      notes: notesObj,
+    };
+    const snapshotJson = JSON.stringify(snapshot, null, 2);
+    const stamp = createdAt.slice(0, 10).replace(/-/g, '');
+    return {
+      destination: `mm-webclipviewer-backup-${stamp}.json`,
+      sizeBytes: new TextEncoder().encode(snapshotJson).length,
+      createdAt,
+      snapshotJson,
+    };
   }
 
   async startIndexRebuild(): Promise<IndexRebuildStatus> {

@@ -671,6 +671,30 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
       expect(backlinks.backlinks.map((l) => l.id)).toEqual([HTML_ID]);
       backend.dispose();
     });
+
+    it('exportBackup settles indexing then snapshots items/notes/markers/links faithfully', async () => {
+      const backend = await connectBackend();
+      const backup = await backend.exportBackup();
+      expect(backup.snapshotJson).toBeDefined();
+      const snapshot = JSON.parse(backup.snapshotJson ?? '{}') as {
+        schema: number;
+        items: readonly { id: string }[];
+        notes: Record<string, string>;
+        markers: readonly { itemId: string; color: string }[];
+        links: readonly [string, string][];
+        collections: readonly { id: string; children: readonly { id: string }[] }[];
+      };
+      expect(snapshot.schema).toBe(1);
+      expect(snapshot.items).toHaveLength(6);
+      // Companion content must be complete — never a partial mid-indexing snapshot.
+      expect(Object.keys(snapshot.notes).length).toBeGreaterThan(0);
+      expect(snapshot.markers.some((m) => m.itemId === HTML_ID)).toBe(true);
+      expect(snapshot.links).toContainEqual([HTML_ID, IMAGE_ID]);
+      const dev = snapshot.collections.find((c) => c.id === 'dev');
+      expect(dev?.children.map((c) => c.id)).toEqual(['dev-rust', 'dev-web']);
+      expect(backup.sizeBytes).toBeGreaterThan(0);
+      backend.dispose();
+    });
   });
 
   describe('image originals via temporary ObjectURL (ADR-16: never persisted to IndexedDB)', () => {

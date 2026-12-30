@@ -3,6 +3,7 @@ import {
   buildExcerpt,
   extractHostFromUrl,
   formatSizeLabel,
+  isWebCanonicalUrl,
   normalizeCanonicalUrl,
   sanitizeSvgContent,
 } from '../../core/ingest/ingestLogic';
@@ -115,15 +116,6 @@ function cloneCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
     ...n,
     children: cloneCollections(n.children),
   }));
-}
-
-/**
- * ADR-07 duplicate detection applies to real web URLs only. The synthetic
- * `file:///local/<name>` key of local imports encodes nothing but the file name, so two
- * different files sharing a name must never merge (Slice 1F-1, mirrors webclip-core).
- */
-function isWebCanonicalUrl(canonicalUrl: string): boolean {
-  return canonicalUrl.startsWith('https://') || canonicalUrl.startsWith('http://');
 }
 
 /**

@@ -127,7 +127,7 @@ export function wireToClipItem(
     unread: state?.unread ?? true,
     fav: state?.fav ?? false,
     path: rec.path ?? '',
-    fileStem: rec.file_stem,
+    fileStem: rec.file_stem ?? rec.id,
     excerpt: rec.excerpt ?? '',
     size: formatSizeLabel(rec.size_bytes ?? 0),
     body: '',
