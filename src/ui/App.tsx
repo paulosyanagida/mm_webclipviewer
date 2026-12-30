@@ -1,4 +1,4 @@
-import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
 import type { BackendPort } from '../core/ports/backend';
 import type { BundleChild, MarkerColor } from '../core/types/clip';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
@@ -60,13 +60,6 @@ export function App({ backend }: AppProps) {
       if (state.settingsOpen) actions.setSettingsOpen(false);
     },
   };
-
-  // UI-4: stable callback identity — the settings dialog auto-load effect depends on it.
-  const listSystemFonts = useMemo(() => {
-    const fn = backend?.listSystemFonts?.bind(backend);
-    if (!fn) return undefined;
-    return () => fn();
-  }, [backend]);
 
   useEffect(() => {
     const onResize = () => setViewport(getViewportTier());
@@ -237,6 +230,10 @@ export function App({ backend }: AppProps) {
         }
       }
       if (e.key === 'Escape') {
+        // IME conversion-in-progress: Escape belongs to the IME (it cancels the
+        // conversion), never to dialog dismissal or selection clearing. keyCode 229
+        // covers browsers that report the composing state only through it.
+        if (e.isComposing || e.keyCode === 229) return;
         clearGChord();
         if (ctx.purgeDialogItems) {
           ctx.actions.cancelPurge();
@@ -808,7 +805,8 @@ export function App({ backend }: AppProps) {
         indexRebuildStatus={state.indexRebuildStatus}
         onClose={() => actions.setSettingsOpen(false)}
         onUpdateSettings={actions.updateSettings}
-        onListSystemFonts={listSystemFonts}
+        systemFonts={state.systemFonts}
+        onSystemFontsLoaded={actions.setSystemFonts}
         onExportBackup={actions.exportBackup}
         onClearCache={actions.clearCache}
         onStartIndexRebuild={actions.startIndexRebuild}

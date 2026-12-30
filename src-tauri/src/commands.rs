@@ -560,7 +560,7 @@ pub fn collect_system_font_families() -> Vec<String> {
         .filter(|name| !name.is_empty() && !name.starts_with('.'))
         .collect();
     families.sort_by_key(|a| a.to_lowercase());
-    families.dedup();
+    families.dedup_by(|a, b| a.to_lowercase() == b.to_lowercase());
     families
 }
 

@@ -171,6 +171,8 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
     onExportBackup: async () => null,
     onClearCache: async () => {},
     onOpenImportDialog: () => {},
+    systemFonts: null as readonly string[] | null,
+    onSystemFontsLoaded: () => {},
   };
 
   const tauriCaps = {
@@ -318,11 +320,10 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
         }}
         capabilities={tauriCaps}
         onUpdateSettings={async () => true}
-        onListSystemFonts={async () => ['Noto Serif JP', 'Noto Sans JP']}
+        systemFonts={['Noto Serif JP', 'Noto Sans JP']}
       />,
     );
     openAppearance();
-    // The list loads asynchronously — after it arrives the warning must be absent.
     await waitFor(() => {
       expect(screen.queryByRole('status')).toBeNull();
     });
@@ -330,31 +331,37 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
     expect(options.length).toBe(2);
   });
 
-  it('auto-loads system fonts on tauri via onListSystemFonts without any button', async () => {
-    const onListSystemFonts = vi.fn().mockResolvedValue(['Noto Sans JP']);
+  it('never shows the manual fetch button on tauri — candidates arrive via the controller-fed systemFonts prop', async () => {
     render(
       <SettingsDialog
         {...baseProps}
         settings={{ ...DEFAULT_APP_SETTINGS, readingFontFamily: 'custom' }}
         capabilities={tauriCaps}
         onUpdateSettings={async () => true}
-        onListSystemFonts={onListSystemFonts}
+        systemFonts={['Noto Sans JP']}
       />,
     );
     openAppearance();
-    await waitFor(() => {
-      expect(onListSystemFonts).toHaveBeenCalled();
-    });
     expect(screen.queryByRole('button', { name: 'PC のフォント一覧を取得' })).toBeNull();
+    await waitFor(() => {
+      const values = [...document.querySelectorAll('#vw-custom-font-list option')].map(
+        (o) => (o as HTMLOptionElement).value,
+      );
+      expect(values).toEqual(['Noto Sans JP']);
+    });
   });
 
-  it('shows the fetch button only when queryLocalFonts exists, populating deduped sorted candidates on success', async () => {
+  it('shows the fetch button only when queryLocalFonts exists, reporting deduped sorted candidates on success', async () => {
     const original = (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts;
-    (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts = async () => [
-      { family: 'ZzfontB' },
-      { family: 'ZzfontA' },
-      { family: 'ZzfontA' },
-    ];
+    // Receiver-strict mock: real Chromium throws `TypeError: Illegal invocation` when
+    // queryLocalFonts is called detached from `window` (Devin 5100493164).
+    (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts = async function (
+      this: unknown,
+    ) {
+      if (this !== window) throw new TypeError('Illegal invocation');
+      return [{ family: 'ZzfontB' }, { family: 'ZzfontA' }, { family: 'ZzfontA' }];
+    };
+    const onSystemFontsLoaded = vi.fn();
     try {
       render(
         <SettingsDialog
@@ -362,16 +369,14 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
           settings={{ ...DEFAULT_APP_SETTINGS, readingFontFamily: 'custom' }}
           capabilities={browserCaps}
           onUpdateSettings={async () => true}
+          onSystemFontsLoaded={onSystemFontsLoaded}
         />,
       );
       openAppearance();
       const fetchBtn = screen.getByRole('button', { name: 'PC のフォント一覧を取得' });
       fireEvent.click(fetchBtn);
       await waitFor(() => {
-        const values = [...document.querySelectorAll('#vw-custom-font-list option')].map(
-          (o) => (o as HTMLOptionElement).value,
-        );
-        expect(values).toEqual(['ZzfontA', 'ZzfontB']);
+        expect(onSystemFontsLoaded).toHaveBeenCalledWith(['ZzfontA', 'ZzfontB']);
       });
     } finally {
       if (original === undefined) {
@@ -398,7 +403,10 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
 
   it('degrades gracefully when queryLocalFonts is denied — manual input keeps working', async () => {
     const original = (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts;
-    (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts = async () => {
+    (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts = async function (
+      this: unknown,
+    ) {
+      if (this !== window) throw new TypeError('Illegal invocation');
       throw new DOMException('denied', 'NotAllowedError');
     };
     const onUpdateSettings = vi.fn().mockResolvedValue(true);
@@ -429,5 +437,66 @@ describe('SettingsDialog custom reading font (UI-4)', () => {
         (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts = original;
       }
     }
+  });
+
+  it('Escape on the custom font input during IME composition does not propagate or prevent the default cancel', () => {
+    render(
+      <SettingsDialog
+        {...baseProps}
+        settings={{ ...DEFAULT_APP_SETTINGS, readingFontFamily: 'custom' }}
+        capabilities={browserCaps}
+        onUpdateSettings={async () => true}
+      />,
+    );
+    openAppearance();
+    const input = screen.getByRole('combobox', { name: 'カスタムフォント名' });
+    const windowSpy = vi.fn();
+    window.addEventListener('keydown', windowSpy);
+    try {
+      fireEvent.compositionStart(input);
+      const duringComposition = fireEvent.keyDown(input, { key: 'Escape', keyCode: 229 });
+      // fireEvent returns false when preventDefault was called — the IME conversion
+      // cancel default action must remain intact…
+      expect(duringComposition).toBe(true);
+      // …but the event must not bubble to the app-level dialog-closing handler.
+      expect(windowSpy).not.toHaveBeenCalled();
+
+      fireEvent.compositionEnd(input);
+      fireEvent.keyDown(input, { key: 'Escape' });
+      expect(windowSpy).toHaveBeenCalled();
+    } finally {
+      window.removeEventListener('keydown', windowSpy);
+    }
+  });
+
+  it('dialog cancel during IME composition is consumed without closing; after compositionEnd it closes', () => {
+    const onClose = vi.fn();
+    render(
+      <SettingsDialog
+        {...baseProps}
+        settings={{ ...DEFAULT_APP_SETTINGS, readingFontFamily: 'custom' }}
+        capabilities={browserCaps}
+        onUpdateSettings={async () => true}
+        onClose={onClose}
+      />,
+    );
+    openAppearance();
+    const input = screen.getByRole('combobox', { name: 'カスタムフォント名' });
+    const dialogEl = document.querySelector('dialog');
+    expect(dialogEl).not.toBeNull();
+    if (!dialogEl) throw new Error('dialog element missing');
+
+    const dispatchCancel = () => {
+      // React's delegated onCancel listener picks up a bubbling cancel event;
+      // the composition state is what the handler branches on.
+      fireEvent(dialogEl, new Event('cancel', { cancelable: true, bubbles: true }));
+    };
+    fireEvent.compositionStart(input);
+    dispatchCancel();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.compositionEnd(input);
+    dispatchCancel();
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

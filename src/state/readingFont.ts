@@ -10,12 +10,21 @@
  * references (monospace / sans-serif / serif), the named font genuinely resolved.
  */
 
-const PROBE_STRING = 'mmmmllllwwwwあいうえお日本語テスト';
+// Multi-script probe: a script-specific font (e.g. CJK-only or Cyrillic-only faces)
+// must still produce a width delta when it genuinely resolves — measuring only Latin
+// would miss it, measuring only CJK would miss Latin-only faces.
+const PROBE_STRING = 'mmmmllllwwwwあいうえお日本語テスト한국어테스트صباحالخير';
 const GENERIC_REFERENCES = ['monospace', 'sans-serif', 'serif'] as const;
 
 export interface ReadingFontDetectionContext {
   /** Already-loaded OS font family list (Desktop IPC / queryLocalFonts). Wins first. */
   readonly systemFonts?: readonly string[] | null;
+  /**
+   * Optional extra probe text — e.g. the currently displayed body sample — appended
+   * to the built-in probe so fonts covering the actual reading text are not wrongly
+   * excluded when no OS list is available.
+   */
+  readonly sampleText?: string;
 }
 
 let probeContext: CanvasRenderingContext2D | null | undefined;
@@ -30,9 +39,9 @@ function getProbeContext(): CanvasRenderingContext2D | null {
   return probeContext;
 }
 
-function measureWidth(ctx: CanvasRenderingContext2D, fontFamily: string): number {
+function measureWidth(ctx: CanvasRenderingContext2D, fontFamily: string, probe: string): number {
   ctx.font = `16px ${fontFamily}`;
-  return ctx.measureText(PROBE_STRING).width;
+  return ctx.measureText(probe).width;
 }
 
 /**
@@ -67,8 +76,9 @@ export function isReadingFontInstalled(
 
   const ctx = typeof document !== 'undefined' ? getProbeContext() : null;
   if (ctx) {
+    const probe = context.sampleText ? PROBE_STRING + context.sampleText : PROBE_STRING;
     return GENERIC_REFERENCES.some(
-      (ref) => measureWidth(ctx, `"${name}", ${ref}`) !== measureWidth(ctx, ref),
+      (ref) => measureWidth(ctx, `"${name}", ${ref}`, probe) !== measureWidth(ctx, ref, probe),
     );
   }
 

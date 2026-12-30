@@ -3723,6 +3723,10 @@ dialog.vw-alert-dialog::backdrop {
     justify-content: flex-start;
   }
 
+  .vw-settings-font-warning {
+    grid-column: 1;
+  }
+
   .vw-settings-inline > .vw-text-input-frame {
     flex: 0 1 auto;
     width: 220px;

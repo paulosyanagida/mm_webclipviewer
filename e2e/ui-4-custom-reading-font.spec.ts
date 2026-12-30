@@ -184,11 +184,21 @@ for (const target of TARGETS) {
       // Success path — mocked queryLocalFonts returns families.
       const ctxOk = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       await ctxOk.addInitScript(() => {
-        (window as unknown as { queryLocalFonts: unknown }).queryLocalFonts = async () => [
-          { family: 'Zzui4MockFontB', fullName: '', postscriptName: '', style: '' },
-          { family: 'Zzui4MockFontA', fullName: '', postscriptName: '', style: '' },
-          { family: 'Zzui4MockFontA', fullName: '', postscriptName: '', style: '' },
-        ];
+        // Receiver-strict mock: real Chromium throws `TypeError: Illegal invocation`
+        // when queryLocalFonts is invoked detached from `window` (Devin 5100493164).
+        (window as unknown as { queryLocalFonts: unknown }).queryLocalFonts = async function (
+          this: unknown,
+        ) {
+          // Strict mode is required: classic-script sloppy functions coerce `this`
+          // to window even when detached, which would mask the defect.
+
+          if (this !== window) throw new TypeError('Illegal invocation');
+          return [
+            { family: 'Zzui4MockFontB', fullName: '', postscriptName: '', style: '' },
+            { family: 'Zzui4MockFontA', fullName: '', postscriptName: '', style: '' },
+            { family: 'Zzui4MockFontA', fullName: '', postscriptName: '', style: '' },
+          ];
+        };
       });
       const pageOk = await ctxOk.newPage();
       await pageOk.goto(baseUrl, { waitUntil: 'domcontentloaded' });
@@ -215,7 +225,10 @@ for (const target of TARGETS) {
       // Denial path — mocked rejection degrades to manual input without crashing.
       const ctxNg = await browser.newContext({ viewport: { width: 1440, height: 900 } });
       await ctxNg.addInitScript(() => {
-        (window as unknown as { queryLocalFonts: unknown }).queryLocalFonts = async () => {
+        (window as unknown as { queryLocalFonts: unknown }).queryLocalFonts = async function (
+          this: unknown,
+        ) {
+          if (this !== window) throw new TypeError('Illegal invocation');
           throw new DOMException('denied', 'NotAllowedError');
         };
       });
@@ -270,13 +283,51 @@ for (const target of TARGETS) {
             .getByRole('group', { name: '本文書体' })
             .getByRole('button', { name: 'PC のフォント…' })
             .click();
-          await expect(dialog.getByRole('combobox', { name: 'カスタムフォント名' })).toBeVisible();
+          const input = dialog.getByRole('combobox', { name: 'カスタムフォント名' });
+          await expect(input).toBeVisible();
+          // Commit a phantom font so the warning actually renders at this width —
+          // at <= 720px the row grid collapses to one column and the warning must
+          // follow it instead of creating an implicit second column.
+          await input.fill('NoSuchFontUI4Test999');
+          await input.press('Enter');
+          const warning = dialog.getByRole('status');
+          await expect(warning).toContainText('このPCに見つかりません');
           const overflow = await page.evaluate(
             () => document.documentElement.scrollWidth - window.innerWidth,
           );
           expect(overflow, `no horizontal overflow at ${width}px in ${theme}`).toBeLessThanOrEqual(
             0,
           );
+          const warningFits = await page.evaluate(() => {
+            const w = document.querySelector('.vw-settings-font-warning');
+            const body = document.querySelector('.vw-settings-body');
+            if (!w || !body) return { present: false, fits: false, tracks: 0 };
+            const wr = w.getBoundingClientRect();
+            const br = body.getBoundingClientRect();
+            const row = w.closest('.vw-settings-row');
+            const tracks = row
+              ? getComputedStyle(row).gridTemplateColumns.split(' ').filter(Boolean).length
+              : 0;
+            return {
+              present: true,
+              fits: wr.right <= br.right + 1 && wr.left >= br.left - 1 && wr.width > 0,
+              tracks,
+            };
+          });
+          expect(warningFits.present, 'warning element exists').toBe(true);
+          expect(
+            warningFits.fits,
+            `warning stays inside the settings body at ${width}px in ${theme}`,
+          ).toBe(true);
+          if (width <= 720) {
+            // The row collapses to one column at narrow widths — the warning must
+            // follow it. `grid-column: 2` would create an implicit second track and
+            // crush the input column (185px instead of the full row width).
+            expect(
+              warningFits.tracks,
+              `warning row stays single-column at ${width}px in ${theme}`,
+            ).toBe(1);
+          }
           await page.keyboard.press('Escape');
           await expect(dialog).toHaveCount(0);
         }

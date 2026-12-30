@@ -44,8 +44,15 @@ export interface SettingsDialogProps {
   readonly onClearCache: () => Promise<void>;
   readonly onStartIndexRebuild?: () => Promise<boolean>;
   readonly onOpenImportDialog: () => void;
-  /** UI-4: Desktop-only IPC font listing; absent in browser runtimes. */
-  readonly onListSystemFonts?: (() => Promise<readonly string[]>) | undefined;
+  /**
+   * UI-4: OS font families — single source of truth owned by the viewer controller
+   * (Desktop IPC / queryLocalFonts results both land here). The body font
+   * application evaluates this same list, so the not-found warning can never
+   * disagree with what the body actually does.
+   */
+  readonly systemFonts?: readonly string[] | null;
+  /** UI-4: report a queryLocalFonts result back to the controller. */
+  readonly onSystemFontsLoaded?: (fonts: readonly string[]) => void;
 }
 
 /**
@@ -66,7 +73,8 @@ export function SettingsDialog({
   onClearCache,
   onStartIndexRebuild,
   onOpenImportDialog,
-  onListSystemFonts,
+  systemFonts = null,
+  onSystemFontsLoaded = () => {},
 }: SettingsDialogProps) {
   const [category, setCategory] = useState<SettingsCategory>('content');
   const [editorCmd, setEditorCmd] = useState(settings.externalEditorCommand);
@@ -80,7 +88,6 @@ export function SettingsDialog({
   const editorInputVersionRef = useRef(0);
   // UI-4 custom reading font state.
   const [customFontDraft, setCustomFontDraft] = useState(settings.readingFontCustom);
-  const [systemFonts, setSystemFonts] = useState<readonly string[] | null>(null);
   const [fontListError, setFontListError] = useState(false);
   const customFontCompositionRef = useRef(false);
 
@@ -131,25 +138,11 @@ export function SettingsDialog({
     window.setTimeout(() => closeBtnRef.current?.focus(), 0);
   }, [open]);
 
-  // UI-4: Desktop auto-loads the OS font list once the custom row appears (no user
-  // activation needed over IPC). Browser runtimes never auto-call queryLocalFonts —
-  // it requires transient user activation, so it stays behind the fetch button.
+  // UI-4: the OS font list is loaded by the viewer controller through the real
+  // backend (production never passes a backend prop to App, so any dialog-side
+  // loading through props was dead code). Browser runtimes still need transient
+  // user activation for queryLocalFonts — that stays behind the fetch button below.
   const customFontActive = settings.readingFontFamily === 'custom';
-  useEffect(() => {
-    if (!customFontActive || systemFonts !== null) return;
-    if (capabilities?.runtime !== 'tauri' || !onListSystemFonts) return;
-    let active = true;
-    onListSystemFonts()
-      .then((fonts) => {
-        if (active) setSystemFonts(fonts);
-      })
-      .catch(() => {
-        // Listing failure is non-fatal — manual input always remains available.
-      });
-    return () => {
-      active = false;
-    };
-  }, [customFontActive, systemFonts, capabilities?.runtime, onListSystemFonts]);
 
   if (!open) return null;
 
@@ -189,11 +182,13 @@ export function SettingsDialog({
     ).queryLocalFonts;
     if (!queryLocalFonts) return;
     try {
-      const fonts = await queryLocalFonts();
+      // `window` must stay the receiver — detached invocation throws
+      // `TypeError: Illegal invocation` in real Chromium (Devin 5100493164).
+      const fonts = await queryLocalFonts.call(window);
       const families = [...new Set(fonts.map((f) => f.family).filter(Boolean))].sort((a, b) =>
         a.toLowerCase().localeCompare(b.toLowerCase()),
       );
-      setSystemFonts(families);
+      onSystemFontsLoaded(families);
       setFontListError(false);
     } catch {
       // NotAllowedError / SecurityError — degrade to manual input with inline guidance.
@@ -211,6 +206,13 @@ export function SettingsDialog({
   };
 
   const handleCustomFontKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    // IME conversion-in-progress: Escape belongs to the IME's conversion cancel.
+    // Stop it from reaching the app-level dialog-closing handler, but never
+    // preventDefault — the native conversion cancel must still happen (Devin 5100493623).
+    if (e.key === 'Escape' && (e.nativeEvent.isComposing || customFontCompositionRef.current)) {
+      e.stopPropagation();
+      return;
+    }
     if (e.key === 'Enter' && !e.nativeEvent.isComposing && !customFontCompositionRef.current) {
       e.preventDefault();
       commitCustomFont();
@@ -235,6 +237,10 @@ export function SettingsDialog({
   };
 
   const handleEditorCmdKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape' && (e.nativeEvent.isComposing || editorCompositionRef.current)) {
+      e.stopPropagation();
+      return;
+    }
     if (
       !isEditorEndNavigationKey(e) ||
       e.shiftKey ||
@@ -353,6 +359,9 @@ export function SettingsDialog({
         // The app-level Escape ordering (dialogs first, selection last) stays intact —
         // prevent the native close so React state remains the single source of truth.
         e.preventDefault();
+        // An Escape that merely cancels an in-progress IME conversion must not close
+        // the dialog (Devin 5100493623).
+        if (customFontCompositionRef.current || editorCompositionRef.current) return;
         onClose();
       }}
     >
@@ -647,18 +656,15 @@ export function SettingsDialog({
                     <span className="vw-settings-label" id="vw-set-custom-font-label">
                       カスタムフォント
                     </span>
-                    <p className="vw-settings-desc">
-                      この PC にインストール済みのフォント名を指定します。本文だけに適用され、UI
-                      の書体は変わりません。
-                    </p>
                     <div className="vw-settings-inline">
                       <div className="vw-text-input-frame">
                         <input
                           type="text"
                           className="vw-inline-input"
                           aria-label="カスタムフォント名"
+                          title="この PC にインストール済みのフォント名を指定します。本文だけに適用され、UI の書体は変わりません。"
                           list="vw-custom-font-list"
-                          placeholder="フォント名（例: Noto Serif JP）"
+                          placeholder="フォント名（例: Noto Serif JP）— 本文のみに適用"
                           value={customFontDraft}
                           onChange={(e) => setCustomFontDraft(e.target.value)}
                           onKeyDown={handleCustomFontKeyDown}
