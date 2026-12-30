@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { DEFAULT_APP_SETTINGS } from '../src/core/types/clip';
 import { SettingsDialog } from '../src/ui/SettingsDialog';
@@ -129,5 +129,36 @@ describe('SettingsDialog persistence failure surfacing (REQ-NFR-02)', () => {
       expect(screen.getByText(/設定の保存に失敗しました/)).toBeTruthy();
     });
     expect(screen.queryByText(/外部エディター設定を保存しました/)).toBeNull();
+  });
+});
+
+describe('SettingsDialog appearance groups (Codex P2 — accessible names)', () => {
+  it('exposes テーマ / 読書文字サイズ / 本文書体 as named groups containing their segment buttons', () => {
+    render(
+      <SettingsDialog
+        open
+        settings={DEFAULT_APP_SETTINGS}
+        capabilities={null}
+        lastBackup={null}
+        onClose={() => {}}
+        onUpdateSettings={async () => true}
+        onExportBackup={async () => null}
+        onClearCache={async () => {}}
+        onOpenImportDialog={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '表示' }));
+
+    const themeGroup = screen.getByRole('group', { name: 'テーマ' });
+    expect(within(themeGroup).getByRole('button', { name: 'Dark' })).toBeInTheDocument();
+    expect(within(themeGroup).getByRole('button', { name: 'Light' })).toBeInTheDocument();
+
+    const sizeGroup = screen.getByRole('group', { name: '読書文字サイズ' });
+    expect(within(sizeGroup).getByRole('button', { name: '18px' })).toBeInTheDocument();
+
+    const fontGroup = screen.getByRole('group', { name: '本文書体' });
+    expect(within(fontGroup).getByRole('button', { name: 'ゴシック' })).toBeInTheDocument();
+    expect(within(fontGroup).getByRole('button', { name: '明朝' })).toBeInTheDocument();
   });
 });

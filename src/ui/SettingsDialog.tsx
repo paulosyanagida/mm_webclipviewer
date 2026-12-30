@@ -480,9 +480,12 @@ export function SettingsDialog({
             {category === 'appearance' && (
               <div className="vw-settings-sec">
                 <div className="vw-settings-row">
-                  <span className="vw-settings-label">テーマ</span>
+                  <span className="vw-settings-label" id="vw-set-theme-label">
+                    テーマ
+                  </span>
                   <div className="vw-settings-inline">
-                    <div className="vw-seg-group">
+                    {/* biome-ignore lint/a11y/useSemanticElements: role=group on the existing div preserves the row layout structure (fieldset/legend would alter the grid contract) */}
+                    <div className="vw-seg-group" role="group" aria-labelledby="vw-set-theme-label">
                       {(['Dark', 'Light'] as readonly ThemeMode[]).map((mode) => (
                         <button
                           key={mode}
@@ -501,9 +504,16 @@ export function SettingsDialog({
                 </div>
 
                 <div className="vw-settings-row">
-                  <span className="vw-settings-label">読書文字サイズ</span>
+                  <span className="vw-settings-label" id="vw-set-reading-size-label">
+                    読書文字サイズ
+                  </span>
                   <div className="vw-settings-inline">
-                    <div className="vw-seg-group">
+                    {/* biome-ignore lint/a11y/useSemanticElements: role=group on the existing div preserves the row layout structure (fieldset/legend would alter the grid contract) */}
+                    <div
+                      className="vw-seg-group"
+                      role="group"
+                      aria-labelledby="vw-set-reading-size-label"
+                    >
                       {READING_SIZES.map((size) => (
                         <button
                           key={size}
@@ -520,9 +530,16 @@ export function SettingsDialog({
                 </div>
 
                 <div className="vw-settings-row">
-                  <span className="vw-settings-label">本文書体</span>
+                  <span className="vw-settings-label" id="vw-set-reading-font-label">
+                    本文書体
+                  </span>
                   <div className="vw-settings-inline">
-                    <div className="vw-seg-group">
+                    {/* biome-ignore lint/a11y/useSemanticElements: role=group on the existing div preserves the row layout structure (fieldset/legend would alter the grid contract) */}
+                    <div
+                      className="vw-seg-group"
+                      role="group"
+                      aria-labelledby="vw-set-reading-font-label"
+                    >
                       {(
                         [
                           ['sans', 'ゴシック'],

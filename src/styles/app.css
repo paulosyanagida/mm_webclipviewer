@@ -717,29 +717,6 @@ button {
     inset: -11px -6px;
   }
 
-  /* UI-3B: coarse pointers have no hover — the quote toolbar pins open in-flow above
-     the blockquote (never overlapping the text) with 44px touch targets. */
-  .vw-block-float-bar {
-    position: static;
-    margin-bottom: 4px;
-    opacity: 1;
-    pointer-events: auto;
-    transform: none;
-    white-space: normal;
-    flex-wrap: wrap;
-  }
-
-  .vw-block-float-bar::after {
-    content: none;
-  }
-
-  .vw-block-float-bar .vw-swatch-btn,
-  .vw-block-float-bar .vw-qcard-mini-btn,
-  .vw-block-float-bar .vw-qcard-del {
-    min-inline-size: 44px;
-    min-block-size: 44px;
-  }
-
   .vw-view-seg button {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -2269,6 +2246,34 @@ button {
 .vw-qblock.is-flip .vw-qquote-wrap:focus-within > .vw-block-float-bar,
 .vw-qblock.is-flip .vw-block-float-bar.is-expanded {
   transform: translateY(0);
+}
+
+/* UI-3B: coarse pointers have no hover — the quote toolbar pins open in-flow above the
+   blockquote (never overlapping the text) with 44px touch targets. This block MUST stay
+   after the absolute-positioned base/flip rules above so it wins the cascade. */
+@media (pointer: coarse) {
+  .vw-block-float-bar,
+  .vw-qblock.is-flip .vw-block-float-bar {
+    position: static;
+    margin-bottom: 4px;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+    white-space: normal;
+    flex-wrap: wrap;
+  }
+
+  .vw-block-float-bar::after,
+  .vw-qblock.is-flip .vw-block-float-bar::after {
+    content: none;
+  }
+
+  .vw-block-float-bar .vw-swatch-btn,
+  .vw-block-float-bar .vw-qcard-mini-btn,
+  .vw-block-float-bar .vw-qcard-del {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
 }
 
 .vw-qcard-note-view {

@@ -1,4 +1,5 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import type { KeyboardEvent, ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   serializeQuotationMarkdown,
   stripQuotationMetaForClipboard,
@@ -124,7 +125,7 @@ export interface InspectorPaneProps {
 interface QuoteCardProps {
   readonly marker: Marker;
   readonly isFocused: boolean;
-  readonly flipBar: boolean;
+  readonly trailingInserter: ReactNode;
   readonly onChangeColor: (color: MarkerColor) => void;
   readonly onSaveQuoteNote: (note: string) => Promise<boolean> | boolean;
   readonly onDelete: () => void;
@@ -133,7 +134,7 @@ interface QuoteCardProps {
 function QuoteCard({
   marker,
   isFocused,
-  flipBar,
+  trailingInserter,
   onChangeColor,
   onSaveQuoteNote,
   onDelete,
@@ -142,6 +143,16 @@ function QuoteCard({
   const [editingNote, setEditingNote] = useState(false);
   const [draftNote, setDraftNote] = useState(marker.note ?? '');
   const cardRef = useRef<HTMLDivElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLDivElement>(null);
+  // UI-3B final: dynamic bar direction — the fixed idx===0 flip could not protect quotes
+  // scrolled to the canvas top edge, so the direction is measured per block on hover /
+  // focus / expansion / scroll. `--flip-part` reserves the flipped bar's drop zone so the
+  // following inserter row is never overlapped (see app.css).
+  const [flipDown, setFlipDown] = useState(false);
+  // Roving tabindex (REQ-KBD-03): exactly one toolbar button is in the Tab order; the
+  // active button is tracked by key so palette expansion never loses the position.
+  const [activeButtonKey, setActiveButtonKey] = useState<string | null>(null);
 
   useEffect(() => {
     setDraftNote(marker.note ?? '');
@@ -153,11 +164,85 @@ function QuoteCard({
     }
   }, [isFocused]);
 
+  const measureBarDirection = useCallback(() => {
+    const wrap = wrapRef.current;
+    const bar = barRef.current;
+    if (!wrap || !bar) return;
+    const canvas = wrap.closest('.vw-insp-canvas');
+    if (!canvas) return;
+    const spaceAbove = wrap.getBoundingClientRect().top - canvas.getBoundingClientRect().top;
+    // The bar is measurable even while transparent — opacity never affects layout.
+    const barHeight = Math.ceil(bar.getBoundingClientRect().height);
+    const needed = barHeight + 8;
+    setFlipDown(spaceAbove < needed);
+  }, []);
+
+  useEffect(() => {
+    measureBarDirection();
+    const wrap = wrapRef.current;
+    const canvas = wrap?.closest('.vw-insp-canvas');
+    if (!wrap || !canvas) return;
+    let raf = 0;
+    const onScrollOrResize = () => {
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(measureBarDirection);
+    };
+    // Measurement-only listeners — pointerenter/focusin never drive interaction, they
+    // just re-evaluate which direction the floating bar opens.
+    wrap.addEventListener('pointerenter', measureBarDirection);
+    wrap.addEventListener('focusin', measureBarDirection);
+    canvas.addEventListener('scroll', onScrollOrResize, { passive: true });
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      cancelAnimationFrame(raf);
+      wrap.removeEventListener('pointerenter', measureBarDirection);
+      wrap.removeEventListener('focusin', measureBarDirection);
+      canvas.removeEventListener('scroll', onScrollOrResize);
+      window.removeEventListener('resize', onScrollOrResize);
+    };
+  }, [measureBarDirection]);
+
+  // Palette expansion changes the bar height — re-measure after the layout commits.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: showAllColors is the intentional trigger — expansion changes the bar height, not the measurement logic
+  useEffect(() => {
+    measureBarDirection();
+  }, [measureBarDirection, showAllColors]);
+
   const visibleColors = showAllColors
     ? MARKER_COLORS
     : PRIMARY_COLORS.includes(marker.color)
       ? PRIMARY_COLORS
       : [...PRIMARY_COLORS, marker.color];
+
+  // Flattened toolbar button order: color swatches, the +12/− expander, memo, delete.
+  const toolbarKeys = [
+    ...visibleColors.map((c) => `sw-${c}`),
+    'expand',
+    ...(editingNote ? [] : ['memo']),
+    'del',
+  ];
+  const effectiveActiveKey =
+    activeButtonKey && toolbarKeys.includes(activeButtonKey) ? activeButtonKey : toolbarKeys[0];
+  const tabIndexFor = (key: string) => (key === effectiveActiveKey ? 0 : -1);
+  const onToolbarKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft' && e.key !== 'Home' && e.key !== 'End') {
+      return;
+    }
+    const targetKey = (e.target as HTMLElement).dataset?.tbkey;
+    const currentIndex = targetKey ? toolbarKeys.indexOf(targetKey) : -1;
+    if (currentIndex < 0) return;
+    e.preventDefault();
+    let nextIndex = currentIndex;
+    if (e.key === 'ArrowRight') nextIndex = (currentIndex + 1) % toolbarKeys.length;
+    if (e.key === 'ArrowLeft')
+      nextIndex = (currentIndex - 1 + toolbarKeys.length) % toolbarKeys.length;
+    if (e.key === 'Home') nextIndex = 0;
+    if (e.key === 'End') nextIndex = toolbarKeys.length - 1;
+    const nextKey = toolbarKeys[nextIndex] as string;
+    setActiveButtonKey(nextKey);
+    const nextButton = barRef.current?.querySelector<HTMLElement>(`[data-tbkey="${nextKey}"]`);
+    nextButton?.focus();
+  };
 
   const commitNote = () => {
     void Promise.resolve(onSaveQuoteNote(draftNote))
@@ -177,14 +262,16 @@ function QuoteCard({
   return (
     <div
       ref={cardRef}
-      className={`vw-qblock c-${marker.color}${isFocused ? ' is-focused' : ''}${flipBar ? ' is-flip' : ''}`}
+      className={`vw-qblock c-${marker.color}${isFocused ? ' is-focused' : ''}${flipDown ? ' is-flip' : ''}`}
       data-marker-id={marker.id}
     >
-      <div className="vw-qquote-wrap">
+      <div ref={wrapRef} className="vw-qquote-wrap">
         <div
+          ref={barRef}
           className={`vw-block-float-bar${showAllColors ? ' is-expanded' : ''}`}
           role="toolbar"
           aria-label="引用操作"
+          onKeyDown={onToolbarKeyDown}
         >
           <fieldset className="vw-qcard-colors" aria-label="マーカー色を変更">
             {visibleColors.map((c) => (
@@ -195,6 +282,9 @@ function QuoteCard({
                 aria-pressed={marker.color === c}
                 aria-label={`色を${COLOR_LABELS[c]}に変更`}
                 title={COLOR_LABELS[c]}
+                data-tbkey={`sw-${c}`}
+                tabIndex={tabIndexFor(`sw-${c}`)}
+                onFocus={() => setActiveButtonKey(`sw-${c}`)}
                 onClick={() => onChangeColor(c)}
               >
                 <span className={`vw-swatch sw-${c}`} aria-hidden="true" />
@@ -205,6 +295,9 @@ function QuoteCard({
               className="vw-qcard-mini-btn"
               aria-label={showAllColors ? '主要色に戻す' : '全12色を表示'}
               title={showAllColors ? '主要色に戻す' : '全12色を表示'}
+              data-tbkey="expand"
+              tabIndex={tabIndexFor('expand')}
+              onFocus={() => setActiveButtonKey('expand')}
               onClick={() => setShowAllColors((v) => !v)}
             >
               <span className="vw-control-label">{showAllColors ? '−' : '+12'}</span>
@@ -216,6 +309,9 @@ function QuoteCard({
               <button
                 type="button"
                 className="vw-qcard-mini-btn"
+                data-tbkey="memo"
+                tabIndex={tabIndexFor('memo')}
+                onFocus={() => setActiveButtonKey('memo')}
                 onClick={() => setEditingNote(true)}
               >
                 <span className="vw-control-label">{marker.note ? 'メモ編集' : 'メモを追加'}</span>
@@ -226,6 +322,9 @@ function QuoteCard({
               className="vw-qcard-del"
               aria-label="引用を削除"
               title="引用を削除（Z で元に戻す）"
+              data-tbkey="del"
+              tabIndex={tabIndexFor('del')}
+              onFocus={() => setActiveButtonKey('del')}
               onClick={onDelete}
             >
               <CloseIcon size={11} />
@@ -242,6 +341,8 @@ function QuoteCard({
               className="vw-qcard-note-input"
               aria-label="引用メモを編集"
               rows={2}
+              // biome-ignore lint/a11y/noAutofocus: intentional — entering memo edit mode moves focus into the editor per roving-tabindex exit
+              autoFocus
               value={draftNote}
               onChange={(e) => setDraftNote(e.target.value)}
               onBlur={commitNote}
@@ -269,6 +370,10 @@ function QuoteCard({
             </button>
           )
         )}
+        {/* The trailing inserter lives INSIDE the wrap: the flipped-down bar drops
+            `top: calc(100% + 4px)` below the whole wrap — geometrically clear of this
+            row with no measurement, no layout shift, and no click stealing. */}
+        {trailingInserter}
       </div>
     </div>
   );
@@ -877,17 +982,15 @@ export function InspectorPane({
         <div className="vw-scroll vw-insp-canvas vw-insp-canvas-quotes">
           {renderManualInserter(0)}
           {markers.map((marker, idx) => (
-            <Fragment key={marker.id}>
-              <QuoteCard
-                marker={marker}
-                isFocused={focusedMarkerId === marker.id}
-                flipBar={idx === 0}
-                onChangeColor={(color) => void onUpdateMarkerColor(item.id, marker.id, color)}
-                onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
-                onDelete={() => void onDeleteMarker(item.id, marker.id)}
-              />
-              {renderManualInserter(idx + 1)}
-            </Fragment>
+            <QuoteCard
+              key={marker.id}
+              marker={marker}
+              isFocused={focusedMarkerId === marker.id}
+              trailingInserter={renderManualInserter(idx + 1)}
+              onChangeColor={(color) => void onUpdateMarkerColor(item.id, marker.id, color)}
+              onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
+              onDelete={() => void onDeleteMarker(item.id, marker.id)}
+            />
           ))}
         </div>
       )}
