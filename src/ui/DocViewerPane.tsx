@@ -4,6 +4,7 @@ import {
   memo,
   type ReactNode,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -289,6 +290,19 @@ function DocViewerPaneImpl({
     if (pageDraft !== null) setPageDraft(null);
   }
 
+  const [menuAlignStart, setMenuAlignStart] = useState(false);
+  useLayoutEffect(() => {
+    if (!moreOpen) {
+      setMenuAlignStart(false);
+      return;
+    }
+    const menu = moreRef.current?.querySelector<HTMLElement>('.vw-menu');
+    if (!menu) return;
+    if (menu.getBoundingClientRect().left < 0) {
+      setMenuAlignStart(true);
+    }
+  }, [moreOpen]);
+
   useEffect(() => {
     if (!moreOpen) return;
     const onPointerDown = (e: PointerEvent) => {
@@ -337,10 +351,15 @@ function DocViewerPaneImpl({
     ? (activeBundleChild?.originalHtml ?? originalHtml ?? '')
     : (originalHtml ?? '');
 
+  // Narrow viewports never enter Split (REQ-SHELL-05b): the effective mode
+  // drives both the rendered body and the segmented control so they can never disagree.
+  const effectiveDocViewMode: DocViewMode =
+    isNarrow && docViewMode === 'split' ? 'md' : docViewMode;
+
   const srcdoc = useMemo(() => {
-    if (!item || (docViewMode !== 'html' && docViewMode !== 'split')) return '';
+    if (!item || (effectiveDocViewMode !== 'html' && effectiveDocViewMode !== 'split')) return '';
     return buildIsolatedHtmlSrcdoc(effectiveHtml, theme);
-  }, [docViewMode, effectiveHtml, item, theme]);
+  }, [effectiveDocViewMode, effectiveHtml, item, theme]);
 
   const isHtmlCapable = item?.format === 'html' || item?.format === 'bundle';
   const showOutlineTab = item?.format !== 'image' && item?.format !== 'video';
@@ -645,10 +664,10 @@ function DocViewerPaneImpl({
     }
     if (item.format === 'image') return renderImageSurface();
     if (item.format === 'video') return renderVideoSurface();
-    if (isHtmlCapable && docViewMode === 'html') {
+    if (isHtmlCapable && effectiveDocViewMode === 'html') {
       return <div className="vw-doc-html-wrap">{renderIsolatedHtmlFrame()}</div>;
     }
-    if (isHtmlCapable && docViewMode === 'split') {
+    if (isHtmlCapable && effectiveDocViewMode === 'split') {
       return (
         <div className="vw-doc-split">
           <div className="vw-doc-split-left">{renderIsolatedHtmlFrame()}</div>
@@ -684,20 +703,24 @@ function DocViewerPaneImpl({
             <button
               type="button"
               className="vw-doc-mode-seg-btn"
-              aria-pressed={docViewMode === 'html'}
+              aria-pressed={effectiveDocViewMode === 'html'}
               aria-label="元 HTML 表示"
               title="元 HTML 表示"
-              onClick={() => onSetDocViewMode('html')}
+              onClick={() => {
+                if (effectiveDocViewMode !== 'html') onSetDocViewMode('html');
+              }}
             >
               <span className="vw-control-label">HTML</span>
             </button>
             <button
               type="button"
               className="vw-doc-mode-seg-btn"
-              aria-pressed={docViewMode === 'md'}
+              aria-pressed={effectiveDocViewMode === 'md'}
               aria-label="Markdown 表示"
               title="Markdown 表示"
-              onClick={() => onSetDocViewMode('md')}
+              onClick={() => {
+                if (effectiveDocViewMode !== 'md') onSetDocViewMode('md');
+              }}
             >
               <span className="vw-control-label">MD</span>
             </button>
@@ -705,10 +728,12 @@ function DocViewerPaneImpl({
               <button
                 type="button"
                 className="vw-doc-mode-seg-btn"
-                aria-pressed={docViewMode === 'split'}
+                aria-pressed={effectiveDocViewMode === 'split'}
                 aria-label="並行表示（元 HTML と Markdown）"
                 title="並行表示（元 HTML と Markdown）"
-                onClick={() => onSetDocViewMode('split')}
+                onClick={() => {
+                  if (effectiveDocViewMode !== 'split') onSetDocViewMode('split');
+                }}
               >
                 <SplitIcon size={13} />
               </button>
@@ -855,7 +880,11 @@ function DocViewerPaneImpl({
                 <MoreHorizontalIcon size={13} />
               </button>
               {moreOpen && (
-                <div className="vw-menu" role="menu" aria-label="文書メニュー">
+                <div
+                  className={`vw-menu${menuAlignStart ? ' is-align-start' : ''}`}
+                  role="menu"
+                  aria-label="文書メニュー"
+                >
                   <button
                     type="button"
                     role="menuitem"

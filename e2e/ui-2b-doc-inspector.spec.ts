@@ -380,5 +380,232 @@ for (const target of TARGETS) {
       await expect(memoMenu).toBeHidden();
       await touch.close();
     });
+    test('fix-round 1: long unbroken code lines scroll inside the block without pushing the inspector out', async ({
+      page,
+    }) => {
+      for (const width of [1024, 1440] as const) {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+        await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+        await page.getByRole('button', { name: '引用タブ' }).click();
+        const aside = page.getByRole('complementary', { name: /インスペクター/ });
+        await expect(aside).toBeVisible();
+
+        // Inject a realistic long unbroken code line into the rendered article.
+        await page.evaluate(() => {
+          const article = document.querySelector('.vw-doc-article');
+          if (!article) return;
+          const pre = document.createElement('pre');
+          const code = document.createElement('code');
+          code.textContent = `SELECT ${'very_long_column_name,'.repeat(12)} FROM doc_bigrams;`;
+          pre.append(code);
+          article.append(pre);
+        });
+
+        const m = await page.evaluate(() => {
+          const asideEl = document.querySelector('.vw-insp-pane')?.getBoundingClientRect();
+          const pre = document.querySelector('.vw-doc-article pre');
+          const preRect = pre?.getBoundingClientRect();
+          return {
+            asideRight: asideEl?.right ?? 99999,
+            asideWidth: asideEl?.width ?? 0,
+            viewport: window.innerWidth,
+            docScrollWidth: document.documentElement.scrollWidth,
+            preScrollWidth: pre?.scrollWidth ?? 0,
+            preClientWidth: pre?.clientWidth ?? 0,
+            preRight: preRect?.right ?? 0,
+          };
+        });
+        expect(
+          m.docScrollWidth,
+          `no page-level horizontal overflow at ${width}`,
+        ).toBeLessThanOrEqual(width);
+        expect(
+          Math.round(m.asideRight),
+          `inspector stays inside viewport at ${width}`,
+        ).toBeLessThanOrEqual(width);
+        expect(Math.round(m.asideWidth), 'inspector keeps 280px').toBe(280);
+        // The long line is clipped inside the code block's own horizontal scroll area.
+        expect(m.preScrollWidth).toBeGreaterThan(m.preClientWidth);
+        expect(m.preRight).toBeLessThanOrEqual(width);
+
+        // The inspector remains operable — its center hit-tests to itself.
+        const hit = await page.evaluate(() => {
+          const asideEl = document.querySelector('.vw-insp-pane');
+          const r = asideEl?.getBoundingClientRect();
+          if (!asideEl || !r) return false;
+          const el = document.elementFromPoint(r.x + r.width / 2, r.y + 30);
+          return el ? asideEl.contains(el) : false;
+        });
+        expect(hit, 'inspector clickable at center').toBe(true);
+      }
+    });
+
+    test('fix-round 2: topbar wraps without overlap on fine pointers and keeps 36px at 1440', async ({
+      page,
+    }) => {
+      // Normal width: exactly one 36px row.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+      const barH = await page.evaluate(
+        () => document.querySelector('.vw-doc-topbar')?.getBoundingClientRect().height ?? 0,
+      );
+      expect(Math.round(barH), 'single-row 36px topbar at 1440').toBe(36);
+
+      // Narrow document panes on a FINE pointer: controls wrap without overlapping.
+      for (const width of [375, 700] as const) {
+        await page.setViewportSize({ width, height: 844 });
+        await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+        if (width === 375) {
+          await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+          await page.getByRole('option').first().click();
+          await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
+        } else {
+          await page.getByRole('option').first().click();
+          await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+        }
+
+        const hits = await page.evaluate(() => {
+          const labels = ['元 HTML 表示', 'Markdown 表示', 'お気に入り'];
+          return labels.map((label) => {
+            const btn = [...document.querySelectorAll('.vw-doc-topbar button')].find(
+              (el) => el.getAttribute('aria-label') === label,
+            );
+            const r = btn?.getBoundingClientRect();
+            if (!btn || !r) return { label, hit: false, overlap: true };
+            const el = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+            return { label, hit: el ? btn.contains(el) || el === btn : false };
+          });
+        });
+        for (const h of hits) {
+          expect(h.hit, `${h.label} center hit-tests to itself at ${width}px fine pointer`).toBe(
+            true,
+          );
+        }
+
+        // Clicking MD must not toggle the favorite state (no overlapped mis-hit).
+        const favBefore = await page
+          .getByRole('button', { name: 'お気に入り' })
+          .getAttribute('aria-pressed');
+        await page.getByRole('button', { name: 'Markdown 表示' }).click();
+        const favAfter = await page
+          .getByRole('button', { name: 'お気に入り' })
+          .getAttribute('aria-pressed');
+        expect(favAfter, 'favorite unchanged after MD click').toBe(favBefore);
+      }
+    });
+
+    test('fix-round 3: wrapped doc menu stays inside the viewport at coarse 580 and applies on click', async ({
+      browser,
+    }) => {
+      const context = await browser.newContext({
+        viewport: { width: 580, height: 844 },
+        hasTouch: true,
+        isMobile: true,
+      });
+      const page = await context.newPage();
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+      await page.getByRole('option').first().click();
+      await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
+
+      await page.getByRole('button', { name: 'その他の文書操作' }).click();
+      const menu = page.getByRole('menu', { name: '文書メニュー' });
+      await expect(menu).toBeVisible();
+      const m = await page.evaluate(() => {
+        const menuEl = document.querySelector('.vw-menu[aria-label="文書メニュー"]');
+        const item = [...(menuEl?.querySelectorAll('.vw-menu-row') ?? [])].find((el) =>
+          el.textContent?.includes('URL をコピー'),
+        );
+        const mr = menuEl?.getBoundingClientRect();
+        const ir = item?.getBoundingClientRect();
+        return {
+          menuX: mr?.x ?? -999,
+          menuRight: (mr?.x ?? 0) + (mr?.width ?? 9999),
+          itemX: ir?.x ?? -999,
+          itemRight: (ir?.x ?? 0) + (ir?.width ?? 9999),
+          viewport: window.innerWidth,
+        };
+      });
+      expect(m.menuX, 'menu left inside viewport').toBeGreaterThanOrEqual(0);
+      expect(m.menuRight, 'menu right inside viewport').toBeLessThanOrEqual(m.viewport);
+      expect(m.itemX, 'item left inside viewport').toBeGreaterThanOrEqual(0);
+      expect(m.itemRight, 'item right inside viewport').toBeLessThanOrEqual(m.viewport);
+      await menu.getByRole('menuitem', { name: 'URL をコピー' }).click();
+      await expect(menu).toBeHidden();
+      await context.close();
+    });
+
+    test('fix-round 4: re-selecting the active Split mode keeps the inspector and quote draft', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+
+      // Enter Split, then reopen the quotes inspector and start a manual quote draft.
+      await page.getByRole('button', { name: '並行表示（元 HTML と Markdown）' }).click();
+      await page.getByRole('button', { name: '引用タブ' }).click();
+      await expect(page.getByRole('complementary', { name: /インスペクター/ })).toBeVisible();
+      await page.getByRole('button', { name: '引用 2メニュー' }).click();
+      await page.getByRole('menuitem', { name: '手動引用を追加' }).click();
+      const draft = page.getByRole('textbox', { name: '手動引用を入力' });
+      await expect(draft).toBeVisible();
+      await draft.fill('下書き保持の確認テキスト');
+
+      // Re-clicking the already-selected Split segment must be a no-op.
+      await page.getByRole('button', { name: '並行表示（元 HTML と Markdown）' }).click();
+      await expect(
+        page.getByRole('complementary', { name: /インスペクター/ }),
+        'inspector stays open after seg re-click',
+      ).toBeVisible();
+      await expect(draft, 'draft survives seg re-click').toHaveValue('下書き保持の確認テキスト');
+
+      // The `3` keyboard shortcut while already in Split is a no-op as well.
+      await page.keyboard.press('3');
+      await expect(
+        page.getByRole('complementary', { name: /インスペクター/ }),
+        'inspector stays open after pressing 3 in Split',
+      ).toBeVisible();
+      await expect(draft, 'draft survives pressing 3').toHaveValue('下書き保持の確認テキスト');
+    });
+
+    test('fix-round 5: narrow never enters Split and wide Split auto-restores to MD on resize', async ({
+      page,
+    }) => {
+      // (a) narrow 390: pressing `3` must not enter Split — MD stays pressed.
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+      await page.getByRole('option').first().click();
+      await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
+      await page.keyboard.press('3');
+      await page.waitForTimeout(150);
+      await expect(page.locator('.vw-doc-split')).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Markdown 表示' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      // (b) wide Split -> resize to 390: auto-restores to single-column Markdown.
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+      await page.getByRole('button', { name: '並行表示（元 HTML と Markdown）' }).click();
+      await expect(page.locator('.vw-doc-split')).toBeVisible();
+      await page.setViewportSize({ width: 390, height: 844 });
+      // Narrow shows the list pane first — drill back into the document and verify
+      // the restored single-column Markdown surface.
+      await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+      await page.getByRole('option').first().click();
+      await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
+      await expect(page.locator('.vw-doc-split')).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Markdown 表示' })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+    });
   });
 }

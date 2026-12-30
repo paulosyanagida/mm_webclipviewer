@@ -103,6 +103,14 @@ export function App({ backend }: AppProps) {
       ? (state.bundleChildrenById[activeItem.id] ?? EMPTY_BUNDLE_CHILDREN)
       : EMPTY_BUNDLE_CHILDREN;
 
+  // REQ-SHELL-05b: narrow viewports never present Split — resizing into narrow while
+  // in Split auto-restores the single-column Markdown surface.
+  useEffect(() => {
+    if (viewport === 'narrow' && state.docViewMode === 'split') {
+      actions.setDocViewMode('md');
+    }
+  }, [actions, state.docViewMode, viewport]);
+
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
       actions.setLeftStage(1);
@@ -310,7 +318,7 @@ export function App({ backend }: AppProps) {
       } else if (e.key === '2' && isHtmlCapable) {
         e.preventDefault();
         ctx.actions.setDocViewMode('html');
-      } else if (e.key === '3' && isHtmlCapable) {
+      } else if (e.key === '3' && isHtmlCapable && ctx.viewport !== 'narrow') {
         e.preventDefault();
         ctx.actions.setDocViewMode('split');
       } else if (e.key === 'e' && currentItem) {

@@ -778,6 +778,17 @@ button {
   right: auto;
 }
 
+/* Document top bar menus cap at the viewport width and may flip to left alignment
+   when their trigger wraps to the row start (measured at runtime). */
+.vw-doc-topbar .vw-menu {
+  max-width: calc(100vw - 16px);
+}
+
+.vw-menu.is-align-start {
+  left: 0;
+  right: auto;
+}
+
 .vw-menu-row {
   width: 100%;
   min-height: 28px;
@@ -1274,12 +1285,14 @@ button {
 }
 
 .vw-doc-topbar {
-  height: var(--title-h);
-  padding: 0 12px;
+  min-height: var(--title-h);
+  padding: 4px 12px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   align-items: center;
   gap: 6px;
+  row-gap: 4px;
+  flex-wrap: wrap;
   background: var(--surface-base);
 }
 
@@ -1526,9 +1539,9 @@ button {
   display: inline-flex;
   align-items: center;
   gap: 1px;
-  padding: 1px;
+  padding: 0 1px;
   margin: 0;
-  min-inline-size: 0;
+  flex: none;
   background: var(--surface-field);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-medium);
@@ -2619,6 +2632,7 @@ button {
   position: relative;
   flex: 1;
   min-height: 0;
+  min-inline-size: 0;
   display: flex;
   flex-direction: column;
 }
@@ -3627,14 +3641,6 @@ dialog.vw-alert-dialog::backdrop {
   .vw-doc-mode-seg-btn {
     min-inline-size: 44px;
     min-block-size: 44px;
-  }
-
-  .vw-doc-topbar {
-    height: auto;
-    min-height: var(--title-h);
-    padding-block: 4px;
-    flex-wrap: wrap;
-    row-gap: 4px;
   }
 }
 
