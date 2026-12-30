@@ -9,6 +9,8 @@ import type {
   RuntimeCapabilities,
   ThemeMode,
 } from '../core/types/clip';
+import { sanitizeReadingFontCustom } from '../core/types/clip';
+import { isReadingFontInstalled } from '../state/readingFont';
 import { CloseIcon, DownloadIcon } from './icons';
 
 export type SettingsCategory = 'content' | 'raindrop' | 'sync_watch' | 'appearance' | 'data';
@@ -42,6 +44,8 @@ export interface SettingsDialogProps {
   readonly onClearCache: () => Promise<void>;
   readonly onStartIndexRebuild?: () => Promise<boolean>;
   readonly onOpenImportDialog: () => void;
+  /** UI-4: Desktop-only IPC font listing; absent in browser runtimes. */
+  readonly onListSystemFonts?: (() => Promise<readonly string[]>) | undefined;
 }
 
 /**
@@ -62,6 +66,7 @@ export function SettingsDialog({
   onClearCache,
   onStartIndexRebuild,
   onOpenImportDialog,
+  onListSystemFonts,
 }: SettingsDialogProps) {
   const [category, setCategory] = useState<SettingsCategory>('content');
   const [editorCmd, setEditorCmd] = useState(settings.externalEditorCommand);
@@ -73,6 +78,11 @@ export function SettingsDialog({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const editorCompositionRef = useRef(false);
   const editorInputVersionRef = useRef(0);
+  // UI-4 custom reading font state.
+  const [customFontDraft, setCustomFontDraft] = useState(settings.readingFontCustom);
+  const [systemFonts, setSystemFonts] = useState<readonly string[] | null>(null);
+  const [fontListError, setFontListError] = useState(false);
+  const customFontCompositionRef = useRef(false);
 
   // Latest-callback ref so the native listeners below never capture a stale onClose.
   const onCloseRef = useRef(onClose);
@@ -112,6 +122,7 @@ export function SettingsDialog({
     setEditorCmd(settings.externalEditorCommand);
     setDebounceMs(String(settings.watchDebounceMs));
     setMaxSizeMb(String(settings.maxImportSizeMb));
+    setCustomFontDraft(settings.readingFontCustom);
   }, [settings]);
 
   useEffect(() => {
@@ -119,6 +130,26 @@ export function SettingsDialog({
     setFeedback(null);
     window.setTimeout(() => closeBtnRef.current?.focus(), 0);
   }, [open]);
+
+  // UI-4: Desktop auto-loads the OS font list once the custom row appears (no user
+  // activation needed over IPC). Browser runtimes never auto-call queryLocalFonts —
+  // it requires transient user activation, so it stays behind the fetch button.
+  const customFontActive = settings.readingFontFamily === 'custom';
+  useEffect(() => {
+    if (!customFontActive || systemFonts !== null) return;
+    if (capabilities?.runtime !== 'tauri' || !onListSystemFonts) return;
+    let active = true;
+    onListSystemFonts()
+      .then((fonts) => {
+        if (active) setSystemFonts(fonts);
+      })
+      .catch(() => {
+        // Listing failure is non-fatal — manual input always remains available.
+      });
+    return () => {
+      active = false;
+    };
+  }, [customFontActive, systemFonts, capabilities?.runtime, onListSystemFonts]);
 
   if (!open) return null;
 
@@ -143,6 +174,56 @@ export function SettingsDialog({
         setFeedback('設定の保存に失敗しました');
       });
   };
+
+  const queryLocalFontsAvailable =
+    typeof window !== 'undefined' &&
+    typeof (window as unknown as { queryLocalFonts?: unknown }).queryLocalFonts === 'function';
+  const showFontFetchButton =
+    customFontActive && capabilities?.runtime !== 'tauri' && queryLocalFontsAvailable;
+
+  const handleFetchSystemFonts = async () => {
+    const queryLocalFonts = (
+      window as unknown as {
+        queryLocalFonts?: () => Promise<readonly { family: string }[]>;
+      }
+    ).queryLocalFonts;
+    if (!queryLocalFonts) return;
+    try {
+      const fonts = await queryLocalFonts();
+      const families = [...new Set(fonts.map((f) => f.family).filter(Boolean))].sort((a, b) =>
+        a.toLowerCase().localeCompare(b.toLowerCase()),
+      );
+      setSystemFonts(families);
+      setFontListError(false);
+    } catch {
+      // NotAllowedError / SecurityError — degrade to manual input with inline guidance.
+      setFontListError(true);
+    }
+  };
+
+  const commitCustomFont = () => {
+    if (customFontCompositionRef.current) return;
+    const sanitized = sanitizeReadingFontCustom(customFontDraft);
+    setCustomFontDraft(sanitized);
+    if (sanitized !== settings.readingFontCustom) {
+      applyInstantSettings({ readingFontCustom: sanitized });
+    }
+  };
+
+  const handleCustomFontKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing && !customFontCompositionRef.current) {
+      e.preventDefault();
+      commitCustomFont();
+    }
+  };
+
+  // The not-found warning only evaluates the COMMITTED name, and prefers the loaded
+  // OS font list (ground truth) before the canvas measurement fallback.
+  const committedCustom = settings.readingFontCustom.trim();
+  const customFontMissing =
+    customFontActive &&
+    committedCustom.length > 0 &&
+    !isReadingFontInstalled(committedCustom, { systemFonts });
 
   const handleSaveEditorCmd = async () => {
     const trimmed = editorCmd.trim();
@@ -544,6 +625,7 @@ export function SettingsDialog({
                         [
                           ['sans', 'ゴシック'],
                           ['serif', '明朝'],
+                          ['custom', 'PC のフォント…'],
                         ] as readonly (readonly [ReadingFontFamily, string])[]
                       ).map(([family, label]) => (
                         <button
@@ -559,6 +641,66 @@ export function SettingsDialog({
                     </div>
                   </div>
                 </div>
+
+                {customFontActive && (
+                  <div className="vw-settings-row">
+                    <span className="vw-settings-label" id="vw-set-custom-font-label">
+                      カスタムフォント
+                    </span>
+                    <p className="vw-settings-desc">
+                      この PC にインストール済みのフォント名を指定します。本文だけに適用され、UI
+                      の書体は変わりません。
+                    </p>
+                    <div className="vw-settings-inline">
+                      <div className="vw-text-input-frame">
+                        <input
+                          type="text"
+                          className="vw-inline-input"
+                          aria-label="カスタムフォント名"
+                          list="vw-custom-font-list"
+                          placeholder="フォント名（例: Noto Serif JP）"
+                          value={customFontDraft}
+                          onChange={(e) => setCustomFontDraft(e.target.value)}
+                          onKeyDown={handleCustomFontKeyDown}
+                          onCompositionStart={() => {
+                            customFontCompositionRef.current = true;
+                          }}
+                          onCompositionEnd={() => {
+                            customFontCompositionRef.current = false;
+                          }}
+                          onBlur={() => {
+                            customFontCompositionRef.current = false;
+                            commitCustomFont();
+                          }}
+                        />
+                      </div>
+                      {showFontFetchButton && (
+                        <button
+                          type="button"
+                          className="vw-btn"
+                          onClick={() => void handleFetchSystemFonts()}
+                        >
+                          <span className="vw-control-label">PC のフォント一覧を取得</span>
+                        </button>
+                      )}
+                      <datalist id="vw-custom-font-list">
+                        {(systemFonts ?? []).map((family) => (
+                          <option key={family} value={family} />
+                        ))}
+                      </datalist>
+                    </div>
+                    {fontListError && (
+                      <p className="vw-settings-desc">
+                        フォント一覧を取得できませんでした。フォント名を直接入力できます。
+                      </p>
+                    )}
+                    {customFontMissing && (
+                      <p className="vw-settings-font-warning" role="status">
+                        このPCに見つかりません
+                      </p>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 

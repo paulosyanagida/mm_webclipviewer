@@ -48,6 +48,7 @@ import {
   type UndoEntry,
   type UndoStackState,
 } from '../core/undo/undoStack';
+import { buildReadingFontCssValue, isReadingFontInstalled } from './readingFont';
 
 export type LeftStage = 2 | 1 | 0;
 
@@ -585,12 +586,37 @@ export function useViewerController(injectedBackend?: BackendPort): {
     };
   }, [backend]);
 
-  // Apply theme, reading font size (16/17/18px), and font family (sans/serif) to document root
+  // Apply theme, reading font size (16/17/18px), and font family to the document root.
+  // UI-4: a custom family applies only when the name is non-empty AND verifiably
+  // installed on this device — anything else falls back to the default gothic so a
+  // missing or phantom font never degrades body rendering. The custom family reaches
+  // `.vw-doc-article` alone; UI chrome is untouched (ADR-13/14/15).
   useEffect(() => {
     document.documentElement.dataset.theme = settings.theme;
     document.documentElement.style.setProperty('--reading-size', `${settings.readingFontSize}px`);
-    document.documentElement.dataset.readingFont = settings.readingFontFamily;
-  }, [settings.readingFontFamily, settings.readingFontSize, settings.theme]);
+    const family = settings.readingFontFamily;
+    if (family === 'custom') {
+      const name = settings.readingFontCustom.trim();
+      if (name && isReadingFontInstalled(name)) {
+        document.documentElement.dataset.readingFont = 'custom';
+        document.documentElement.style.setProperty(
+          '--reading-font-custom',
+          buildReadingFontCssValue(name),
+        );
+      } else {
+        document.documentElement.dataset.readingFont = 'sans';
+        document.documentElement.style.removeProperty('--reading-font-custom');
+      }
+    } else {
+      document.documentElement.dataset.readingFont = family;
+      document.documentElement.style.removeProperty('--reading-font-custom');
+    }
+  }, [
+    settings.readingFontFamily,
+    settings.readingFontCustom,
+    settings.readingFontSize,
+    settings.theme,
+  ]);
 
   useEffect(() => {
     saveStoredPaneWidths(paneWidths);

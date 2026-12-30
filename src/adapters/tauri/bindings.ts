@@ -132,6 +132,7 @@ export interface TauriIpcBindings {
   applyPatch(patch: WebclipPatch): Promise<PatchApplyReport>;
   getAppSettings(): Promise<AppSettings>;
   saveAppSettings(settings: AppSettings): Promise<AppSettings>;
+  listSystemFonts(): Promise<readonly string[]>;
   exportBackup(): Promise<BackupResult>;
   clearCache(): Promise<void>;
   getIndexRebuildStatus(): Promise<IndexRebuildStatus>;
@@ -616,6 +617,13 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
     },
     async saveAppSettings(settings: AppSettings) {
       return assertAppSettings(await invoker<unknown>('save_app_settings', { settings }));
+    },
+    async listSystemFonts() {
+      const val = await invoker<unknown>('list_system_fonts');
+      if (!Array.isArray(val) || val.some((f) => typeof f !== 'string')) {
+        throw new Error('[IPC-CONTRACT] Expected list_system_fonts to return string[]');
+      }
+      return val as readonly string[];
     },
     async exportBackup() {
       return assertBackupResult(await invoker<unknown>('export_backup'));

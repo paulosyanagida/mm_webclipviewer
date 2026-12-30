@@ -2542,11 +2542,12 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 16..=18 => settings.reading_font_size,
                 _ => 17,
             },
-            reading_font_family: if settings.reading_font_family == "serif" {
-                "serif".into()
-            } else {
-                "sans".into()
+            reading_font_family: match settings.reading_font_family.as_str() {
+                "serif" => "serif".into(),
+                "custom" => "custom".into(),
+                _ => "sans".into(),
             },
+            reading_font_custom: sanitize_reading_font_custom(&settings.reading_font_custom),
             external_editor_command: settings.external_editor_command.trim().to_string(),
             watch_debounce_ms: settings.watch_debounce_ms.clamp(100, 5000),
             max_import_size_mb: settings.max_import_size_mb.clamp(1, 2048),
@@ -2562,6 +2563,21 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         )?;
         Ok(normalized)
     }
+}
+
+/// UI-4: sanitize the user-supplied custom reading-font family name before it is
+/// persisted. The value ends up inside a CSS custom property on the frontend, so CSS
+/// structure-breaking characters (`;`, `{`, `}`, `\\`, `"`, `'`) and control
+/// characters (including newlines) are stripped, the result trimmed and capped at 128
+/// characters. Kept in sync with `sanitizeReadingFontCustom` in `src/core/types/clip.ts`.
+fn sanitize_reading_font_custom(raw: &str) -> String {
+    const MAX_LEN: usize = 128;
+    let stripped: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, ';' | '{' | '}' | '\\' | '"' | '\''))
+        .collect();
+    let trimmed = stripped.trim();
+    trimmed.chars().take(MAX_LEN).collect()
 }
 
 const SQL_IN_CHUNK: usize = 500;
@@ -3351,5 +3367,92 @@ mod tests {
             )
             .expect("update content projection");
         assert_invalidated(&store, "update_item_content_projection");
+    }
+    #[test]
+    fn ui4_pre_ui4_settings_json_without_reading_font_custom_deserializes_with_defaults() {
+        // Backward-compatibility lock: a pre-UI-4 `viewer_settings` payload lacks
+        // `readingFontCustom`. Without serde defaults the whole struct would fall back
+        // to `Default`, silently resetting theme/externalEditorCommand on upgrade.
+        let pre_ui4_json = r#"{
+            "theme": "Light",
+            "readingFontSize": 18,
+            "readingFontFamily": "serif",
+            "externalEditorCommand": "code --wait",
+            "watchDebounceMs": 500,
+            "maxImportSizeMb": 200
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(pre_ui4_json).expect("pre-UI-4 JSON must deserialize");
+        assert_eq!(parsed.theme, "Light");
+        assert_eq!(parsed.reading_font_size, 18);
+        assert_eq!(parsed.reading_font_family, "serif");
+        assert_eq!(parsed.external_editor_command, "code --wait");
+        assert_eq!(parsed.watch_debounce_ms, 500);
+        assert_eq!(parsed.max_import_size_mb, 200);
+        assert_eq!(parsed.reading_font_custom, "");
+    }
+
+    #[test]
+    fn ui4_custom_reading_font_round_trips_through_state_db() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("state.db");
+        let mut store = StateStore::open_file(&db_path).expect("open state.db");
+        let mut settings = store.get_app_settings().expect("default settings");
+        settings.reading_font_family = "custom".into();
+        settings.reading_font_custom = "Hiragino Mincho ProN".into();
+        let saved = store
+            .save_app_settings(&settings)
+            .expect("save custom font");
+        assert_eq!(saved.reading_font_family, "custom");
+        assert_eq!(saved.reading_font_custom, "Hiragino Mincho ProN");
+
+        // Re-open the database to prove persistence across restarts.
+        drop(store);
+        let reopened = StateStore::open_file(&db_path).expect("reopen state.db");
+        let loaded = reopened.get_app_settings().expect("load settings");
+        assert_eq!(loaded.reading_font_family, "custom");
+        assert_eq!(loaded.reading_font_custom, "Hiragino Mincho ProN");
+    }
+
+    #[test]
+    fn ui4_save_app_settings_normalizes_family_and_sanitizes_custom_name() {
+        let dir = tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+
+        // Unknown family falls back to sans.
+        let unknown = AppSettings {
+            reading_font_family: "monospace".into(),
+            ..AppSettings::default()
+        };
+        let saved = store
+            .save_app_settings(&unknown)
+            .expect("save unknown family");
+        assert_eq!(saved.reading_font_family, "sans");
+
+        // CSS-injection characters are stripped and the value is trimmed.
+        let hostile = AppSettings {
+            reading_font_family: "custom".into(),
+            reading_font_custom: "  evil\"; } body { color: red\n".into(),
+            ..AppSettings::default()
+        };
+        let saved = store
+            .save_app_settings(&hostile)
+            .expect("save hostile font");
+        assert_eq!(saved.reading_font_family, "custom");
+        assert!(!saved.reading_font_custom.contains(';'));
+        assert!(!saved.reading_font_custom.contains('{'));
+        assert!(!saved.reading_font_custom.contains('}'));
+        assert!(!saved.reading_font_custom.contains('\"'));
+        assert!(!saved.reading_font_custom.contains('\n'));
+        assert_eq!(saved.reading_font_custom, saved.reading_font_custom.trim());
+
+        // Length is capped at 128 characters.
+        let long = AppSettings {
+            reading_font_family: "custom".into(),
+            reading_font_custom: "a".repeat(200),
+            ..AppSettings::default()
+        };
+        let saved = store.save_app_settings(&long).expect("save long font");
+        assert_eq!(saved.reading_font_custom.len(), 128);
     }
 }

@@ -1,4 +1,4 @@
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { BackendPort } from '../core/ports/backend';
 import type { BundleChild, MarkerColor } from '../core/types/clip';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
@@ -60,6 +60,13 @@ export function App({ backend }: AppProps) {
       if (state.settingsOpen) actions.setSettingsOpen(false);
     },
   };
+
+  // UI-4: stable callback identity — the settings dialog auto-load effect depends on it.
+  const listSystemFonts = useMemo(() => {
+    const fn = backend?.listSystemFonts?.bind(backend);
+    if (!fn) return undefined;
+    return () => fn();
+  }, [backend]);
 
   useEffect(() => {
     const onResize = () => setViewport(getViewportTier());
@@ -205,6 +212,8 @@ export function App({ backend }: AppProps) {
       if ((e.metaKey || e.ctrlKey) && e.key === ',') {
         e.preventDefault();
         clearGChord();
+        // Never interrupt the permanent-delete confirmation (UI-4 review follow-up).
+        if (!ctx.settingsOpen && ctx.purgeDialogItems) return;
         ctx.actions.setSettingsOpen(!ctx.settingsOpen);
         return;
       }
@@ -799,6 +808,7 @@ export function App({ backend }: AppProps) {
         indexRebuildStatus={state.indexRebuildStatus}
         onClose={() => actions.setSettingsOpen(false)}
         onUpdateSettings={actions.updateSettings}
+        onListSystemFonts={listSystemFonts}
         onExportBackup={actions.exportBackup}
         onClearCache={actions.clearCache}
         onStartIndexRebuild={actions.startIndexRebuild}

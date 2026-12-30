@@ -6049,6 +6049,7 @@ mod tests {
                 theme: "Light".into(),
                 reading_font_size: 18,
                 reading_font_family: "serif".into(),
+                reading_font_custom: String::new(),
                 external_editor_command: "mm_editor".into(),
                 watch_debounce_ms: 300,
                 max_import_size_mb: 100,

@@ -12,6 +12,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+fontdb = "0.24.0"
 tauri = { version = "2", features = [] }
 webclip-core = { path = "crates/webclip-core" }
 

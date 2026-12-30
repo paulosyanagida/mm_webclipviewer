@@ -103,6 +103,7 @@ pub fn run() {
             commands::check_external_note_change,
             commands::resolve_note_conflict,
             commands::get_app_settings,
+            commands::list_system_fonts,
             commands::save_app_settings,
             commands::export_backup,
             commands::clear_cache,
