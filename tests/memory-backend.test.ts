@@ -598,7 +598,7 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     expectBothDuplicates(await backend.getMarkers(secondId));
   });
 
-  it('reports Portable mode until Workspace mode is implemented, even when the browser exposes FS Access (REQ-DUAL-03a/03c)', () => {
+  it('stays Portable runtime while advertising Workspace upgradability only when the browser exposes FS Access (REQ-DUAL-03a/03c, Slice 3.2A)', () => {
     const picker = () => Promise.resolve({});
     Object.defineProperty(window, 'showDirectoryPicker', {
       configurable: true,
@@ -607,9 +607,13 @@ describe('REQ-DUAL-01/03: MemoryBackend (Single-HTML BackendPort contract)', () 
     try {
       const capabilities = new MemoryBackend().capabilities();
       expect(capabilities.runtime).toBe('singlehtml-memory');
-      expect(capabilities.canOpenLocalFolder).toBe(false);
+      // Slice 3.2A: Chromium desktops can upgrade into Workspace mode, so the capability
+      // advertises availability while the runtime itself remains `singlehtml-memory`.
+      expect(capabilities.canOpenLocalFolder).toBe(true);
     } finally {
       delete (window as { showDirectoryPicker?: unknown }).showDirectoryPicker;
     }
+    // Without the picker (Safari/Firefox/jsdom) the capability stays closed.
+    expect(new MemoryBackend().capabilities().canOpenLocalFolder).toBe(false);
   });
 });

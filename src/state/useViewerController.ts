@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FsWorkspaceBackend } from '../adapters/fs/fsWorkspaceBackend';
 import { createBackend } from '../adapters/runtime';
 import { normalizeCanonicalUrl } from '../core/ingest/ingestLogic';
 import { hashTextDeterministic, parseWebclipPatch } from '../core/patch/patchMerge';
@@ -178,6 +179,7 @@ export interface ViewerState {
   readonly detailErrorMessage: string | null;
   readonly operationError: string | null;
   readonly capabilities: RuntimeCapabilities | null;
+  readonly workspaceFolderName: string | null;
   readonly theme: ThemeMode;
   readonly settings: AppSettings;
   readonly leftStage: LeftStage;
@@ -256,6 +258,8 @@ export interface ViewerActions {
   readonly setSystemFonts: (fonts: readonly string[]) => void;
   /** UI-4: load OS font families through the controller-owned backend (Desktop IPC). */
   readonly loadSystemFonts: () => Promise<readonly string[] | null>;
+  readonly openLocalFolder: () => Promise<boolean>;
+  readonly closeLocalFolder: () => Promise<void>;
   readonly setSettingsOpen: (open: boolean) => void;
   readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
@@ -447,6 +451,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
   actions: ViewerActions;
 } {
   const [backend, setBackend] = useState<BackendPort | null>(injectedBackend ?? null);
+  const [workspaceFolderName, setWorkspaceFolderName] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [systemFonts, setSystemFontsState] = useState<readonly string[] | null>(null);
   const [leftStage, setLeftStage] = useState<LeftStage>(2);
@@ -689,6 +694,77 @@ export function useViewerController(injectedBackend?: BackendPort): {
     const detail = err instanceof Error ? err.message : String(err);
     setOperationError(`${label}に失敗しました: ${detail}`);
   }, []);
+  /**
+   * REQ-DUAL-03c / ADR-16 — Workspace mode connection (Slice 3.2A, read-only).
+   * Resets every piece of session state tied to the previous backend so list paging refs,
+   * selection, undo history and error surfaces can never leak across the workspace boundary.
+   */
+  const resetBackendSessionState = useCallback(() => {
+    checkSeqRef.current += 1;
+    setNavState('all');
+    setSearchInputState('');
+    setCommittedSearch('');
+    setSelectedId(null);
+    selectedIdRef.current = null;
+    setCheckedIds([]);
+    lastCheckedIdRef.current = null;
+    checkedRef.current = [];
+    undoStackRef.current = clearUndoStack();
+    setUndoCount(0);
+    setEntriesByIndex(new Map());
+    entriesByIndexRef.current = new Map();
+    loadedPagesRef.current = new Set();
+    totalCountRef.current = 0;
+    setTotalCount(0);
+    setNavCounts(null);
+    setCollections([]);
+    setKnownTags([]);
+    setIngestNotice(null);
+    setOperationError(null);
+    setDetailErrorMessage(null);
+    setErrorMessage(null);
+    hasLoadedMetaRef.current = false;
+  }, []);
+
+  const openLocalFolder = useCallback(async (): Promise<boolean> => {
+    if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+      return false;
+    }
+    let dirHandle: import('../adapters/fs/fsTypes').FsDirectoryHandleLite;
+    try {
+      // Receiver-sensitive: the picker is a window method — call it through `window` so
+      // Chromium never raises `TypeError: Illegal invocation`.
+      dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    } catch (err) {
+      // User cancel (AbortError) is a quiet no-op — Portable mode stays untouched.
+      if (err instanceof DOMException && err.name === 'AbortError') return false;
+      if (err instanceof Error && err.name === 'AbortError') return false;
+      reportOperationError('ローカルフォルダーを開く', err);
+      return false;
+    }
+    try {
+      const fsBackend = await FsWorkspaceBackend.connect(dirHandle);
+      const previous = backend;
+      resetBackendSessionState();
+      setBackend(fsBackend);
+      setWorkspaceFolderName(fsBackend.folderName);
+      if (previous instanceof FsWorkspaceBackend) previous.dispose();
+      return true;
+    } catch (err) {
+      reportOperationError('ローカルフォルダーを開く', err);
+      return false;
+    }
+  }, [backend, reportOperationError, resetBackendSessionState]);
+
+  const closeLocalFolder = useCallback(async (): Promise<void> => {
+    const previous = backend;
+    resetBackendSessionState();
+    setWorkspaceFolderName(null);
+    // Portable mode resumes from a fresh MemoryBackend built on the embedded snapshot.
+    const portable = await createBackend();
+    setBackend(portable);
+    if (previous instanceof FsWorkspaceBackend) previous.dispose();
+  }, [backend, resetBackendSessionState]);
 
   const dismissOperationError = useCallback(() => {
     setOperationError(null);
@@ -2464,6 +2540,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setTheme,
       updateSettings,
       setSystemFonts,
+      openLocalFolder,
+      closeLocalFolder,
       loadSystemFonts,
       setSettingsOpen,
       setImportDialogOpen,
@@ -2665,6 +2743,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       updateMarkerNote,
       updateSettings,
       setSystemFonts,
+      openLocalFolder,
+      closeLocalFolder,
       loadSystemFonts,
     ],
   );
@@ -2677,6 +2757,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       detailErrorMessage,
       operationError,
       capabilities,
+      workspaceFolderName,
       theme,
       settings,
       leftStage,

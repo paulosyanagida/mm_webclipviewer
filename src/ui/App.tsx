@@ -506,6 +506,10 @@ export function App({ backend }: AppProps) {
     >
       <TitleBar
         isPortable={state.capabilities?.runtime === 'singlehtml-memory'}
+        workspaceFolderName={state.workspaceFolderName}
+        canOpenLocalFolder={state.capabilities?.canOpenLocalFolder === true}
+        onOpenLocalFolder={() => void actions.openLocalFolder()}
+        onCloseLocalFolder={() => void actions.closeLocalFolder()}
         leftStage={state.leftStage}
         navDrawerOpen={state.navDrawerOpen}
         isCompactViewport={!isWide}
@@ -807,6 +811,9 @@ export function App({ backend }: AppProps) {
         onUpdateSettings={actions.updateSettings}
         systemFonts={state.systemFonts}
         onSystemFontsLoaded={actions.setSystemFonts}
+        workspaceFolderName={state.workspaceFolderName}
+        onOpenLocalFolder={() => void actions.openLocalFolder()}
+        onCloseLocalFolder={() => void actions.closeLocalFolder()}
         onExportBackup={actions.exportBackup}
         onClearCache={actions.clearCache}
         onStartIndexRebuild={actions.startIndexRebuild}

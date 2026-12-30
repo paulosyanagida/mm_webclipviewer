@@ -14,12 +14,15 @@ import {
 } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
 import {
+  computeNavCounts,
+  flattenCollectionNodes,
+  type InMemoryQueryModel,
+  matchQueryEntries,
+  searchLinkCandidatesInModel,
+} from '../../core/query/inMemoryQuery';
+import {
   buildNormalizedSearchFields,
-  matchClipItem,
   type NormalizedClipSearchFields,
-  normalizeSearchText,
-  parseSearchQuery,
-  sortClipItems,
 } from '../../core/query/search';
 import {
   type AppSettings,
@@ -40,9 +43,7 @@ import {
   type ListEntry,
   type ListPage,
   type ListQuery,
-  MARKER_COLORS,
   type Marker,
-  type MarkerColor,
   type NavCounts,
   normalizeMarkerColor,
   normalizeReadingFontFamily,
@@ -62,16 +63,9 @@ import {
 
 const SETTINGS_STORAGE_KEY = 'mm-webclipviewer:settings:v1';
 
-function flattenCollections(nodes: readonly CollectionNode[]): CollectionNode[] {
-  const out: CollectionNode[] = [];
-  for (const n of nodes) {
-    out.push(n);
-    if (n.children.length > 0) out.push(...flattenCollections(n.children));
-  }
-  return out;
-}
+const flattenCollections = flattenCollectionNodes;
 
-function loadStoredSettings(): AppSettings {
+export function loadStoredSettings(): AppSettings {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return DEFAULT_APP_SETTINGS;
     const raw = window.localStorage.getItem(SETTINGS_STORAGE_KEY);
@@ -106,7 +100,7 @@ function loadStoredSettings(): AppSettings {
   }
 }
 
-function persistStoredSettings(settings: AppSettings): void {
+export function persistStoredSettings(settings: AppSettings): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
       window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(settings));
@@ -250,7 +244,12 @@ export class MemoryBackend implements BackendPort {
       canWatchFilesystem: false,
       canSyncRaindrop: false,
       canExportSingleHtml: false,
-      canOpenLocalFolder: false,
+      // REQ-DUAL-03c / ADR-16: Chromium desktop can upgrade Portable mode into Workspace
+      // mode; Safari/Firefox/jsdom without `showDirectoryPicker` stay portable-only.
+      canOpenLocalFolder:
+        typeof window !== 'undefined' &&
+        typeof (window as unknown as { showDirectoryPicker?: unknown }).showDirectoryPicker ===
+          'function',
       canImportSnapshot: true,
     };
   }
@@ -268,55 +267,16 @@ export class MemoryBackend implements BackendPort {
   }
 
   async getNavCounts(): Promise<NavCounts> {
-    const active = this.activeItems();
-    const flatCols = flattenCollections(this.collections);
-    const colIdByName = new Map(flatCols.map((c) => [c.name, c.id]));
-    const collections: Record<string, number> = Object.fromEntries(flatCols.map((c) => [c.id, 0]));
-    const tags: Record<string, number> = {};
-    const colors = Object.fromEntries(MARKER_COLORS.map((c) => [c, 0])) as Record<
-      MarkerColor,
-      number
-    >;
+    return computeNavCounts(this.queryModel());
+  }
 
-    let unread = 0;
-    let fav = 0;
-    let noted = 0;
-
-    for (const item of active) {
-      if (item.unread) unread += 1;
-      if (item.fav) fav += 1;
-      if (this.hasNote(item.id)) noted += 1;
-
-      const colId = colIdByName.get(item.collection);
-      if (colId !== undefined) {
-        collections[colId] = (collections[colId] ?? 0) + 1;
-      }
-
-      for (const tag of item.tags) {
-        tags[tag] = (tags[tag] ?? 0) + 1;
-      }
-
-      const itemMarkers = this.markersByItem.get(item.id);
-      if (itemMarkers && itemMarkers.length > 0) {
-        const seen = new Set<MarkerColor>();
-        for (const m of itemMarkers) {
-          if (!seen.has(m.color)) {
-            seen.add(m.color);
-            colors[m.color] += 1;
-          }
-        }
-      }
-    }
-
+  private queryModel(): InMemoryQueryModel {
     return {
-      all: active.length,
-      unread,
-      fav,
-      noted,
-      trash: this.items.length - active.length,
-      collections,
-      tags,
-      colors,
+      items: this.items,
+      collections: this.collections,
+      markersFor: (itemId) => this.markersByItem.get(itemId) ?? [],
+      noteFor: (itemId) => this.notes.get(itemId) ?? '',
+      searchFieldsFor: (item, itemMarkers, note) => this.getSearchFields(item, itemMarkers, note),
     };
   }
 
@@ -332,76 +292,9 @@ export class MemoryBackend implements BackendPort {
     const cached = this.queryCache.get(cacheKey);
     if (cached) return cached;
 
-    let list =
-      query.nav === 'trash' ? this.items.filter((i) => Boolean(i.trashedAt)) : this.activeItems();
-
-    if (query.nav === 'unread') {
-      list = list.filter((i) => i.unread);
-    } else if (query.nav === 'fav') {
-      list = list.filter((i) => i.fav);
-    } else if (query.nav === 'noted') {
-      list = list.filter((i) => this.hasNote(i.id));
-    } else if (query.nav.startsWith('col-')) {
-      const colId = query.nav.slice(4);
-      const col = flattenCollections(this.collections).find((c) => c.id === colId);
-      const targetName = col?.name ?? colId;
-      list = list.filter((i) => i.collection === targetName);
-    } else if (query.nav.startsWith('tag-')) {
-      const tag = query.nav.slice(4).toLowerCase();
-      list = list.filter((i) => i.tags.some((t) => t.toLowerCase() === tag));
-    } else if (query.nav.startsWith('color-')) {
-      const color = normalizeMarkerColor(query.nav.slice(6));
-      list = list.filter((i) =>
-        (this.markersByItem.get(i.id) ?? []).some((m) => m.color === color),
-      );
-    }
-
-    if (query.formats && query.formats.length > 0) {
-      const allowed = new Set(query.formats);
-      list = list.filter((i) => allowed.has(i.format));
-    }
-    if (query.tags && query.tags.length > 0) {
-      const allowed = new Set(query.tags.map((t) => t.toLowerCase()));
-      list = list.filter((i) => i.tags.some((t) => allowed.has(t.toLowerCase())));
-    }
-    if (query.colors && query.colors.length > 0) {
-      const allowed = new Set(query.colors.map((c) => normalizeMarkerColor(c)));
-      list = list.filter((i) =>
-        (this.markersByItem.get(i.id) ?? []).some((m) => allowed.has(m.color)),
-      );
-    }
-
-    const parsed = parseSearchQuery(query.search);
-    const hasSearch = query.search.trim().length > 0;
-    const hasFreeText = parsed.text.length > 0;
-    const normalizedTerms = hasFreeText ? parsed.text.map((t) => normalizeSearchText(t)) : [];
-    const entries: ListEntry[] = [];
-    for (const item of list) {
-      const itemMarkers = this.markersByItem.get(item.id) ?? [];
-      const note = this.notes.get(item.id) ?? '';
-      const outcome = hasSearch
-        ? matchClipItem(
-            item,
-            parsed,
-            itemMarkers,
-            note,
-            undefined,
-            hasFreeText ? this.getSearchFields(item, itemMarkers, note) : undefined,
-            normalizedTerms,
-          )
-        : { ok: true, reason: '' as const, snippet: '' };
-      if (outcome.ok) {
-        entries.push({
-          item,
-          quoteCount: itemMarkers.length,
-          hasNote: note.trim().length > 0,
-          matchReason: outcome.reason,
-          matchSnippet: outcome.snippet,
-        });
-      }
-    }
-
-    const sorted = sortClipItems(entries, query.sort);
+    // Shared engine (REQ-DUAL-03c): identical semantics drive FsWorkspaceBackend — the
+    // per-item normalized-field cache hook keeps the 30k-scale performance contract.
+    const sorted = matchQueryEntries(this.queryModel(), query);
     if (this.queryCache.size >= 8) {
       const oldestKey = this.queryCache.keys().next().value;
       if (oldestKey !== undefined) this.queryCache.delete(oldestKey);
@@ -435,19 +328,7 @@ export class MemoryBackend implements BackendPort {
   }
 
   async searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]> {
-    const needle = normalizeSearchText(text.trim());
-    const candidates = this.activeItems().filter(
-      (i) =>
-        i.id !== sourceId &&
-        !this.links.has(`${sourceId}\t${i.id}`) &&
-        (!needle || normalizeSearchText(`${i.title} ${i.host}`).includes(needle)),
-    );
-    return sortClipItems(
-      candidates.map((item) => ({ item })),
-      'saved-desc',
-    )
-      .slice(0, 10)
-      .map(({ item: { id, title, host, format } }) => ({ id, title, host, format }));
+    return searchLinkCandidatesInModel(this.queryModel(), this.links, sourceId, text);
   }
 
   async queryItemsPage(query: ListQuery): Promise<ListPage> {
@@ -1181,9 +1062,5 @@ export class MemoryBackend implements BackendPort {
 
   private activeItems(): ClipItem[] {
     return this.items.filter((i) => !i.trashedAt);
-  }
-
-  private hasNote(id: string): boolean {
-    return (this.notes.get(id) ?? '').trim().length > 0;
   }
 }

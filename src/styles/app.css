@@ -717,6 +717,10 @@ button {
     inset: -11px -6px;
   }
 
+  .vw-portable-pop-actions .vw-btn {
+    min-block-size: 44px;
+  }
+
   .vw-view-seg button {
     min-inline-size: 44px;
     min-block-size: 44px;
@@ -793,6 +797,33 @@ button {
 
 .vw-portable-pop p {
   margin: 0;
+}
+
+/* REQ-DUAL-03c: workspace row in Settings data tab — conditional state text (not persistent help). */
+.vw-settings-workspace-name {
+  align-self: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-inline-size: 180px;
+  color: var(--text-secondary);
+  font-size: var(--font-size-ui);
+}
+
+.vw-settings-workspace-state {
+  grid-column: 2;
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--font-size-ui-small, 11px);
+  line-height: 1.4;
+}
+
+/* REQ-DUAL-03c: workspace connect/disconnect actions inside the runtime chip popover. */
+.vw-portable-pop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block-start: 10px;
 }
 
 .vw-portable-note {
@@ -3724,6 +3755,10 @@ dialog.vw-alert-dialog::backdrop {
   }
 
   .vw-settings-font-warning {
+    grid-column: 1;
+  }
+
+  .vw-settings-workspace-state {
     grid-column: 1;
   }
 
