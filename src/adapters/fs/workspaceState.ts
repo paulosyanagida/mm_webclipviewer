@@ -1,8 +1,13 @@
 /**
  * REQ-DUAL-03c / ADR-16 — `workspace-state.json` (schema v1) reading.
  *
- * The shared mirror carries the mutable state `catalog.jsonl` cannot express: the
- * collection tree, per-item `collection`/`tags`/`unread`/`fav`/`trashedAt`, and item links.
+ * The shared mirror carries the mutable state `catalog.jsonl` cannot express. Its wire
+ * format deliberately mirrors the `webclip-core` SQLite schema so Desktop round-trip
+ * (Slice 3.2C) is field-for-field: snake_case keys throughout, `collections` as FLAT rows
+ * (`id`/`name`/`parent_id`/`sort_order`/`is_system` — matching the `collections` table),
+ * per-item `collection_id`/`tags`/`unread`/`fav`/`trashed_at`, and `item_links` rows
+ * (`source_id`/`target_id`/`created_at` — matching the `item_links` composite key).
+ *
  * Pre-existing Desktop folders without this file — or with a corrupt one — must still load
  * losslessly from `catalog.jsonl` + companion Markdown, so every field degrades to a safe
  * default instead of failing the connection.
@@ -10,7 +15,8 @@
 import type { CollectionNode } from '../../core/types/clip';
 
 export interface WorkspaceItemStateWire {
-  readonly collection?: string;
+  /** Rust `items.collection_id` — resolved to a display name via the collection tree. */
+  readonly collectionId?: string;
   readonly tags?: readonly string[];
   readonly unread?: boolean;
   readonly fav?: boolean;
@@ -21,6 +27,8 @@ export interface WorkspaceStateData {
   readonly collections: readonly CollectionNode[];
   readonly items: ReadonlyMap<string, WorkspaceItemStateWire>;
   readonly itemLinks: readonly (readonly [string, string])[];
+  /** collection id → display name, for resolving item states into the TS domain model. */
+  readonly collectionNames: ReadonlyMap<string, string>;
 }
 
 /** Fallback tree when no usable `workspace-state.json` exists: the system 未分類 node only. */
@@ -28,32 +36,73 @@ export const DEFAULT_WORKSPACE_COLLECTIONS: readonly CollectionNode[] = [
   { id: 'unsorted', name: '未分類', isSystem: true, children: [] },
 ];
 
-function parseCollectionNode(raw: unknown): CollectionNode | null {
+const UNSORTED_NAME = '未分類';
+
+interface CollectionRow {
+  readonly id: string;
+  readonly name: string;
+  readonly parentId: string | null;
+  readonly sortOrder: number;
+  readonly isSystem: boolean;
+}
+
+function parseCollectionRow(raw: unknown): CollectionRow | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const rec = raw as Record<string, unknown>;
   if (typeof rec.id !== 'string' || typeof rec.name !== 'string') return null;
-  const children = Array.isArray(rec.children)
-    ? rec.children.map((c) => parseCollectionNode(c)).filter((c): c is CollectionNode => c !== null)
-    : [];
   return {
     id: rec.id,
     name: rec.name,
-    ...(rec.isSystem === true ? { isSystem: true } : {}),
-    children,
+    parentId: typeof rec.parent_id === 'string' ? rec.parent_id : null,
+    sortOrder: typeof rec.sort_order === 'number' ? rec.sort_order : 0,
+    isSystem: rec.is_system === true,
   };
+}
+
+/**
+ * Rebuilds the nested collection tree from flat SQL-mirroring rows. Ordering follows
+ * `sort_order` then id at every level; rows whose parent is missing or cyclic are
+ * re-rooted at the top level rather than dropped, so a partially corrupt mirror never
+ * hides a collection the user created.
+ */
+function buildCollectionTree(rows: readonly CollectionRow[]): readonly CollectionNode[] {
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const childrenOf = new Map<string | null, CollectionRow[]>();
+  for (const row of rows) {
+    const parent = row.parentId !== null && byId.has(row.parentId) ? row.parentId : null;
+    const list = childrenOf.get(parent) ?? [];
+    list.push(row);
+    childrenOf.set(parent, list);
+  }
+  const build = (parentId: string | null, seen: ReadonlySet<string>): CollectionNode[] => {
+    const rowsAtLevel = [...(childrenOf.get(parentId) ?? [])].sort(
+      (a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id),
+    );
+    return rowsAtLevel.map((row) => {
+      const nextSeen = new Set(seen).add(row.id);
+      const children = parentId !== null && seen.has(row.id) ? [] : build(row.id, nextSeen);
+      return {
+        id: row.id,
+        name: row.name,
+        ...(row.isSystem ? { isSystem: true } : {}),
+        children,
+      };
+    });
+  };
+  return build(null, new Set());
 }
 
 function parseItemState(raw: unknown): WorkspaceItemStateWire | null {
   if (typeof raw !== 'object' || raw === null) return null;
   const rec = raw as Record<string, unknown>;
   return {
-    ...(typeof rec.collection === 'string' ? { collection: rec.collection } : {}),
+    ...(typeof rec.collection_id === 'string' ? { collectionId: rec.collection_id } : {}),
     ...(Array.isArray(rec.tags)
       ? { tags: rec.tags.filter((t): t is string => typeof t === 'string') }
       : {}),
     ...(typeof rec.unread === 'boolean' ? { unread: rec.unread } : {}),
     ...(typeof rec.fav === 'boolean' ? { fav: rec.fav } : {}),
-    ...(typeof rec.trashedAt === 'string' ? { trashedAt: rec.trashedAt } : {}),
+    ...(typeof rec.trashed_at === 'string' ? { trashedAt: rec.trashed_at } : {}),
   };
 }
 
@@ -72,11 +121,22 @@ export function parseWorkspaceState(text: string): WorkspaceStateData | null {
   if (typeof root !== 'object' || root === null) return null;
   const rec = root as Record<string, unknown>;
 
-  const collections = Array.isArray(rec.collections)
+  const rows = Array.isArray(rec.collections)
     ? rec.collections
-        .map((c) => parseCollectionNode(c))
-        .filter((c): c is CollectionNode => c !== null)
+        .map((c) => parseCollectionRow(c))
+        .filter((c): c is CollectionRow => c !== null)
     : [];
+  const tree = buildCollectionTree(rows);
+
+  const collectionNames = new Map<string, string>();
+  const collectNames = (nodes: readonly CollectionNode[]): void => {
+    for (const node of nodes) {
+      collectionNames.set(node.id, node.name);
+      collectNames(node.children);
+    }
+  };
+  collectNames(tree);
+  if (!collectionNames.has('unsorted')) collectionNames.set('unsorted', UNSORTED_NAME);
 
   const items = new Map<string, WorkspaceItemStateWire>();
   if (typeof rec.items === 'object' && rec.items !== null) {
@@ -87,24 +147,38 @@ export function parseWorkspaceState(text: string): WorkspaceStateData | null {
   }
 
   const itemLinks: (readonly [string, string])[] = [];
-  if (Array.isArray(rec.itemLinks)) {
-    for (const pair of rec.itemLinks) {
-      if (
-        Array.isArray(pair) &&
-        pair.length === 2 &&
-        typeof pair[0] === 'string' &&
-        typeof pair[1] === 'string'
-      ) {
-        itemLinks.push([pair[0], pair[1]] as const);
+  if (Array.isArray(rec.item_links)) {
+    for (const raw of rec.item_links) {
+      if (typeof raw !== 'object' || raw === null) continue;
+      const link = raw as Record<string, unknown>;
+      if (typeof link.source_id === 'string' && typeof link.target_id === 'string') {
+        itemLinks.push([link.source_id, link.target_id] as const);
       }
     }
   }
 
   // Always guarantee the system 未分類 node exists even when the mirror omits it.
-  const hasUnsorted = collections.some((c) => c.id === 'unsorted');
+  const hasUnsorted = tree.some((c) => c.id === 'unsorted');
   return {
-    collections: hasUnsorted ? collections : [...DEFAULT_WORKSPACE_COLLECTIONS, ...collections],
+    collections: hasUnsorted ? tree : [...DEFAULT_WORKSPACE_COLLECTIONS, ...tree],
     items,
     itemLinks,
+    collectionNames,
   };
+}
+
+/**
+ * Resolves an item state's `collection_id` to the display name the TS domain model
+ * carries (`ClipItem.collection`), falling back to 未分類 for unknown or missing ids —
+ * the same defaulting the Rust schema enforces with `ON DELETE SET DEFAULT`.
+ */
+export function resolveCollectionName(
+  state: WorkspaceItemStateWire | undefined,
+  collectionNames: ReadonlyMap<string, string>,
+): string {
+  if (state?.collectionId) {
+    const name = collectionNames.get(state.collectionId);
+    if (name !== undefined) return name;
+  }
+  return UNSORTED_NAME;
 }

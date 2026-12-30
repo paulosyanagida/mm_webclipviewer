@@ -209,28 +209,26 @@ function buildCatalogJsonl(): string {
 }
 
 function buildWorkspaceStateJson(): string {
+  // Wire format mirrors the webclip-core SQL schema field-for-field (ADR-16):
+  // flat collection rows (parent_id/sort_order/is_system), per-item collection_id,
+  // item_links rows keyed by (source_id, target_id).
   return JSON.stringify({
     schema: 1,
     collections: [
-      { id: 'unsorted', name: '未分類', isSystem: true, children: [] },
-      {
-        id: 'dev',
-        name: '開発',
-        children: [
-          { id: 'dev-rust', name: 'Rust', children: [] },
-          { id: 'dev-web', name: 'Web', children: [] },
-        ],
-      },
+      { id: 'unsorted', name: '未分類', parent_id: null, sort_order: 0, is_system: true },
+      { id: 'dev', name: '開発', parent_id: null, sort_order: 1, is_system: false },
+      { id: 'dev-rust', name: 'Rust', parent_id: 'dev', sort_order: 0, is_system: false },
+      { id: 'dev-web', name: 'Web', parent_id: 'dev', sort_order: 1, is_system: false },
     ],
     items: {
-      [HTML_ID]: { collection: 'Rust', tags: ['sqlite', 'rust'], unread: true, fav: true },
-      [IMAGE_ID]: { collection: '開発', tags: ['photo'], unread: false, fav: false },
-      [LINKONLY_ID]: { collection: '開発', tags: ['linkonly'], unread: false, fav: false },
-      [LEGACY_ID]: { collection: '開発', tags: [], unread: false, fav: true },
-      [BUNDLE_ID]: { collection: '開発', tags: ['bundle'], unread: false, fav: false },
-      [EVIL_ID]: { collection: '開発', tags: [], unread: true, fav: false },
+      [HTML_ID]: { collection_id: 'dev-rust', tags: ['sqlite', 'rust'], unread: true, fav: true },
+      [IMAGE_ID]: { collection_id: 'dev', tags: ['photo'], unread: false, fav: false },
+      [LINKONLY_ID]: { collection_id: 'dev', tags: ['linkonly'], unread: false, fav: false },
+      [LEGACY_ID]: { collection_id: 'dev', tags: [], unread: false, fav: true },
+      [BUNDLE_ID]: { collection_id: 'dev', tags: ['bundle'], unread: false, fav: false },
+      [EVIL_ID]: { collection_id: 'dev', tags: [], unread: true, fav: false },
     },
-    itemLinks: [[HTML_ID, IMAGE_ID]],
+    item_links: [{ source_id: HTML_ID, target_id: IMAGE_ID, created_at: '2026-10-31T00:00:00Z' }],
   });
 }
 
@@ -369,6 +367,39 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
         expect.arrayContaining(['未分類', '開発', 'Rust', 'Web']),
       );
       backend.dispose();
+    });
+
+    it('rebuilds the nested tree from flat SQL-mirroring rows ordered by sort_order', async () => {
+      const backend = await connectBackend();
+      const cols = await backend.listCollections();
+      const dev = cols.find((c) => c.id === 'dev');
+      // Flat rows with parent_id nest correctly, ordered by sort_order then id.
+      expect(dev?.children.map((c) => c.id)).toEqual(['dev-rust', 'dev-web']);
+      // Roots: unsorted (sort_order 0) before dev (sort_order 1).
+      expect(cols.map((c) => c.id)).toEqual(['unsorted', 'dev']);
+      backend.dispose();
+    });
+
+    it('resolves collection_id through the tree and falls back for unknown ids', async () => {
+      const backend = await connectBackend();
+      // HTML_ID points at the nested dev-rust row — the domain carries the resolved NAME.
+      const html = await backend.getItem(HTML_ID);
+      expect(html?.collection).toBe('Rust');
+      const image = await backend.getItem(IMAGE_ID);
+      expect(image?.collection).toBe('開発');
+      backend.dispose();
+
+      // Unknown collection_id degrades to 未分類 (mirroring ON DELETE SET DEFAULT).
+      const tree = buildWorkspaceTree();
+      const state = JSON.parse(tree['workspace-state.json'] as string) as {
+        items: Record<string, unknown>;
+      };
+      state.items[IMAGE_ID] = { collection_id: 'ghost-collection' };
+      tree['workspace-state.json'] = JSON.stringify(state);
+      const backend2 = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+      const orphan = await backend2.getItem(IMAGE_ID);
+      expect(orphan?.collection).toBe('未分類');
+      backend2.dispose();
     });
 
     it('starts up cleanly without workspace-state.json using safe defaults', async () => {

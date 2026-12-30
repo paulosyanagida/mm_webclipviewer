@@ -92,18 +92,19 @@ function virtualWorkspaceFiles(): Record<string, string | number[]> {
     '',
   ].join('\n');
 
+  // Wire format mirrors the webclip-core SQL schema field-for-field (ADR-16).
   const state = JSON.stringify({
     schema: 1,
     collections: [
-      { id: 'unsorted', name: '未分類', isSystem: true, children: [] },
-      { id: 'dev', name: '開発', children: [] },
+      { id: 'unsorted', name: '未分類', parent_id: null, sort_order: 0, is_system: true },
+      { id: 'dev', name: '開発', parent_id: null, sort_order: 1, is_system: false },
     ],
     items: {
-      'wc-e2e00000-0001': { collection: '開発', tags: ['ws-tag'], unread: true, fav: false },
-      'wc-e2e00000-0002': { collection: '開発', tags: [], unread: false, fav: true },
-      'wc-e2e00000-0003': { collection: '開発', tags: [], unread: false, fav: false },
+      'wc-e2e00000-0001': { collection_id: 'dev', tags: ['ws-tag'], unread: true, fav: false },
+      'wc-e2e00000-0002': { collection_id: 'dev', tags: [], unread: false, fav: true },
+      'wc-e2e00000-0003': { collection_id: 'dev', tags: [], unread: false, fav: false },
     },
-    itemLinks: [],
+    item_links: [],
   });
 
   return {

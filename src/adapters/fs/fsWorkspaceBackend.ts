@@ -47,6 +47,7 @@ import type { FsDirectoryHandleLite } from './fsTypes';
 import {
   DEFAULT_WORKSPACE_COLLECTIONS,
   parseWorkspaceState,
+  resolveCollectionName,
   type WorkspaceItemStateWire,
 } from './workspaceState';
 
@@ -130,10 +131,17 @@ export class FsWorkspaceBackend implements BackendPort {
     const collections = state?.collections ?? DEFAULT_WORKSPACE_COLLECTIONS;
     const itemLinks = state?.itemLinks ?? [];
 
+    const collectionNames = state?.collectionNames ?? new Map([['unsorted', '未分類']]);
     const items: ClipItem[] = [];
     const bundleChildren = new Map<string, readonly BundleChild[]>();
     for (const rec of records) {
-      items.push(wireToClipItem(rec, itemStates.get(rec.id)));
+      const itemState = itemStates.get(rec.id);
+      items.push(
+        wireToClipItem(rec, {
+          ...itemState,
+          collection: resolveCollectionName(itemState, collectionNames),
+        }),
+      );
       if (rec.format === 'bundle') {
         bundleChildren.set(rec.id, wireToBundleChildren(rec.id, rec.children));
       }
