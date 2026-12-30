@@ -36,6 +36,10 @@ for (const target of TARGETS) {
         await expect(popover).toBeVisible();
         await expect(popover).toContainText('差分パッチ');
         await expect(popover).toContainText('セッション限定');
+        // ADR-12 precision: only annotations/state changes on EXISTING items travel in the
+        // patch — items imported in this session and their annotations do not.
+        await expect(popover).toContainText('取り込んだアイテム');
+        await expect(popover).toContainText('注記は含まれません');
 
         const m = await page.evaluate(() => {
           const pop = document.querySelector(
@@ -104,13 +108,26 @@ for (const target of TARGETS) {
       ).toBeVisible();
       await page.keyboard.press('Escape');
 
-      // (4) Link add picker warning.
+      // (4) Link tab warning — visible the moment the tab opens (covers BOTH adding and
+      // unlinking, since unlinking never opens the picker), and not duplicated when the
+      // picker is opened.
       await page.getByRole('button', { name: 'リンクタブ' }).click();
+      const linkNotes = page.getByRole('note', { name: 'Portable mode のリンク変更について' });
+      await expect(linkNotes).toHaveCount(1);
+      await expect(linkNotes.first()).toBeVisible();
       await page.getByRole('button', { name: 'リンクを追加' }).click();
-      await expect(
-        page.getByRole('note', { name: 'Portable mode のリンク変更について' }),
-      ).toBeVisible();
+      await expect(linkNotes).toHaveCount(1);
       await page.keyboard.press('Escape');
+
+      // (4b) Bundle child reorder warning — visible when a bundle is expanded without any
+      // bulk selection, before the move buttons / drag & drop are used.
+      await page.getByRole('button', { name: '和文組版の行間と字間の基準 を展開' }).click();
+      await expect(
+        page.getByRole('note', { name: 'Portable mode の子ページ並べ替えについて' }),
+      ).toBeVisible();
+      await expect(
+        page.getByRole('note', { name: 'Portable mode の子ページ並べ替えについて' }),
+      ).toContainText('セッション限定');
 
       // (5) Bulk operation header warning — row checkboxes activate on row hover (UI-2A).
       await page.locator('.vw-row').first().hover();
@@ -120,9 +137,15 @@ for (const target of TARGETS) {
         .click();
       const bulk = page.getByRole('region', { name: '一括操作' });
       await expect(bulk).toBeVisible();
-      await expect(
-        bulk.getByRole('note', { name: 'Portable mode の構造変更について' }),
-      ).toBeVisible();
+      const bulkNote = bulk.getByRole('note', { name: 'Portable mode の構造変更について' });
+      await expect(bulkNote).toBeVisible();
+      // The warning must match the real patch scope (patchMerge.ts): bundling and permanent
+      // deletion are session-only, but moving existing items to a collection or the trash
+      // IS carried in the diff patch.
+      await expect(bulkNote).toContainText('バンドル作成と完全削除はセッション限定');
+      await expect(bulkNote).toContainText('差分パッチには含まれません');
+      await expect(bulkNote).toContainText('コレクション移動とゴミ箱への移動');
+      await expect(bulkNote).toContainText('差分パッチに含まれます');
 
       // (6) Permanent delete dialog warning — trash the checked item first, then purge it.
       await bulk.getByRole('button', { name: 'ゴミ箱へ移動' }).click();
@@ -142,6 +165,36 @@ for (const target of TARGETS) {
         purge.getByRole('note', { name: 'Portable mode の完全削除について' }),
       ).toBeVisible();
       await purge.getByRole('button', { name: 'キャンセル' }).click();
+    });
+
+    test('3-2c: Escape on the portable popover does not clear bulk selection', async ({ page }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+
+      // Check two rows.
+      await page.locator('.vw-row').nth(0).hover();
+      await page
+        .getByRole('checkbox', { name: /を選択$/ })
+        .nth(0)
+        .click();
+      await page.locator('.vw-row').nth(1).hover();
+      await page
+        .getByRole('checkbox', { name: /を選択$/ })
+        .nth(1)
+        .click();
+      const bulk = page.getByRole('region', { name: '一括操作' });
+      await expect(bulk).toBeVisible();
+      await expect(bulk).toContainText('2 件選択');
+
+      // Open the portable chip and press Escape — only the popover closes.
+      await page.getByRole('button', { name: 'Portable mode の保存範囲' }).click();
+      const popover = page.getByRole('dialog', { name: 'Portable mode の保存範囲' });
+      await expect(popover).toBeVisible();
+      await page.keyboard.press('Escape');
+      await expect(popover).toBeHidden();
+      await expect(bulk).toBeVisible();
+      await expect(bulk).toContainText('2 件選択');
     });
 
     test('3-3: transparent 8px overlay resizers sit on pane boundaries and remain fully operable', async ({

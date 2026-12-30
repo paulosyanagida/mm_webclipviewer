@@ -1150,6 +1150,11 @@ export function InspectorPane({
       {/* Links & Backlinks Tab (REQ-INSP-05): always show 0 counts, zero `なし` placeholders */}
       {tab === 'links' && (
         <div className="vw-scroll vw-insp-info">
+          {isPortable && (
+            <PortableNote label="Portable mode のリンク変更について">
+              Portable mode のリンク変更はセッション限定で、差分パッチには含まれません。
+            </PortableNote>
+          )}
           <section className="vw-links-sec" aria-label="リンク">
             <div className="vw-links-head-row">
               <span className="vw-links-head">リンク {links.outgoing.length}</span>
@@ -1166,11 +1171,6 @@ export function InspectorPane({
 
             {linkPickerOpen && (
               <div className="vw-inline-combo">
-                {isPortable && (
-                  <PortableNote label="Portable mode のリンク変更について">
-                    Portable mode のリンク変更はセッション限定で、差分パッチには含まれません。
-                  </PortableNote>
-                )}
                 <input
                   ref={linkInputRef}
                   type="text"

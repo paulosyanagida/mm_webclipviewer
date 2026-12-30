@@ -91,6 +91,8 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     const popover = screen.getByRole('dialog', { name: 'Portable mode の保存範囲' });
     expect(popover).toHaveTextContent('差分パッチ');
     expect(popover).toHaveTextContent('セッション限定');
+    expect(popover).toHaveTextContent('取り込んだアイテム');
+    expect(popover).toHaveTextContent('注記は含まれません');
     fireEvent.keyDown(window, { key: 'Escape' });
     await waitFor(() => {
       expect(
@@ -106,18 +108,29 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     ).toBeInTheDocument();
     fireEvent.keyDown(screen.getByRole('textbox', { name: 'URL を編集' }), { key: 'Escape' });
 
-    // Pre-operation warning: links tab picker.
+    // Pre-operation warning: links tab — visible without opening the picker (covers unlink).
     fireEvent.click(screen.getByRole('button', { name: 'リンクタブ' }));
-    fireEvent.click(await screen.findByRole('button', { name: 'リンクを追加' }));
+    await screen.findByRole('button', { name: 'リンクを追加' });
     expect(
       screen.getByRole('note', { name: 'Portable mode のリンク変更について' }),
     ).toBeInTheDocument();
-
-    // Pre-operation warning: bulk operation header.
-    fireEvent.click(screen.getAllByRole('checkbox', { name: /を選択$/ })[0] as HTMLElement);
+    fireEvent.click(screen.getByRole('button', { name: 'リンクを追加' }));
     expect(
-      screen.getByRole('note', { name: 'Portable mode の構造変更について' }),
+      screen.getAllByRole('note', { name: 'Portable mode のリンク変更について' }),
+    ).toHaveLength(1);
+
+    // Pre-operation warning: bundle child reorder — visible on expand without bulk selection.
+    fireEvent.click(screen.getByRole('button', { name: '和文組版の行間と字間の基準 を展開' }));
+    expect(
+      await screen.findByRole('note', { name: 'Portable mode の子ページ並べ替えについて' }),
     ).toBeInTheDocument();
+
+    // Pre-operation warning: bulk operation header — exact patch scope.
+    fireEvent.click(screen.getAllByRole('checkbox', { name: /を選択$/ })[0] as HTMLElement);
+    const bulkNote = screen.getByRole('note', { name: 'Portable mode の構造変更について' });
+    expect(bulkNote).toBeInTheDocument();
+    expect(bulkNote).toHaveTextContent('バンドル作成と完全削除はセッション限定');
+    expect(bulkNote).toHaveTextContent('差分パッチに含まれます');
   });
 
   it('shows no Portable chip or warnings on the Desktop (tauri) runtime', async () => {
@@ -145,6 +158,13 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     fireEvent.click(screen.getAllByRole('checkbox', { name: /を選択$/ })[0] as HTMLElement);
     expect(
       screen.queryByRole('note', { name: 'Portable mode の構造変更について' }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '和文組版の行間と字間の基準 を展開' }));
+    await waitFor(() => {
+      expect(document.querySelectorAll('.vw-child-row').length).toBeGreaterThan(0);
+    });
+    expect(
+      screen.queryByRole('note', { name: 'Portable mode の子ページ並べ替えについて' }),
     ).not.toBeInTheDocument();
   });
 

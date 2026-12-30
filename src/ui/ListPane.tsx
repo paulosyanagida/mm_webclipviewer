@@ -98,6 +98,7 @@ type BulkMenu = 'tag' | 'move' | null;
 type ListRowNode =
   | { readonly kind: 'item'; readonly itemIndex: number; readonly entry: ListEntry }
   | { readonly kind: 'placeholder'; readonly itemIndex: number }
+  | { readonly kind: 'bundle_note'; readonly parent: ClipItem }
   | {
       readonly kind: 'bundle_child';
       readonly parent: ClipItem;
@@ -266,6 +267,7 @@ export function ListPane({
   onRetry,
   capabilities = null,
 }: ListPaneProps) {
+  const isPortable = capabilities?.runtime === 'singlehtml-memory';
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [bulkMenu, setBulkMenu] = useState<BulkMenu>(null);
   const [newTagInput, setNewTagInput] = useState('');
@@ -351,9 +353,16 @@ export function ListPane({
     return slots;
   }, [bundleChildrenById, entriesByIndex, expandedSet, viewMode]);
 
+  // ADR-12: in Portable mode each expanded bundle contributes one extra row — the
+  // pre-operation reorder warning — rendered before the first child row.
+  const slotRowCount = useCallback(
+    (slot: ExpandedBundleSlot) => slot.children.length + (isPortable ? 1 : 0),
+    [isPortable],
+  );
+
   const extraBundleRows = useMemo(
-    () => expandedBundles.reduce((sum, slot) => sum + slot.children.length, 0),
-    [expandedBundles],
+    () => expandedBundles.reduce((sum, slot) => sum + slotRowCount(slot), 0),
+    [expandedBundles, slotRowCount],
   );
 
   const resolveListRow = useCallback(
@@ -363,8 +372,13 @@ export function ListPane({
         if (cursor <= slot.itemIndex) {
           break;
         }
-        if (cursor <= slot.itemIndex + slot.children.length) {
-          const childIdx = cursor - slot.itemIndex - 1;
+        const rowCount = slotRowCount(slot);
+        if (cursor <= slot.itemIndex + rowCount) {
+          const slotPos = cursor - slot.itemIndex - 1;
+          if (isPortable && slotPos === 0) {
+            return { kind: 'bundle_note', parent: slot.parent };
+          }
+          const childIdx = isPortable ? slotPos - 1 : slotPos;
           const child = slot.children[childIdx];
           if (child) {
             return {
@@ -376,14 +390,14 @@ export function ListPane({
             };
           }
         }
-        cursor -= slot.children.length;
+        cursor -= rowCount;
       }
       const entry = entriesByIndex.get(cursor);
       return entry
         ? { kind: 'item', itemIndex: cursor, entry }
         : { kind: 'placeholder', itemIndex: cursor };
     },
-    [entriesByIndex, expandedBundles],
+    [entriesByIndex, expandedBundles, isPortable, slotRowCount],
   );
 
   const virtualIndexToItemIndex = useCallback(
@@ -395,14 +409,15 @@ export function ListPane({
       let cursor = vIdx;
       for (const slot of expandedBundles) {
         if (cursor <= slot.itemIndex) break;
-        if (cursor <= slot.itemIndex + slot.children.length) {
+        const rowCount = slotRowCount(slot);
+        if (cursor <= slot.itemIndex + rowCount) {
           return slot.itemIndex;
         }
-        cursor -= slot.children.length;
+        cursor -= rowCount;
       }
       return Math.min(totalCount - 1, Math.max(0, cursor));
     },
-    [expandedBundles, totalCount, viewMode],
+    [expandedBundles, slotRowCount, totalCount, viewMode],
   );
 
   const hasActiveFilter =
@@ -422,7 +437,10 @@ export function ListPane({
     estimateSize: (index) => {
       if (viewMode === 'card') return 208;
       // UI-2A: two-line child rows measure ~56px; item rows stay at the REQ-LIST 76px grid.
-      return resolveListRow(index).kind === 'bundle_child' ? 56 : 76;
+      const kind = resolveListRow(index).kind;
+      if (kind === 'bundle_child') return 56;
+      if (kind === 'bundle_note') return 40;
+      return 76;
     },
     measureElement: (el, _entry, instance) => {
       const h = el.getBoundingClientRect().height;
@@ -485,11 +503,11 @@ export function ListPane({
       viewMode === 'card'
         ? Math.floor(revealRow.index / cardCols)
         : expandedBundles.reduce(
-            (idx, slot) => (slot.itemIndex < revealRow.index ? idx + slot.children.length : idx),
+            (idx, slot) => (slot.itemIndex < revealRow.index ? idx + slotRowCount(slot) : idx),
             revealRow.index,
           );
     virtualizer.scrollToIndex(index, { align: 'auto' });
-  }, [revealRow, viewMode, cardCols, expandedBundles, virtualizer]);
+  }, [revealRow, viewMode, cardCols, expandedBundles, slotRowCount, virtualizer]);
 
   const eligibleForBundleCount = useMemo(
     () =>
@@ -1287,7 +1305,7 @@ export function ListPane({
           {capabilities?.runtime === 'singlehtml-memory' && (
             <PortableNote label="Portable mode の構造変更について">
               Portable mode
-              の構造変更（バンドル作成・コレクション移動・削除）はセッション限定で、差分パッチには含まれません。
+              では、バンドル作成と完全削除はセッション限定で、差分パッチには含まれません。既存アイテムのコレクション移動とゴミ箱への移動は、差分パッチに含まれます。
             </PortableNote>
           )}
           <div className="vw-bulk-top">
@@ -1550,6 +1568,13 @@ export function ListPane({
                 >
                   {rowNode.kind === 'item' ? (
                     renderEntryCard(rowNode.entry)
+                  ) : rowNode.kind === 'bundle_note' ? (
+                    <div className="vw-child-note-row" data-bundle-note-for={rowNode.parent.id}>
+                      <PortableNote label="Portable mode の子ページ並べ替えについて">
+                        Portable mode
+                        の子ページ並べ替えはセッション限定で、差分パッチには含まれません。
+                      </PortableNote>
+                    </div>
                   ) : rowNode.kind === 'placeholder' ? (
                     <div
                       key={`placeholder-${rowNode.itemIndex}`}

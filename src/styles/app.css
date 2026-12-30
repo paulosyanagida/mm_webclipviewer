@@ -747,7 +747,7 @@ button {
   justify-content: center;
   height: 22px;
   padding: 0 8px;
-  margin-inline-start: 4px;
+  margin-inline-start: 6px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-full);
   background: var(--surface-field);
@@ -2556,6 +2556,20 @@ button {
   background: var(--surface-field);
   color: var(--text-primary);
   font-size: var(--typescale-ui-body-dense-size, 12px);
+}
+
+/* ADR-12: pre-operation reorder warning row inside an expanded bundle (Portable mode only).
+   Shares the child rows' 44px indent and bottom hairline; compact so it does not disturb
+   the 56px child-row measurement grid. */
+.vw-child-note-row {
+  padding: 4px 8px 4px 44px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.vw-child-note-row .vw-patch-scope {
+  padding: 4px 8px;
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.4;
 }
 
 /* REQ-LIST-04: Bundle child row — pure 44px left indent, zero thumbnail, zero left guide line */

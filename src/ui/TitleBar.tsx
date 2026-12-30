@@ -76,14 +76,19 @@ function TitleBarImpl({
         setChipOpen(false);
       }
     };
+    // Capture-phase Escape: the popover consumes the key before the app-wide bubble
+    // handler can see it, so closing the persistence popover never clears bulk selection.
     const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === 'Escape') setChipOpen(false);
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setChipOpen(false);
     };
     window.addEventListener('pointerdown', onPointerDown);
-    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown);
-      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onKeyDown, true);
     };
   }, [chipOpen]);
 
@@ -122,7 +127,7 @@ function TitleBarImpl({
             >
               <p>
                 閲覧・検索と仮注記（タグ・お気に入り・既読・12
-                色マーカー・引用内メモ・独立メモ）が利用でき、差分パッチ（.webclip-patch.json）で持ち出せます。
+                色マーカー・引用内メモ・独立メモ）が利用できます。差分パッチ（.webclip-patch.json）に含まれるのは、既存アイテムへの注記と状態変更（コレクション移動・ゴミ箱移動など）だけです。このセッションで取り込んだアイテムと、そのアイテムへの注記は含まれません。
               </p>
               <p>
                 新規取り込み・URL/本文編集・構造変更（コレクション作成・バンドル作成・子ページ並べ替え・リンク変更・完全削除）はこのセッション限定で永続化されません。
