@@ -21,23 +21,24 @@ import {
   matchQueryEntries,
   searchLinkCandidatesInModel,
 } from '../../core/query/inMemoryQuery';
-import type {
-  AppSettings,
-  BackupResult,
-  BundleChild,
-  ClipItem,
-  CollectionNode,
-  ExternalNoteChange,
-  IndexRebuildStatus,
-  IngestClipInput,
-  IngestClipResult,
-  ItemLinksData,
-  ListQuery,
-  Marker,
-  NavCounts,
-  PatchApplyReport,
-  RuntimeCapabilities,
-  WebclipPatch,
+import {
+  type AppSettings,
+  type BackupResult,
+  type BundleChild,
+  type ClipItem,
+  type CollectionNode,
+  DEFAULT_LIST_PAGE_SIZE,
+  type ExternalNoteChange,
+  type IndexRebuildStatus,
+  type IngestClipInput,
+  type IngestClipResult,
+  type ItemLinksData,
+  type ListQuery,
+  type Marker,
+  type NavCounts,
+  type PatchApplyReport,
+  type RuntimeCapabilities,
+  type WebclipPatch,
 } from '../../core/types/clip';
 import { loadStoredSettings, persistStoredSettings } from '../memory/memoryBackend';
 import { parseCatalogJsonl, wireToBundleChildren, wireToClipItem } from './catalogRead';
@@ -300,7 +301,7 @@ export class FsWorkspaceBackend implements BackendPort {
     const sorted = matchQueryEntries(this.queryModel(), query);
     const totalCount = sorted.length;
     const offset = Math.max(0, query.offset ?? 0);
-    const limit = query.limit !== undefined ? Math.max(0, query.limit) : 100;
+    const limit = query.limit !== undefined ? Math.max(0, query.limit) : DEFAULT_LIST_PAGE_SIZE;
     const items = limit === 0 ? [] : sorted.slice(offset, offset + limit);
     return {
       items,
@@ -314,7 +315,7 @@ export class FsWorkspaceBackend implements BackendPort {
 
   async queryItemIds(query: ListQuery) {
     const offset = query.offset ?? 0;
-    const limit = query.limit ?? 100;
+    const limit = query.limit ?? DEFAULT_LIST_PAGE_SIZE;
     return matchQueryEntries(this.queryModel(), query)
       .slice(offset, offset + limit)
       .map((e) => e.item.id);
