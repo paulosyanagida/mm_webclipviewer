@@ -301,26 +301,31 @@ async function waitForIndex(backend: FsWorkspaceBackend): Promise<void> {
   );
 }
 
+/** Stubs URL.createObjectURL/revokeObjectURL with tracking arrays (jsdom has no blob URLs). */
+function stubObjectUrls(tracking: { objectUrls: string[]; revokedUrls: string[] }): void {
+  tracking.objectUrls.length = 0;
+  tracking.revokedUrls.length = 0;
+  vi.stubGlobal(
+    'URL',
+    Object.assign(URL, {
+      createObjectURL: vi.fn(() => {
+        const url = `blob:mock-${tracking.objectUrls.length}`;
+        tracking.objectUrls.push(url);
+        return url;
+      }),
+      revokeObjectURL: vi.fn((url: string) => {
+        tracking.revokedUrls.push(url);
+      }),
+    }),
+  );
+}
+
 describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace connection', () => {
   const objectUrls: string[] = [];
   const revokedUrls: string[] = [];
 
   beforeEach(() => {
-    objectUrls.length = 0;
-    revokedUrls.length = 0;
-    vi.stubGlobal(
-      'URL',
-      Object.assign(URL, {
-        createObjectURL: vi.fn(() => {
-          const url = `blob:mock-${objectUrls.length}`;
-          objectUrls.push(url);
-          return url;
-        }),
-        revokeObjectURL: vi.fn((url: string) => {
-          revokedUrls.push(url);
-        }),
-      }),
-    );
+    stubObjectUrls({ objectUrls, revokedUrls });
   });
 
   afterEach(() => {
@@ -793,5 +798,313 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
         delete w.showDirectoryPicker;
       }
     });
+  });
+});
+
+/**
+ * Rewrites a fixture tree's catalog records through `mutate`, preserving corrupt fixture
+ * lines verbatim — the fixture intentionally contains one unparseable line, so naive
+ * JSON.parse-everything helpers crash before the backend ever runs.
+ */
+function rewriteCatalogRecords(
+  tree: VirtualFsDir,
+  mutate: (records: Record<string, unknown>[]) => void,
+): VirtualFsDir {
+  const rawLines = (tree['catalog.jsonl'] as string).split('\n').filter((l) => l.trim().length > 0);
+  const records: Record<string, unknown>[] = [];
+  const slots: (string | null)[] = [];
+  for (const line of rawLines) {
+    try {
+      records.push(JSON.parse(line) as Record<string, unknown>);
+      slots.push(null);
+    } catch {
+      slots.push(line);
+    }
+  }
+  mutate(records);
+  // Mutated records serialize in their (possibly re-ordered/extended) sequence; corrupt
+  // fixture lines survive verbatim at the end — they are unparseable either way, so their
+  // position never affects record semantics.
+  const corruptLines = slots.filter((slot): slot is string => slot !== null);
+  tree['catalog.jsonl'] = [...records.map((r) => JSON.stringify(r)), ...corruptLines].join('\n');
+  return tree;
+}
+
+describe('PR20 review hardening: catalog validation + duplicate ids (Fix 1)', () => {
+  function catalogWithOverrides(
+    overrides: (records: Record<string, unknown>[]) => void,
+  ): VirtualFsDir {
+    return rewriteCatalogRecords(buildWorkspaceTree(), overrides);
+  }
+
+  it('survives a non-array children field without crashing the connection', async () => {
+    const tree = catalogWithOverrides((records) => {
+      const bundle = records.find((r) => r.format === 'bundle');
+      if (bundle) bundle.children = { not: 'an array' };
+    });
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const children = await backend.getBundleChildren(BUNDLE_ID);
+    expect(children).toEqual([]);
+    const page = await backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' });
+    expect(page.totalCount).toBe(6);
+    backend.dispose();
+  });
+
+  it('drops null entries and children missing required fields, keeping valid siblings', async () => {
+    const tree = catalogWithOverrides((records) => {
+      const bundle = records.find((r) => r.format === 'bundle');
+      if (bundle) {
+        bundle.children = [
+          null,
+          { id: 'broken-child', title: 'no file_rel_path' },
+          {
+            id: 'wc-20261027-0700-c1',
+            title: 'バンドル子ページ',
+            url: 'https://example.com/child',
+            host: 'example.com',
+            file_rel_path: `${BUNDLE_DIR}child-a.html`,
+            saved_at: '2026-10-27T07:00:00Z',
+            updated_at: '2026-10-27T07:00:00Z',
+            size_bytes: 100,
+            excerpt: 'x',
+            headings: 'not-an-array',
+          },
+        ];
+      }
+    });
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const children = await backend.getBundleChildren(BUNDLE_ID);
+    expect(children.map((c) => c.id)).toEqual([BUNDLE_CHILD_ID]);
+    expect(children[0]?.headings).toEqual([]);
+    backend.dispose();
+  });
+
+  it('never throws on type-garbled scalar fields', async () => {
+    const tree = catalogWithOverrides((records) => {
+      const html = records.find((r) => r.id === HTML_ID);
+      if (html) {
+        html.format = 42;
+        html.size_bytes = 'huge';
+        html.pages = 'many';
+        html.duration_sec = 'long';
+        html.cover_url = 7;
+        html.cover_path = false;
+      }
+    });
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const item = await backend.getItem(HTML_ID);
+    expect(item).not.toBeNull();
+    expect(item?.format).toBe('html');
+    backend.dispose();
+  });
+
+  it('applies last-write-wins for duplicate ids so list and itemsById stay consistent', async () => {
+    const tree = catalogWithOverrides((records) => {
+      const first = records.find((r) => r.id === HTML_ID);
+      if (first) {
+        records.push({ ...first, title: 'duplicate-last-wins-title' });
+      }
+    });
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const page = await backend.queryItemsPage({ nav: 'all', search: '', sort: 'saved-desc' });
+    // The duplicate collapses to a single logical item carrying the LAST record's title.
+    expect(page.totalCount).toBe(6);
+    expect(page.items.filter((e) => e.item.id === HTML_ID)).toHaveLength(1);
+    const item = await backend.getItem(HTML_ID);
+    expect(item?.title).toBe('duplicate-last-wins-title');
+    backend.dispose();
+  });
+});
+
+describe('PR20 review hardening: image ObjectURL generation guard (Fix 2)', () => {
+  const objectUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  beforeEach(() => {
+    stubObjectUrls({ objectUrls, revokedUrls });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('a stale image read never revokes the current item ObjectURL', async () => {
+    // Turn the html item into a second image so both selections vend ObjectURLs.
+    const tree = rewriteCatalogRecords(buildWorkspaceTree(), (records) => {
+      const htmlRec = records.find((r) => r.id === HTML_ID);
+      if (htmlRec) htmlRec.format = 'image';
+    });
+    // Give image A a real original file too.
+    const clips = tree.clips as VirtualFsDir;
+    const y2026 = clips['2026'] as VirtualFsDir;
+    const m10 = y2026['10'] as VirtualFsDir;
+    const d31 = m10['31'] as VirtualFsDir;
+    const htmlDirEntry = d31['wc-20261031-0142-sqlite-fts5'] as VirtualFsDir;
+    htmlDirEntry['original.png'] = PNG_BYTES;
+
+    // Wrap the virtual root so reads of image A's original.png hang until released.
+    const inner = createVirtualFsRoot(tree);
+    type Handle = {
+      name: string;
+      getDirectoryHandle(n: string): Promise<Handle>;
+      getFileHandle(n: string): Promise<{ name: string; getFile(): Promise<File> }>;
+    };
+    let gateResolve: (f: File) => void = () => undefined;
+    const wrap = (node: Handle, path: string): Handle => ({
+      name: node.name,
+      getDirectoryHandle: async (n: string) =>
+        wrap(await node.getDirectoryHandle(n), `${path}${n}/`),
+      getFileHandle: async (n: string) => {
+        const fh = await node.getFileHandle(n);
+        const fullPath = `${path}${n}`;
+        return {
+          name: fh.name,
+          getFile: () => {
+            if (fullPath === `${HTML_DIR}original.png`) {
+              return new Promise<File>((resolve) => {
+                gateResolve = resolve;
+              });
+            }
+            return fh.getFile();
+          },
+        };
+      },
+    });
+
+    const backend = await FsWorkspaceBackend.connect(wrap(inner as unknown as Handle, ''));
+    // Kick off image A (hangs inside getFile), then navigate to image B which completes.
+    const promiseA = backend.getItem(HTML_ID);
+    await new Promise((r) => setTimeout(r, 20));
+    const itemB = await backend.getItem(IMAGE_ID);
+    expect(itemB?.coverUrl).toMatch(/^blob:mock-/);
+    const urlB = itemB?.coverUrl ?? '';
+    // Image A's read finishes AFTER B is already the live selection.
+    gateResolve(new File([PNG_BYTES.slice().buffer as ArrayBuffer], 'original.png'));
+    await promiseA;
+    // B's URL must still be live — the stale A completion revoked nothing.
+    expect(revokedUrls).not.toContain(urlB);
+    backend.dispose();
+  });
+});
+
+describe('PR20 review hardening: search normalization + query caching (Fix 3)', () => {
+  it('reuses normalized search fields across repeated identical queries', async () => {
+    const backend = await connectBackend();
+    await waitForIndex(backend);
+    const spy = vi.spyOn(
+      FsWorkspaceBackend.prototype as unknown as {
+        getSearchFields: (...args: never[]) => unknown;
+      },
+      'getSearchFields',
+    );
+    const query = { nav: 'all' as const, search: 'trigram', sort: 'saved-desc' as const };
+    await backend.queryItemsPage(query);
+    await backend.queryItemsPage(query);
+    await backend.queryItemIds(query);
+    // With caching, repeated identical queries do not rebuild normalized fields at all.
+    expect(spy.mock.calls.length).toBeLessThanOrEqual(6);
+    spy.mockRestore();
+    backend.dispose();
+  });
+
+  it('search hits newly indexed body content after indexing completes', async () => {
+    const backend = await connectBackend();
+    await waitForIndex(backend);
+    const hit = await backend.queryItemsPage({
+      nav: 'all',
+      search: '部分一致',
+      sort: 'saved-desc',
+    });
+    expect(hit.items.some((e) => e.item.id === HTML_ID)).toBe(true);
+    backend.dispose();
+  });
+});
+
+describe('PR20 review hardening: cover_path resolution + path normalization (Fix 5)', () => {
+  const objectUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  beforeEach(() => {
+    stubObjectUrls({ objectUrls, revokedUrls });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  function treeWithImageCover(coverPathValue: string, pathOverride?: string): VirtualFsDir {
+    return rewriteCatalogRecords(buildWorkspaceTree(), (records) => {
+      const img = records.find((r) => r.id === IMAGE_ID);
+      if (img) {
+        img.cover_path = coverPathValue;
+        if (pathOverride !== undefined) img.path = pathOverride;
+      }
+    });
+  }
+
+  it('reads body/companions/image for items whose catalog path lacks the trailing slash', async () => {
+    const tree = rewriteCatalogRecords(buildWorkspaceTree(), (records) => {
+      for (const rec of records) {
+        if (typeof rec.path === 'string' && rec.path.endsWith('/')) {
+          rec.path = rec.path.slice(0, -1);
+        }
+      }
+    });
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    await waitForIndex(backend);
+    const item = await backend.getItem(HTML_ID);
+    expect(item?.body).toContain('日本語は語の区切り');
+    const note = await backend.getNote(HTML_ID);
+    expect(note.length).toBeGreaterThan(0);
+    const image = await backend.getItem(IMAGE_ID);
+    expect(image?.coverUrl).toMatch(/^blob:mock-/);
+    backend.dispose();
+  });
+
+  it('resolves a clip-relative cover_path (custom-cover.png) inside the clip directory', async () => {
+    const tree = treeWithImageCover('custom-cover.png');
+    const clips = tree.clips as VirtualFsDir;
+    const y2026 = clips['2026'] as VirtualFsDir;
+    const m10 = y2026['10'] as VirtualFsDir;
+    const d30 = m10['30'] as VirtualFsDir;
+    const imgDir = d30['wc-20261030-0911-sunset-photo'] as VirtualFsDir;
+    imgDir['custom-cover.png'] = PNG_BYTES;
+    // Remove the probed originals so ONLY the cover path can produce the URL.
+    delete imgDir['original.png'];
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const image = await backend.getItem(IMAGE_ID);
+    expect(image?.coverUrl).toMatch(/^blob:mock-/);
+    backend.dispose();
+  });
+
+  it('rejects malicious cover_path values escaping the owning clip', async () => {
+    for (const evil of [
+      'workspace-state.json',
+      `${HTML_DIR}original.html`,
+      `../10/31/wc-20261031-0142-sqlite-fts5/original.html`,
+      'clips/2026/10/30/wc-20261030-0911-sunset-photo/sub/cover.png',
+    ]) {
+      const tree = treeWithImageCover(evil);
+      const clips = tree.clips as VirtualFsDir;
+      const y2026 = clips['2026'] as VirtualFsDir;
+      const m10 = y2026['10'] as VirtualFsDir;
+      const d30 = m10['30'] as VirtualFsDir;
+      const imgDir = d30['wc-20261030-0911-sunset-photo'] as VirtualFsDir;
+      delete imgDir['original.png'];
+      const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+      const image = await backend.getItem(IMAGE_ID);
+      expect(image?.coverUrl ?? '').not.toMatch(/^blob:mock-/);
+      backend.dispose();
+    }
+  });
+
+  it('accepts a workspace-relative cover_path inside the owning clip directory', async () => {
+    const tree = treeWithImageCover(`${IMAGE_DIR}cover.png`);
+    const clips = tree.clips as VirtualFsDir;
+    const y2026 = clips['2026'] as VirtualFsDir;
+    const m10 = y2026['10'] as VirtualFsDir;
+    const d30 = m10['30'] as VirtualFsDir;
+    const imgDir = d30['wc-20261030-0911-sunset-photo'] as VirtualFsDir;
+    delete imgDir['original.png'];
+    const backend = await FsWorkspaceBackend.connect(createVirtualFsRoot(tree));
+    const image = await backend.getItem(IMAGE_ID);
+    expect(image?.coverUrl).toMatch(/^blob:mock-/);
+    backend.dispose();
   });
 });

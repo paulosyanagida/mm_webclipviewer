@@ -103,3 +103,38 @@ export async function readBinaryFile(
     return null;
   }
 }
+
+/**
+ * Resolves a catalog `cover_path` to a workspace-relative path owned by the given clip
+ * directory, mirroring the `resolveImageDisplaySrc` rules (Slice 1F-1):
+ * - a bare clip-relative name (`cover.png`) resolves inside the clip directory;
+ * - a workspace-relative path is accepted only when it stays inside the owning clip
+ *   directory AND the remainder is a bare filename — references to other clips,
+ *   `workspace-state.json`, parent traversal, or subdirectories reject fail-closed.
+ * `itemPath` must already be in canonical trailing-slash form (or empty for link-only
+ * items, which own no clip directory and therefore resolve nothing).
+ */
+export function resolveCoverImageRelPath(itemPath: string, coverPath: string): string | null {
+  if (!itemPath || !coverPath) return null;
+  const base = itemPath.endsWith('/') ? itemPath : `${itemPath}/`;
+  let rel: string;
+  if (coverPath.startsWith(base)) {
+    rel = coverPath.slice(base.length);
+  } else if (!coverPath.includes('/')) {
+    rel = coverPath;
+  } else {
+    return null;
+  }
+  if (
+    rel.length === 0 ||
+    rel.includes('/') ||
+    rel.includes('\\') ||
+    rel.includes('\u0000') ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.includes('..')
+  ) {
+    return null;
+  }
+  return `${base}${rel}`;
+}

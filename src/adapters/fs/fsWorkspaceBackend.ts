@@ -19,9 +19,14 @@ import {
   activeItemsOf,
   computeNavCounts,
   type InMemoryQueryModel,
+  listQueryCacheKey,
   matchQueryEntries,
   searchLinkCandidatesInModel,
 } from '../../core/query/inMemoryQuery';
+import {
+  buildNormalizedSearchFields,
+  type NormalizedClipSearchFields,
+} from '../../core/query/search';
 import {
   type AppSettings,
   type BackupResult,
@@ -34,6 +39,7 @@ import {
   type IngestClipInput,
   type IngestClipResult,
   type ItemLinksData,
+  type ListEntry,
   type ListQuery,
   type Marker,
   type NavCounts,
@@ -43,7 +49,12 @@ import {
 } from '../../core/types/clip';
 import { loadStoredSettings, persistStoredSettings } from '../memory/memoryBackend';
 import { parseCatalogJsonl, wireToBundleChildren, wireToClipItem } from './catalogRead';
-import { readBinaryFile, readTextFile, splitSafeRelativePath } from './fsPath';
+import {
+  readBinaryFile,
+  readTextFile,
+  resolveCoverImageRelPath,
+  splitSafeRelativePath,
+} from './fsPath';
 import type { FsDirectoryHandleLite } from './fsTypes';
 import {
   DEFAULT_WORKSPACE_COLLECTIONS,
@@ -88,6 +99,9 @@ export class FsWorkspaceBackend implements BackendPort {
   private readonly bundleChildren: Map<string, readonly BundleChild[]>;
   private readonly contentCache = new Map<string, ItemContentCache>();
   private readonly objectUrls = new Map<string, string>();
+  private readonly queryCache: Map<string, readonly ListEntry[]> = new Map();
+  private readonly searchFieldsCache: Map<string, NormalizedClipSearchFields> = new Map();
+  private activeImageRequestSeq = 0;
   private indexingComplete = false;
   private bodyIndexedCount = 0;
   private disposed = false;
@@ -133,11 +147,15 @@ export class FsWorkspaceBackend implements BackendPort {
     const itemLinks = state?.itemLinks ?? [];
 
     const collectionNames = state?.collectionNames ?? new Map([['unsorted', '未分類']]);
-    const items: ClipItem[] = [];
+    // Duplicate catalog ids collapse last-write-wins: `items` and `itemsById` must never
+    // disagree about which record an id carries (a hand-edited or concurrently appended
+    // catalog can otherwise resurrect stale metadata depending on the read path).
+    const itemsByIdOrdered = new Map<string, ClipItem>();
     const bundleChildren = new Map<string, readonly BundleChild[]>();
     for (const rec of records) {
       const itemState = itemStates.get(rec.id);
-      items.push(
+      itemsByIdOrdered.set(
+        rec.id,
         wireToClipItem(rec, {
           ...itemState,
           collection: resolveCollectionName(itemState, collectionNames),
@@ -147,6 +165,7 @@ export class FsWorkspaceBackend implements BackendPort {
         bundleChildren.set(rec.id, wireToBundleChildren(rec.id, rec.children));
       }
     }
+    const items: ClipItem[] = [...itemsByIdOrdered.values()];
 
     return new FsWorkspaceBackend(root, items, collections, itemLinks, bundleChildren);
   }
@@ -158,6 +177,50 @@ export class FsWorkspaceBackend implements BackendPort {
       URL.revokeObjectURL(url);
     }
     this.objectUrls.clear();
+    this.queryCache.clear();
+    this.searchFieldsCache.clear();
+    this.contentCache.clear();
+  }
+
+  /**
+   * Query-cache invalidation (Fix: cached results must never outlive the content they
+   * were computed from). Read-only items never mutate after their first content load,
+   * so invalidation is a one-time event per item — chunk-wise during indexing, then
+   * never again in steady state.
+   */
+  private invalidateQueryCaches(itemId?: string): void {
+    this.queryCache.clear();
+    if (itemId) {
+      this.searchFieldsCache.delete(itemId);
+    } else {
+      this.searchFieldsCache.clear();
+    }
+  }
+
+  private getSearchFields(
+    item: ClipItem,
+    itemMarkers: readonly Marker[],
+    note: string,
+  ): NormalizedClipSearchFields {
+    const cached = this.searchFieldsCache.get(item.id);
+    if (cached) return cached;
+    const built = buildNormalizedSearchFields(item, itemMarkers, note);
+    this.searchFieldsCache.set(item.id, built);
+    return built;
+  }
+
+  /** Shared query-result memoization — identical keying to MemoryBackend (30k contract). */
+  private matchingEntries(query: ListQuery): readonly ListEntry[] {
+    const cacheKey = listQueryCacheKey(query);
+    const cached = this.queryCache.get(cacheKey);
+    if (cached) return cached;
+    const sorted = matchQueryEntries(this.queryModel(), query);
+    if (this.queryCache.size >= 8) {
+      const oldestKey = this.queryCache.keys().next().value;
+      if (oldestKey !== undefined) this.queryCache.delete(oldestKey);
+    }
+    this.queryCache.set(cacheKey, sorted);
+    return sorted;
   }
 
   private queryModel(): InMemoryQueryModel {
@@ -166,6 +229,7 @@ export class FsWorkspaceBackend implements BackendPort {
       collections: this.collections,
       markersFor: (itemId) => this.contentCache.get(itemId)?.markers ?? [],
       noteFor: (itemId) => this.contentCache.get(itemId)?.note ?? '',
+      searchFieldsFor: (item, itemMarkers, note) => this.getSearchFields(item, itemMarkers, note),
     };
   }
 
@@ -234,6 +298,8 @@ export class FsWorkspaceBackend implements BackendPort {
     });
     this.itemsById.clear();
     for (const item of this.items) this.itemsById.set(item.id, item);
+    // Bodies just materialized into the items array wholesale — drop every derived cache.
+    this.invalidateQueryCaches();
     this.indexingComplete = true;
   }
 
@@ -264,7 +330,17 @@ export class FsWorkspaceBackend implements BackendPort {
         }),
       );
     }
-    await Promise.all(jobs);
+    try {
+      await Promise.all(jobs);
+    } finally {
+      if (jobs.length > 0) {
+        // Fresh content changes what searches can hit — cached normalized fields and
+        // query results computed from the pre-load state are no longer trustworthy.
+        // This must run even when a read rejects: sibling jobs may already have
+        // materialized their fields into the cache.
+        this.invalidateQueryCaches(itemId);
+      }
+    }
     return cache;
   }
 
@@ -307,7 +383,7 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   async queryItemsPage(query: ListQuery) {
-    const sorted = matchQueryEntries(this.queryModel(), query);
+    const sorted = this.matchingEntries(query);
     const totalCount = sorted.length;
     const offset = Math.max(0, query.offset ?? 0);
     const limit = query.limit !== undefined ? Math.max(0, query.limit) : DEFAULT_LIST_PAGE_SIZE;
@@ -325,15 +401,13 @@ export class FsWorkspaceBackend implements BackendPort {
   async queryItemIds(query: ListQuery) {
     const offset = query.offset ?? 0;
     const limit = query.limit ?? DEFAULT_LIST_PAGE_SIZE;
-    return matchQueryEntries(this.queryModel(), query)
+    return this.matchingEntries(query)
       .slice(offset, offset + limit)
       .map((e) => e.item.id);
   }
 
   async findItemPositionsInQuery(query: ListQuery, ids: readonly string[]) {
-    const byId = new Map(
-      matchQueryEntries(this.queryModel(), query).map((entry, i) => [entry.item.id, i]),
-    );
+    const byId = new Map(this.matchingEntries(query).map((entry, i) => [entry.item.id, i]));
     return ids.map((id) => byId.get(id) ?? null);
   }
 
@@ -372,6 +446,10 @@ export class FsWorkspaceBackend implements BackendPort {
     if (item.format === 'image') {
       const url = await this.imageObjectUrl(item);
       if (url) result = { ...result, coverUrl: url };
+    } else {
+      // Selecting a non-image item also supersedes any in-flight image read: without this
+      // bump a stale completion could register a blob for an item nobody is viewing.
+      this.activeImageRequestSeq += 1;
     }
     return result;
   }
@@ -379,6 +457,9 @@ export class FsWorkspaceBackend implements BackendPort {
   /** Locates the original binary for an image item and returns a tracked ObjectURL. */
   private async imageObjectUrl(item: ClipItem): Promise<string | null> {
     if (!item.path || !splitSafeRelativePath(item.path)) return null;
+    // Generation guard (race fix): every new request invalidates in-flight older reads.
+    // A stale completion must neither revoke the live item's URL nor register its own.
+    const seq = ++this.activeImageRequestSeq;
     const cached = this.objectUrls.get(item.id);
     if (cached) return cached;
 
@@ -387,10 +468,20 @@ export class FsWorkspaceBackend implements BackendPort {
       file = await readBinaryFile(this.root, `${item.path}${candidate}`);
       if (file) break;
     }
-    if (!file && item.coverPath && splitSafeRelativePath(item.coverPath)) {
-      file = await readBinaryFile(this.root, item.coverPath);
+    if (!file && item.coverPath) {
+      // Cover paths follow the Slice 1F-1 ownership rules: clip-relative names resolve
+      // inside the owning clip; workspace-relative paths must stay within it. Anything
+      // reaching outside (other clips, workspace-state.json, traversal) is refused.
+      const coverRel = resolveCoverImageRelPath(item.path, item.coverPath);
+      if (coverRel && splitSafeRelativePath(coverRel)) {
+        file = await readBinaryFile(this.root, coverRel);
+      }
     }
     if (!file) return null;
+    if (seq !== this.activeImageRequestSeq || this.disposed) {
+      // Superseded while reading — touch nothing: no revocation, no new URL, no leak.
+      return null;
+    }
 
     // Item-switch release: only the most recently requested item keeps its URLs alive.
     for (const [otherId, url] of this.objectUrls) {

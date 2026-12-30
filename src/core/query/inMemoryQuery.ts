@@ -113,6 +113,22 @@ export function computeNavCounts(model: InMemoryQueryModel): NavCounts {
  * Filters `model.items` by the nav view + structured/free-text search and returns sorted
  * list entries. Pure: no caching — callers layer their own cache keys on top.
  */
+/**
+ * Canonical cache key for query-result memoization, shared by both in-memory backends.
+ * Offset/limit are deliberately excluded — the cached value is the full sorted match list,
+ * and paging slices it afterwards.
+ */
+export function listQueryCacheKey(query: ListQuery): string {
+  return JSON.stringify({
+    nav: query.nav,
+    search: query.search,
+    sort: query.sort,
+    formats: query.formats ?? null,
+    tags: query.tags ?? null,
+    colors: query.colors ?? null,
+  });
+}
+
 export function matchQueryEntries(
   model: InMemoryQueryModel,
   query: ListQuery,

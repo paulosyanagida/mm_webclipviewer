@@ -66,6 +66,87 @@ export function formatDurationSec(sec: number): string {
   return `${mins}:${String(rem).padStart(2, '0')}`;
 }
 
+/** Type-safe string extraction: scalar type garbage degrades to `undefined`, never throws. */
+function strOrUndefined(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function numOrUndefined(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+/**
+ * Validates one raw bundle child entry, returning a sanitized wire child or `null` when
+ * required string fields are missing. `headings` adopts string elements only — a corrupt
+ * child never crashes the connection nor poisons its valid siblings.
+ */
+function sanitizeBundleChild(raw: unknown): CatalogBundleChildWire | null {
+  if (typeof raw !== 'object' || raw === null) return null;
+  const rec = raw as Record<string, unknown>;
+  if (
+    typeof rec.id !== 'string' ||
+    rec.id.length === 0 ||
+    typeof rec.title !== 'string' ||
+    typeof rec.file_rel_path !== 'string' ||
+    rec.file_rel_path.length === 0
+  ) {
+    return null;
+  }
+  return {
+    id: rec.id,
+    title: rec.title,
+    url: strOrUndefined(rec.url) ?? '',
+    host: strOrUndefined(rec.host) ?? '',
+    file_rel_path: rec.file_rel_path,
+    saved_at: strOrUndefined(rec.saved_at) ?? '',
+    updated_at: strOrUndefined(rec.updated_at) ?? '',
+    size_bytes: numOrUndefined(rec.size_bytes) ?? 0,
+    excerpt: strOrUndefined(rec.excerpt) ?? '',
+    headings: Array.isArray(rec.headings)
+      ? rec.headings.filter((h): h is string => typeof h === 'string')
+      : [],
+  };
+}
+
+/**
+ * Sanitizes one parsed catalog record: scalar type garbage degrades to safe defaults,
+ * a non-array `children` field is invalidated (the record itself survives — the bundle
+ * simply has no readable children), and each array entry is validated individually.
+ */
+function sanitizeCatalogRecord(parsed: Record<string, unknown>): CatalogRecordWire {
+  const children = Array.isArray(parsed.children)
+    ? parsed.children
+        .map((c) => sanitizeBundleChild(c))
+        .filter((c): c is CatalogBundleChildWire => c !== null)
+    : undefined;
+  const coverUrl = strOrUndefined(parsed.cover_url);
+  const coverPath = strOrUndefined(parsed.cover_path);
+  const pages = numOrUndefined(parsed.pages);
+  const durationSec = numOrUndefined(parsed.duration_sec);
+  const dimensions = strOrUndefined(parsed.dimensions);
+  return {
+    ...(typeof parsed.schema === 'number' ? { schema: parsed.schema } : {}),
+    id: parsed.id as string,
+    title: parsed.title as string,
+    url: strOrUndefined(parsed.url) ?? '',
+    host: strOrUndefined(parsed.host) ?? '',
+    format: strOrUndefined(parsed.format) ?? '',
+    path: strOrUndefined(parsed.path) ?? '',
+    file_stem: strOrUndefined(parsed.file_stem) ?? '',
+    saved_at: strOrUndefined(parsed.saved_at) ?? '',
+    updated_at: strOrUndefined(parsed.updated_at) ?? '',
+    size_bytes: numOrUndefined(parsed.size_bytes) ?? 0,
+    excerpt: strOrUndefined(parsed.excerpt) ?? '',
+    ...(coverUrl !== undefined ? { cover_url: coverUrl } : {}),
+    ...(coverPath !== undefined ? { cover_path: coverPath } : {}),
+    ...(parsed.link_only === true ? { link_only: true } : {}),
+    ...(pages !== undefined ? { pages } : {}),
+    ...(durationSec !== undefined ? { duration_sec: durationSec } : {}),
+    ...(dimensions !== undefined ? { dimensions } : {}),
+    ...(children !== undefined ? { children } : {}),
+  };
+}
+
 /** Parses `catalog.jsonl` line by line, skipping blank lines and unparseable records. */
 export function parseCatalogJsonl(text: string): CatalogParseResult {
   const records: CatalogRecordWire[] = [];
@@ -74,18 +155,18 @@ export function parseCatalogJsonl(text: string): CatalogParseResult {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      const parsed = JSON.parse(trimmed) as CatalogRecordWire;
+      const parsed = JSON.parse(trimmed) as unknown;
       if (
         typeof parsed !== 'object' ||
         parsed === null ||
-        typeof parsed.id !== 'string' ||
-        parsed.id.length === 0 ||
-        typeof parsed.title !== 'string'
+        typeof (parsed as Record<string, unknown>).id !== 'string' ||
+        ((parsed as Record<string, unknown>).id as string).length === 0 ||
+        typeof (parsed as Record<string, unknown>).title !== 'string'
       ) {
         skippedLines += 1;
         continue;
       }
-      records.push(parsed);
+      records.push(sanitizeCatalogRecord(parsed as Record<string, unknown>));
     } catch {
       skippedLines += 1;
     }
@@ -96,6 +177,17 @@ export function parseCatalogJsonl(text: string): CatalogParseResult {
 /** Catalog ISO timestamps map to the UI wire format `YYYY-MM-DD` (first 10 chars). */
 export function isoToWireDate(iso: string): string {
   return typeof iso === 'string' && iso.length >= 10 ? iso.slice(0, 10) : '';
+}
+
+/**
+ * Normalizes the clip directory path to its canonical trailing-slash form. `webclip-core`
+ * always writes it, but a hand-edited or corrupt catalog may drop it — every consumer
+ * (`article.md` reads, companion paths, cover ownership checks) joins with simple string
+ * concatenation, so the canonical form is enforced once here.
+ */
+export function normalizeClipDirPath(path: string): string {
+  if (path.length === 0 || path.endsWith('/')) return path;
+  return `${path}/`;
 }
 
 /**
@@ -126,7 +218,7 @@ export function wireToClipItem(
     tags: [...(state?.tags ?? [])],
     unread: state?.unread ?? true,
     fav: state?.fav ?? false,
-    path: rec.path ?? '',
+    path: normalizeClipDirPath(rec.path ?? ''),
     fileStem: rec.file_stem ?? rec.id,
     excerpt: rec.excerpt ?? '',
     size: formatSizeLabel(rec.size_bytes ?? 0),

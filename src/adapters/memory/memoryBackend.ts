@@ -18,6 +18,7 @@ import {
   computeNavCounts,
   flattenCollectionNodes,
   type InMemoryQueryModel,
+  listQueryCacheKey,
   matchQueryEntries,
   searchLinkCandidatesInModel,
 } from '../../core/query/inMemoryQuery';
@@ -273,14 +274,7 @@ export class MemoryBackend implements BackendPort {
   }
 
   private matchingEntries(query: ListQuery): readonly ListEntry[] {
-    const cacheKey = JSON.stringify({
-      nav: query.nav,
-      search: query.search,
-      sort: query.sort,
-      formats: query.formats ?? null,
-      tags: query.tags ?? null,
-      colors: query.colors ?? null,
-    });
+    const cacheKey = listQueryCacheKey(query);
     const cached = this.queryCache.get(cacheKey);
     if (cached) return cached;
 
