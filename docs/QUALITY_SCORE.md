@@ -37,3 +37,13 @@
 - Rust 統合 `tests/workspace_interop.rs` 7 件：schema v1 完全一致書出（キー順・整形・末尾改行）・ウォーム起動 O(1) 指紋スキップ・コンパニオンのみ変更の検知再同期・壊れた JSON の fail-soft・symlink 拒否・既存 Desktop フォルダの無損失ミラー自動生成・外部 Workspace mode 編集（カタログ追加/purge/バンドル＋同名コレクション階層＋タグ/フラグ/ゴミ箱/リンク＋link-only 引用）の損失なし取込
 - 回帰：Vitest 378/378・Rust core 全統合スイート（fault_injection 17・full_restore 5・index_rebuild_30k 7・patch_lazy_baseline 23・td12_link_only_quotations 14 他）・`cargo fmt`/`clippy -D warnings` 両マニフェスト・`pnpm check:all`（E2E 123 含む）・`ui-centering`/`ui-editor-end`/`phase3-2a`/`phase3-2b` 各スイート緑
 - 未検収のまま維持：実機 Chromium `showDirectoryPicker` 手動検収（acceptance checklist の実機項目）・複数プロセス同時書込の OS レベル flock 排他（TD-13 に将来課題として正確に区別）
+
+## 2026-12-31 Phase 4 Slice 4A（PDF 高度ビューア）検証エビデンス
+
+- `BackendPort.getOriginalBinary` を Desktop（Rust `read_clip_binary` IPC・`InvokeResponseBody::Raw` でバイナリ直接転送）・Workspace mode（FS Access `readBinaryFile`）・Portable mode（`MemoryBackend` のセッション原本バイト、未保持時 `null` で抽出テキスト＋明示プレースホルダーへフォールバック）の 3 アダプタに実装。Rust IPC 試験は PDF バイト往復一致・not-found 区別・`../`／symlink 拒否を検証
+- `pdfjs-dist` 6.5.438 を `?raw` インライン Worker（パース Worker＋レンダラー Worker の双方を `Blob` URL・`type: "module"`）で組み込み。Single-HTML `file://` で **外部ネットワーク通信 0 件** を維持したまま 48 ページ PDF の実描画・連続スクロール遅延描画（可視 ±3 ページ・範囲外ビットマップ解放）・テキスト層抽出を Playwright で実証。jsdom 等 Worker 不可環境では安全フォールバック
+- Single-HTML バンドル実測 **2951.6 KiB**（gzip 換算 924 KiB。内訳の主要因はインライン化した `pdf.worker.min.mjs` 実測 1,271,915 バイトと `pdf.min.mjs` 474,284 バイト）— 現行 5 MiB 予算内で `verify-singlehtml.mjs` 変更なし・外部資産 0
+- 共有ページ送りピル（`FloatingPagePill`）をバンドル／PDF 共通契約へ統一：双方向同期・直接入力クランプ（`0→1`・`999→48`）・フォーカス復帰・2.5 秒自動フェードを両ランタイム E2E で実証
+- PDF 矩形マーカー `pdf-rect:p=<1..N>;x/y/w/h=<0..1>`（正規化座標）は `_quotation.md`（TS/Rust 往復・encodeURIComponent 経路）と `state.db.markers` をスキーマ変更なしで往復。12 色オーバーレイ・ドラッグ作成・矩形クリック引用フォーカス・ズーム 75–150% 比例追従・アンカー未特定バナー＋再指定を両ランタイム E2E で実証。Preview 型 1 列サムネイル（アウトラインタブ統合）のクリックジャンプも実証
+- `tests/pdf-viewer.test.ts`：アンカー encode/decode/clamp/不正値拒否・未特定判定・ページ入力クランプ・48p ジェネレーター妥当性・`FsWorkspaceBackend.getOriginalBinary`（原本読取＋トラバーサル拒否）・コンパニオン往復を含む 13/13 通過
+- 未検収のまま維持：macOS 実機 `.app` での PDF 描画・Worker 起動確認（dev-shell を含む実 WKWebView 検収未実施）、スクリーンリーダー実機読み上げ、狭幅実タッチ。グレードは引き続き **B+** を維持（実機未検収項目が残るため）

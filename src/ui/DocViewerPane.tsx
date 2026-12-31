@@ -1,6 +1,5 @@
 import {
   Fragment,
-  type KeyboardEvent,
   memo,
   type ReactNode,
   useEffect,
@@ -31,11 +30,10 @@ import {
   type RuntimeCapabilities,
   type ThemeMode,
 } from '../core/types/clip';
+import { FloatingPagePill, type FloatingPagePillHandle } from './FloatingPagePill';
 import {
   ArrowLeftIcon,
   CheckIcon,
-  ChevronLeftIcon,
-  ChevronRightIcon,
   ExternalLinkIcon,
   InfoIcon,
   LinkIcon,
@@ -55,6 +53,7 @@ import {
   UndoIcon,
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
+import { PdfViewerSurface } from './PdfViewerSurface';
 
 const PRIMARY_PICKER_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
 
@@ -87,6 +86,19 @@ export interface DocViewerPaneProps {
   readonly onToggleFullscreenDoc: () => void;
   readonly onFocusMarker: (markerId: string) => void;
   readonly onCreateMarkerFromSelection: (quote: string, color: MarkerColor) => void;
+  /** PDF rect-marker creation (REQ-DOC-03d): quote + normalized pdf-rect anchor + color. */
+  readonly onCreatePdfRectMarker: (input: {
+    quote: string;
+    color: MarkerColor;
+    anchor: string;
+  }) => void;
+  /** Reassigns a PDF marker anchor from the unresolved-banner flow. */
+  readonly onReassignPdfAnchor: (markerId: string, anchor: string) => void;
+  readonly getOriginalBinary: (itemId: string) => Promise<Uint8Array | null>;
+  readonly pdfCurrentPage: number;
+  readonly pdfJumpTarget: { readonly page: number; readonly seq: number } | null;
+  readonly onPdfCurrentPageChange: (page: number) => void;
+  readonly onJumpToPdfPage: (page: number) => void;
   readonly onUndo: () => void;
   readonly onCopyUrl: (url: string) => void;
   readonly onRevealInFinder?: (itemId: string) => void;
@@ -264,6 +276,13 @@ function DocViewerPaneImpl({
   onToggleFullscreenDoc,
   onFocusMarker,
   onCreateMarkerFromSelection,
+  onCreatePdfRectMarker,
+  onReassignPdfAnchor,
+  getOriginalBinary,
+  pdfCurrentPage,
+  pdfJumpTarget,
+  onPdfCurrentPageChange,
+  onJumpToPdfPage,
   onUndo,
   onCopyUrl,
   onRevealInFinder,
@@ -271,15 +290,13 @@ function DocViewerPaneImpl({
 }: DocViewerPaneProps) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
-  const [pageDraft, setPageDraft] = useState<string | null>(null);
-  const [pillVisible, setPillVisible] = useState(true);
-  const [pillPinned, setPillPinned] = useState(false);
+  const [pdfZoom, setPdfZoom] = useState(100);
+  const [pdfNumPages, setPdfNumPages] = useState(1);
   const moreRef = useRef<HTMLDivElement>(null);
   const articleRef = useRef<HTMLElement>(null);
   const docScrollRef = useRef<HTMLDivElement>(null);
-  const pillTimerRef = useRef<number | null>(null);
+  const pillRef = useRef<FloatingPagePillHandle>(null);
   const programmaticJumpUntilRef = useRef(0);
-  const skipBlurCommitRef = useRef(false);
 
   const contextKey = `${item?.id ?? ''}:${docViewMode}`;
   const prevContextKeyRef = useRef(contextKey);
@@ -287,7 +304,8 @@ function DocViewerPaneImpl({
     prevContextKeyRef.current = contextKey;
     if (moreOpen) setMoreOpen(false);
     if (selectionPopover) setSelectionPopover(null);
-    if (pageDraft !== null) setPageDraft(null);
+    if (pdfZoom !== 100) setPdfZoom(100);
+    if (pdfNumPages !== 1) setPdfNumPages(1);
   }
 
   const [menuAlignStart, setMenuAlignStart] = useState(false);
@@ -321,13 +339,8 @@ function DocViewerPaneImpl({
     };
   }, [moreOpen]);
 
-  useEffect(() => {
-    return () => {
-      if (pillTimerRef.current !== null) window.clearTimeout(pillTimerRef.current);
-    };
-  }, []);
-
   const isBundle = item?.format === 'bundle' && bundleChildren.length > 0;
+  const isPdf = item?.format === 'pdf';
   const activeBundleIdx = useMemo(() => {
     if (!isBundle) return 0;
     const idx = bundleChildren.findIndex((c) => c.id === activeBundleChildId);
@@ -371,14 +384,14 @@ function DocViewerPaneImpl({
     !item?.originalHtml &&
     !activeBundleChild?.originalHtml;
 
-  const schedulePillFade = () => {
-    setPillVisible(true);
-    if (pillTimerRef.current !== null) window.clearTimeout(pillTimerRef.current);
-    if (!pillPinned) {
-      pillTimerRef.current = window.setTimeout(() => {
-        setPillVisible(false);
-      }, 2500);
-    }
+  const pokePill = () => pillRef.current?.poke();
+
+  const handlePdfViewportInfo = (currentPage: number, totalPages: number) => {
+    setPdfNumPages((prev) => (prev === totalPages ? prev : totalPages));
+    onPdfCurrentPageChange(currentPage);
+    // Scroll interaction counts as pill activity — touch/coarse-pointer users never
+    // hover, so scrolling is what keeps the pill safely visible for them (REQ-DOC-04).
+    pokePill();
   };
 
   const jumpToBundlePage = (oneBasedPage: number, restoreScrollFocus = false) => {
@@ -388,35 +401,11 @@ function DocViewerPaneImpl({
     if (!target) return;
     programmaticJumpUntilRef.current = performance.now() + 300;
     onSelectBundleChild(target.id);
-    setPageDraft(null);
     const sheetEl = document.getElementById(`sheet-${target.id}`);
     if (sheetEl && typeof sheetEl.scrollIntoView === 'function') {
       sheetEl.scrollIntoView({ behavior: 'auto', block: 'start' });
     }
     if (restoreScrollFocus) {
-      docScrollRef.current?.focus({ preventScroll: true });
-    }
-  };
-
-  const handlePageInputCommit = (restoreScrollFocus: boolean) => {
-    const raw = (pageDraft ?? String(activeBundleIdx + 1)).trim();
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed)) {
-      jumpToBundlePage(parsed, restoreScrollFocus);
-    } else {
-      setPageDraft(null);
-    }
-  };
-
-  const handlePageInputKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      skipBlurCommitRef.current = true;
-      handlePageInputCommit(true);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      skipBlurCommitRef.current = true;
-      setPageDraft(null);
       docScrollRef.current?.focus({ preventScroll: true });
     }
   };
@@ -664,6 +653,22 @@ function DocViewerPaneImpl({
     }
     if (item.format === 'image') return renderImageSurface();
     if (item.format === 'video') return renderVideoSurface();
+    if (item.format === 'pdf') {
+      return (
+        <PdfViewerSurface
+          item={item}
+          markers={markers}
+          zoom={pdfZoom}
+          jumpTarget={pdfJumpTarget}
+          scrollRef={docScrollRef}
+          getOriginalBinary={getOriginalBinary}
+          onViewportInfoChange={handlePdfViewportInfo}
+          onCreateRectMarker={onCreatePdfRectMarker}
+          onFocusMarker={onFocusMarker}
+          onReassignAnchor={onReassignPdfAnchor}
+        />
+      );
+    }
     if (isHtmlCapable && effectiveDocViewMode === 'html') {
       return <div className="vw-doc-html-wrap">{renderIsolatedHtmlFrame()}</div>;
     }
@@ -682,7 +687,7 @@ function DocViewerPaneImpl({
     <section
       className="vw-pane vw-doc-pane"
       aria-label="本文"
-      onMouseMove={isBundle ? schedulePillFade : undefined}
+      onMouseMove={isBundle || isPdf ? pokePill : undefined}
     >
       <div className="vw-doc-topbar" role="toolbar" aria-label="文書操作">
         {isNarrow && (
@@ -738,6 +743,37 @@ function DocViewerPaneImpl({
                 <SplitIcon size={13} />
               </button>
             )}
+          </fieldset>
+        )}
+
+        {item?.format === 'pdf' && (
+          <fieldset className="vw-zoom-group" aria-label="PDF ズーム">
+            <button
+              type="button"
+              className="vw-ib"
+              aria-label="縮小"
+              disabled={pdfZoom <= 75}
+              onClick={() => setPdfZoom((z) => Math.max(75, z - 25))}
+            >
+              <MinusIcon size={12} />
+            </button>
+            <button
+              type="button"
+              className="vw-zoom-val"
+              aria-label="ズームを100%に戻す"
+              onClick={() => setPdfZoom(100)}
+            >
+              <span className="vw-control-label">{pdfZoom}%</span>
+            </button>
+            <button
+              type="button"
+              className="vw-ib"
+              aria-label="拡大"
+              disabled={pdfZoom >= 150}
+              onClick={() => setPdfZoom((z) => Math.min(150, z + 25))}
+            >
+              <PlusIcon size={12} />
+            </button>
           </fieldset>
         )}
 
@@ -995,62 +1031,26 @@ function DocViewerPaneImpl({
         <div className="vw-doc-stage-wrap">
           {renderBody()}
 
-          {/* Bottom-Center Floating Page Pill (REQ-DOC-04: Bundle / Multi-page only) */}
+          {/* Bottom-Center Floating Page Pill (REQ-DOC-04: multi-page formats) */}
           {isBundle && (
-            <nav
-              className={`vw-page-pill${pillVisible || pillPinned ? ' is-visible' : ''}`}
-              aria-label="ページ送り"
-              onMouseEnter={() => {
-                setPillPinned(true);
-                setPillVisible(true);
-              }}
-              onMouseLeave={() => {
-                setPillPinned(false);
-                schedulePillFade();
-              }}
-            >
-              <button
-                type="button"
-                className="vw-ib"
-                disabled={activeBundleIdx <= 0}
-                aria-label="前のページ"
-                onClick={() => jumpToBundlePage(activeBundleIdx)}
-              >
-                <ChevronLeftIcon size={12} />
-              </button>
-              <input
-                type="text"
-                inputMode="numeric"
-                className="vw-page-input"
-                aria-label="ページ番号"
-                value={pageDraft ?? String(activeBundleIdx + 1)}
-                onFocus={() => {
-                  setPillPinned(true);
-                  setPillVisible(true);
-                  setPageDraft(String(activeBundleIdx + 1));
-                }}
-                onChange={(e) => setPageDraft(e.target.value)}
-                onBlur={() => {
-                  setPillPinned(false);
-                  if (skipBlurCommitRef.current) {
-                    skipBlurCommitRef.current = false;
-                    return;
-                  }
-                  handlePageInputCommit(false);
-                }}
-                onKeyDown={handlePageInputKeyDown}
-              />
-              <span className="vw-page-total">/ {bundleChildren.length}</span>
-              <button
-                type="button"
-                className="vw-ib"
-                disabled={activeBundleIdx >= bundleChildren.length - 1}
-                aria-label="次のページ"
-                onClick={() => jumpToBundlePage(activeBundleIdx + 2)}
-              >
-                <ChevronRightIcon size={12} />
-              </button>
-            </nav>
+            <FloatingPagePill
+              key={`bundle-pill-${item?.id ?? ''}`}
+              ref={pillRef}
+              currentPage={activeBundleIdx + 1}
+              totalPages={bundleChildren.length}
+              scrollFocusRef={docScrollRef}
+              onJump={(page, restoreFocus) => jumpToBundlePage(page, restoreFocus)}
+            />
+          )}
+          {isPdf && pdfNumPages > 1 && (
+            <FloatingPagePill
+              key={`pdf-pill-${item?.id ?? ''}`}
+              ref={pillRef}
+              currentPage={pdfCurrentPage}
+              totalPages={pdfNumPages}
+              scrollFocusRef={docScrollRef}
+              onJump={(page) => onJumpToPdfPage(page)}
+            />
           )}
         </div>
         {inspectorSlot}

@@ -83,3 +83,4 @@ Single-HTML で Desktop と同一のローカル直接編集を全ブラウザ�
 - ルーティングは `history.pushState` を使わず **ハッシュ（`#view=`）＋インメモリー状態** を使用（初期 `?view=` も読取互換）。
 - Webfont・外部 SVG・外部 CDN スクリプトは一切使用しない。
 - PDF.js（P1）を Single-HTML へ内包する場合は Phase 0.5 スパイクで `Blob` URL ベースのインライン Worker 起動を `file://` 環境で事前実証し、バンドルサイズ上限（現行 5 MiB → PDF.js 同梱時の実測予算）を再設定する。
+- **Phase 4 Slice 4A 実測記録（2026-12-31）**：`pdfjs-dist` 6.5.438 を `?raw` インライン化し、パース Worker（`pdf.worker.min.mjs` 約 1.24 MB）とレンダラー Worker（`pdf.renderer.min.mjs` 約 119 KiB）の双方を `Blob` URL・`type: "module"` で起動する方式を採用。`file://` Single-HTML で 48 ページ PDF の実描画・テキスト層抽出・外部ネットワーク通信 0 件を Playwright で検証済み（CMap は Worker 内包パックを使用、CMap/標準フォント URL は未設定でネットワークフェッチ経路を構造的に排除）。同梱後の Single-HTML 実測は **2951.6 KiB**（gzip 換算 924 KiB。`pdf.worker.min.mjs` 実測 1,271,915 バイト・`pdf.min.mjs` 474,284 バイト・`pdf.renderer.min.mjs` 121,785 バイトが主要因）で、現行 **5 MiB 予算を維持**する（`scripts/verify-singlehtml.mjs`・変更なし）。jsdom 等 Worker 不可環境では抽出テキスト＋明示プレースホルダーへ安全フォールバックする。

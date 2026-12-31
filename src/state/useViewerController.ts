@@ -196,6 +196,10 @@ export interface ViewerState {
   readonly inspectorTab: InspectorTab | null;
   readonly focusTagInputSeq: number;
   readonly imageZoom: number;
+  /** 1-based current PDF page reported by the scrolling surface (Slice 4A, REQ-DOC-04). */
+  readonly pdfCurrentPage: number;
+  /** Ephemeral jump request: the PDF surface scrolls whenever `seq` increments. */
+  readonly pdfJumpTarget: { readonly page: number; readonly seq: number } | null;
   readonly filterFormats: readonly ClipFormat[];
   readonly filterTags: readonly string[];
   readonly filterColors: readonly MarkerColor[];
@@ -337,6 +341,16 @@ export interface ViewerActions {
     color: MarkerColor,
   ) => Promise<boolean>;
   readonly updateMarkerNote: (itemId: string, markerId: string, note: string) => Promise<boolean>;
+  /** Reassigns the rectangular anchor of a PDF marker (REQ-DOC-03d unresolved-anchor reassign). */
+  readonly updateMarkerAnchor: (
+    itemId: string,
+    markerId: string,
+    anchor: string,
+  ) => Promise<boolean>;
+  /** Original binary payload access for the PDF/EPUB viewers (Slice 4A backend port). */
+  readonly getOriginalBinary: (itemId: string) => Promise<Uint8Array | null>;
+  readonly setPdfCurrentPage: (page: number) => void;
+  readonly jumpToPdfPage: (page: number) => void;
   readonly deleteMarker: (itemId: string, markerId: string) => Promise<boolean>;
   readonly deleteAllMarkers: (itemId: string) => Promise<boolean>;
   readonly saveNote: (
@@ -472,6 +486,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [inspectorTab, setInspectorTab] = useState<InspectorTab | null>(null);
   const [focusTagInputSeq, setFocusTagInputSeq] = useState(0);
   const [imageZoom, setImageZoom] = useState(100);
+  const [pdfCurrentPage, setPdfCurrentPageState] = useState(1);
+  const [pdfJumpTarget, setPdfJumpTarget] = useState<{ page: number; seq: number } | null>(null);
   const [filterFormats, setFilterFormats] = useState<readonly ClipFormat[]>([]);
   const [filterTags, setFilterTags] = useState<readonly string[]>([]);
   const [filterColors, setFilterColors] = useState<readonly MarkerColor[]>([]);
@@ -1607,6 +1623,28 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   const resetImageZoom = useCallback(() => setImageZoom(100), []);
 
+  const setPdfCurrentPage = useCallback((page: number) => {
+    setPdfCurrentPageState((prev) => (prev === page ? prev : page));
+  }, []);
+
+  const jumpToPdfPage = useCallback((page: number) => {
+    setPdfJumpTarget((prev) => ({ page, seq: (prev?.seq ?? 0) + 1 }));
+  }, []);
+
+  const getOriginalBinary = useCallback(
+    async (itemId: string): Promise<Uint8Array | null> => {
+      if (!backend?.getOriginalBinary) return null;
+      try {
+        return await backend.getOriginalBinary(itemId);
+      } catch {
+        // Missing or unreadable original payloads must never break the viewer — the
+        // surface falls back to extracted text + placeholder (REQ-DOC-03d contract).
+        return null;
+      }
+    },
+    [backend],
+  );
+
   const focusMarker = useCallback((markerId: string | null) => {
     setFocusedMarkerId(markerId);
     if (markerId) {
@@ -1635,6 +1673,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const selectItem = useCallback((id: string, openMobileDoc = false) => {
     relativeNavSeqRef.current += 1;
     setSelectedId(id);
+    // PDF page state belongs to the previously open document (Slice 4A).
+    setPdfCurrentPageState(1);
+    setPdfJumpTarget(null);
     if (openMobileDoc) setMobilePane('doc');
   }, []);
 
@@ -1782,6 +1823,30 @@ export function useViewerController(injectedBackend?: BackendPort): {
       await backend.upsertMarker(updated);
       pushUndo({
         label: 'マーカー色変更',
+        undo: async () => {
+          await backend.upsertMarker(prev);
+          await reloadSelectedDetail(itemId);
+          await refreshList();
+        },
+      });
+      await reloadSelectedDetail(itemId);
+      await refreshList();
+    },
+    [backend, pushUndo, refreshList, reloadSelectedDetail],
+  );
+
+  const updateMarkerAnchor = useCallback(
+    async (itemId: string, markerId: string, anchor: string) => {
+      if (!backend) return;
+      const existing = await backend.getMarkers(itemId);
+      const prev = existing.find((m) => m.id === markerId);
+      if (!prev) return;
+      if ((prev.anchor ?? '') === anchor) return;
+
+      const updated: Marker = { ...prev, anchor };
+      await backend.upsertMarker(updated);
+      pushUndo({
+        label: 'アンカー再指定',
         undo: async () => {
           await backend.upsertMarker(prev);
           await reloadSelectedDetail(itemId);
@@ -2713,6 +2778,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
       toggleRead: guardVoidAction('既読切替', toggleRead, reportOperationError),
       createMarker: guardResultAction('マーカー作成', createMarker, reportOperationError, null),
       updateMarkerColor: guardVoidAction('引用色変更', updateMarkerColor, reportOperationError),
+      updateMarkerAnchor: guardVoidAction(
+        'アンカー再指定',
+        updateMarkerAnchor,
+        reportOperationError,
+      ),
+      getOriginalBinary,
+      setPdfCurrentPage,
+      jumpToPdfPage,
       updateMarkerNote: guardVoidAction('引用メモ保存', updateMarkerNote, reportOperationError),
       deleteMarker: guardVoidAction('引用削除', deleteMarker, reportOperationError),
       deleteAllMarkers: guardVoidAction('引用の一括削除', deleteAllMarkers, reportOperationError),
@@ -2748,6 +2821,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
       addItemLink,
       addItemTag,
       adjustImageZoom,
+      getOriginalBinary,
+      jumpToPdfPage,
+      setPdfCurrentPage,
+      updateMarkerAnchor,
       announce,
       bulkAddTag,
       bulkCreateBundle,
@@ -2860,6 +2937,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       inspectorTab,
       focusTagInputSeq,
       imageZoom,
+      pdfCurrentPage,
+      pdfJumpTarget,
       filterFormats,
       filterTags,
       filterColors,

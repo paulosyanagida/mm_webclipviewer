@@ -92,6 +92,10 @@ export class TauriBackend implements BackendPort {
     return this.callIpc(() => this.ipc.getOriginalHtml(itemId));
   }
 
+  async getOriginalBinary(itemId: string): Promise<Uint8Array | null> {
+    return this.callIpc(() => this.ipc.getOriginalBinary(itemId));
+  }
+
   async getMarkers(itemId: string): Promise<readonly Marker[]> {
     return this.callIpc(() => this.ipc.getMarkers(itemId));
   }

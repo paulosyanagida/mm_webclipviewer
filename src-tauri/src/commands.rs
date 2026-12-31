@@ -228,6 +228,27 @@ pub fn get_original_html(
     ws.get_original_html(&item_id).map_err(|e| e.to_string())
 }
 
+/// Serves original binary payloads (`original.pdf` / `original.epub`) for the advanced
+/// document viewers (REQ-DOC-03d, Phase 4 Slice 4A) as a raw `tauri::ipc::Response`,
+/// avoiding the ~4x JSON array inflation and any CSP `connect-src` concerns. All path
+/// safety is inherited from `LibraryWorkspace::read_clip_asset` (canonicalize prefix
+/// validation against `../` and symlink escapes). Missing assets resolve to a
+/// `clip asset not found` error string so the frontend can distinguish them from
+/// hard failures and fall back to the extracted-text placeholder.
+#[tauri::command]
+pub fn read_clip_binary(
+    state: State<'_, WorkspaceState>,
+    item_id: String,
+    rel_path: String,
+) -> Result<tauri::ipc::Response, String> {
+    let ws = state.workspace.lock().map_err(|e| e.to_string())?;
+    match ws.read_clip_asset(&item_id, &rel_path) {
+        Ok(Some((bytes, _mime))) => Ok(tauri::ipc::Response::new(bytes)),
+        Ok(None) => Err(format!("clip asset not found: {rel_path}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 #[tauri::command]
 pub fn get_markers(
     state: State<'_, WorkspaceState>,
@@ -718,7 +739,7 @@ mod tests {
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
         collect_system_font_families, discard_ingest_asset, find_item_positions_in_query,
         get_index_rebuild_status, get_items_by_ids, ingest_clip, query_item_ids, query_items_page,
-        search_link_candidates, start_index_rebuild,
+        read_clip_binary, search_link_candidates, start_index_rebuild,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -838,6 +859,157 @@ mod tests {
             fs::read(root.join(&result.item.path).join("original.pdf")).expect("original pdf"),
             pdf_bytes
         );
+        drop(webview);
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// REQ-DOC-03d (Slice 4A): `read_clip_binary` must round-trip original PDF bytes
+    /// exactly as a raw IPC payload, and must reject `../` traversal and symlink escapes
+    /// with the same canonicalize-prefix validation as the asset protocol.
+    #[test]
+    fn read_clip_binary_round_trips_pdf_and_rejects_traversal_and_symlink() {
+        let root = unique_temp_root();
+        let workspace = LibraryWorkspace::open(&root).expect("open workspace");
+        let state = WorkspaceState::from_workspace(workspace);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                begin_ingest_asset,
+                append_ingest_asset_chunk,
+                discard_ingest_asset,
+                ingest_clip,
+                read_clip_binary
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // Ingest a real PDF payload through the staged-asset pipeline.
+        let pdf_bytes: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        let token: String = get_ipc_response(
+            &webview,
+            ipc_request(
+                "begin_ingest_asset",
+                InvokeBody::Json(serde_json::json!({ "sizeBytes": pdf_bytes.len() })),
+            ),
+        )
+        .expect("begin staged asset")
+        .deserialize()
+        .expect("token response");
+        let token_bytes = token.as_bytes();
+        let mut frame = Vec::with_capacity(1 + token_bytes.len() + pdf_bytes.len());
+        frame.push(token_bytes.len() as u8);
+        frame.extend_from_slice(token_bytes);
+        frame.extend_from_slice(&pdf_bytes);
+        get_ipc_response(
+            &webview,
+            ipc_request("append_ingest_asset_chunk", InvokeBody::Raw(frame)),
+        )
+        .expect("append raw chunk");
+        let input = IngestClipInput {
+            title: "Binary readback PDF".into(),
+            url: "file:///local/readback.pdf".into(),
+            format: ClipFormat::Pdf,
+            collection: None,
+            tags: None,
+            body: Some("PDF の抽出本文".into()),
+            original_html: None,
+            excerpt: Some("PDF".into()),
+            size_bytes: Some(pdf_bytes.len() as u64),
+            file_name: Some("readback.pdf".into()),
+            asset_token: Some(token),
+            link_only: None,
+            failure_reason: None,
+            duplicate_policy: DuplicatePolicy::CreateNew,
+        };
+        let result: IngestClipResult = get_ipc_response(
+            &webview,
+            ipc_request(
+                "ingest_clip",
+                InvokeBody::Json(serde_json::json!({ "input": input })),
+            ),
+        )
+        .expect("ingest with staged token")
+        .deserialize()
+        .expect("ingest response");
+        assert_eq!(result.status, "created");
+        let item_id = result.item.id.clone();
+
+        // 1. Exact byte round-trip through the raw IPC response.
+        let response = get_ipc_response(
+            &webview,
+            ipc_request(
+                "read_clip_binary",
+                InvokeBody::Json(
+                    serde_json::json!({ "itemId": item_id, "relPath": "original.pdf" }),
+                ),
+            ),
+        )
+        .expect("read_clip_binary ok response");
+        match response {
+            tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, pdf_bytes),
+            other => panic!("expected raw binary response, got {other:?}"),
+        }
+
+        // 2. Missing asset surfaces the distinguishable not-found error.
+        let missing = get_ipc_response(
+            &webview,
+            ipc_request(
+                "read_clip_binary",
+                InvokeBody::Json(
+                    serde_json::json!({ "itemId": item_id, "relPath": "original.epub" }),
+                ),
+            ),
+        );
+        let err = missing.expect_err("missing asset must error");
+        assert!(
+            err.as_str()
+                .is_some_and(|s| s.contains("clip asset not found")),
+            "unexpected missing-asset error: {err}"
+        );
+
+        // 3. Parent traversal is rejected.
+        let traversal = get_ipc_response(
+            &webview,
+            ipc_request(
+                "read_clip_binary",
+                InvokeBody::Json(
+                    serde_json::json!({ "itemId": item_id, "relPath": "../catalog.jsonl" }),
+                ),
+            ),
+        );
+        assert!(
+            traversal.is_err(),
+            "parent traversal must never resolve to asset bytes"
+        );
+
+        // 4. Symlink escape is rejected even when the link itself sits inside the clip dir.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = root.join("outside-secret.bin");
+            fs::write(&outside, b"secret-bytes").expect("write outside secret");
+            let clip_dir = root.join(&result.item.path);
+            symlink(&outside, clip_dir.join("linked.bin")).expect("create symlink");
+            let symlinked = get_ipc_response(
+                &webview,
+                ipc_request(
+                    "read_clip_binary",
+                    InvokeBody::Json(
+                        serde_json::json!({ "itemId": item_id, "relPath": "linked.bin" }),
+                    ),
+                ),
+            );
+            let served = matches!(
+                symlinked,
+                Ok(tauri::ipc::InvokeResponseBody::Raw(ref bytes)) if bytes == b"secret-bytes"
+            );
+            assert!(!served, "symlink escape must never serve outside bytes");
+        }
+
         drop(webview);
         drop(app);
         let _ = fs::remove_dir_all(&root);
