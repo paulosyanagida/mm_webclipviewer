@@ -1900,7 +1900,8 @@ export class FsWorkspaceBackend implements BackendPort {
         const target = new Set(ids);
         this.items = this.items.map((it) => {
           if (!target.has(it.id)) return it;
-          this.itemCollectionIds.set(it.id, col?.id ?? 'unsorted');
+          if (col) this.itemCollectionIds.set(it.id, col.id);
+          else this.itemCollectionIds.delete(it.id);
           return { ...it, collection: nextName };
         });
         this.rebuildItemsById();
