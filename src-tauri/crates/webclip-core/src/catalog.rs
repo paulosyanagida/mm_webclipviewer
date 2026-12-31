@@ -246,6 +246,20 @@ impl<R: Read> Read for HashingReader<R> {
     }
 }
 
+/// SHA-256 hex digest of an in-memory byte slice — shared by the catalog and
+/// workspace-state fingerprint trackers (same zero-dependency streaming hasher).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 /// Computes the exact `(bytes, sha256)` fingerprint of `catalog.jsonl` by streaming
 /// in 64 KiB chunks (constant RAM, immune to mtime granularity and same-size edits).
 pub fn hash_catalog_jsonl(path: &Path) -> CoreResult<CatalogFileFingerprint> {

@@ -26,6 +26,19 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      # Slice 3.2C: the cross-runtime round-trip Vitest suite drives the real Rust
+      # `LibraryWorkspace` through the `interop_driver` example binary — the frontend
+      # job therefore needs the Rust toolchain even though it compiles no production Rust.
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri/crates/webclip-core -> target
+
+      - name: Pre-build the cross-runtime interop driver (cached after first run)
+        working-directory: src-tauri/crates/webclip-core
+        run: cargo build --example interop_driver
+
       - name: Fast gate (Biome + TypeScript + Architecture/DS/Docs)
         run: pnpm check:fast
 

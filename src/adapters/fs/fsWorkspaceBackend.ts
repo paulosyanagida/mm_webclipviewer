@@ -216,6 +216,14 @@ export class FsWorkspaceBackend implements BackendPort {
    */
   private readonly itemCollectionIds = new Map<string, string>();
   private stateFingerprint: FileFingerprint;
+  /**
+   * `true` when `workspace-state.json` existed at connect but failed to parse (Slice 3.2C
+   * final review, Codex P2): the in-memory state is a fail-soft DEFAULT projection, so any
+   * mirror write would overwrite the user's corrupt-but-recoverable bytes with empty
+   * defaults and wipe Desktop-side state on next open. Every write path refuses while this
+   * is set; reads/browsing/backup stay fail-soft.
+   */
+  private readonly stateMirrorCorrupt: boolean;
   /** Single mutation queue: persistent writes never interleave (TD-13 in-process). */
   private mutationQueue: Promise<unknown> = Promise.resolve();
   /** Session-memory-only staged original binaries — NEVER IndexedDB (ADR-05/REQ-DUAL-03c). */
@@ -233,6 +241,7 @@ export class FsWorkspaceBackend implements BackendPort {
     linkCreatedAt: Map<string, string>,
     catalogFingerprint: FileFingerprint,
     stateFingerprint: FileFingerprint,
+    stateMirrorCorrupt: boolean,
   ) {
     this.root = root;
     this.folderName = root.name;
@@ -245,6 +254,7 @@ export class FsWorkspaceBackend implements BackendPort {
     this.linkCreatedAt = linkCreatedAt;
     this.catalogFingerprint = catalogFingerprint;
     this.stateFingerprint = stateFingerprint;
+    this.stateMirrorCorrupt = stateMirrorCorrupt;
     this.settings = loadStoredSettings();
     this.indexPromise = this.buildContentIndex();
   }
@@ -311,6 +321,7 @@ export class FsWorkspaceBackend implements BackendPort {
       linkCreatedAt,
       fingerprintOf(catalogText),
       fingerprintOf(stateText),
+      stateText !== null && state === null,
     );
     // Duplicate display names make name-based resolution lossy — preserve the authoritative
     // `collection_id` row linkage for every item the mirror knows about (Codex P2).
@@ -588,6 +599,7 @@ export class FsWorkspaceBackend implements BackendPort {
 
   /** Rewrites `workspace-state.json` from the live in-memory projection. */
   private async persistWorkspaceState(): Promise<void> {
+    this.assertStateMirrorIntact();
     await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
     const items = new Map<
       string,
@@ -619,6 +631,18 @@ export class FsWorkspaceBackend implements BackendPort {
     });
     await writeTextFile(this.root, 'workspace-state.json', text);
     this.stateFingerprint = fingerprintOf(text);
+  }
+
+  /**
+   * Companion-edit mirror touch (Slice 3.2C): notes/quotations live OUTSIDE the state mirror,
+   * so a pure companion edit never changed its bytes — and Desktop's O(1) fingerprint check
+   * would skip the companion resync forever. Rewriting the mirror refreshes `updated_at`,
+   * flipping the fingerprint so `LibraryWorkspace::open` provably re-syncs companions.
+   * Runs inside the same serialized mutation queue, so TD-13 conflict detection applies
+   * exactly as it does for structural edits.
+   */
+  private async touchWorkspaceStateForCompanion(): Promise<void> {
+    await this.persistWorkspaceState();
   }
 
   /**
@@ -674,8 +698,23 @@ export class FsWorkspaceBackend implements BackendPort {
 
   /** Preflight both shared files before a multi-file transaction (ingest/purge/patch). */
   private async assertSharedFilesUnchanged(): Promise<void> {
+    this.assertStateMirrorIntact();
     await this.assertUnchanged('catalog.jsonl', this.catalogFingerprint);
     await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
+  }
+
+  /**
+   * Write refusal while the state mirror is corrupt (Slice 3.2C final review): the corrupt
+   * file is user data we cannot parse but must never destroy — overwriting it with the
+   * fail-soft default projection would reset every collection/tag/link in Desktop's
+   * `state.db` on next open. The user must repair or move the file aside and reconnect.
+   */
+  private assertStateMirrorIntact(): void {
+    if (this.stateMirrorCorrupt) {
+      throw new Error(
+        'workspace-state.json が破損しているため保存できません。ファイルを修復または退避してから再接続してください',
+      );
+    }
   }
 
   /** Canonical companion write location — first candidate of the read list (TD-12). */
@@ -2039,9 +2078,14 @@ export class FsWorkspaceBackend implements BackendPort {
   async saveNote(itemId: string, markdown: string): Promise<void> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // Preflight BEFORE touching companion bytes: the mirror touch at the end is the
+      // conflict-detection point, and a conflict discovered only after the companion
+      // write would leave shared user data altered by a rejected operation (TD-13).
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return;
       await this.persistNoteFile(item, markdown);
+      await this.touchWorkspaceStateForCompanion();
     });
   }
 
@@ -2052,6 +2096,9 @@ export class FsWorkspaceBackend implements BackendPort {
   ): Promise<ConflictResolutionResult> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) throw new Error('対象アイテムが見つかりません');
       const stem = item.fileStem ?? item.id;
@@ -2082,6 +2129,7 @@ export class FsWorkspaceBackend implements BackendPort {
       cache.note = winner;
       cache.noteDiskProjection = winner ? formatNoteForDisk(item.title, winner) : null;
       this.invalidateQueryCaches(item.id);
+      await this.touchWorkspaceStateForCompanion();
 
       return {
         activeNote: winner,
@@ -2094,6 +2142,9 @@ export class FsWorkspaceBackend implements BackendPort {
   async upsertMarker(marker: Marker): Promise<Marker> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(marker.itemId);
       if (!item) throw new Error('対象アイテムが見つかりません');
       await this.ensureItemContent(marker.itemId);
@@ -2104,6 +2155,7 @@ export class FsWorkspaceBackend implements BackendPort {
       if (idx >= 0) current[idx] = normalized;
       else current.push(normalized);
       await this.persistQuotationFile(item, current);
+      await this.touchWorkspaceStateForCompanion();
       return normalized;
     });
   }
@@ -2111,18 +2163,25 @@ export class FsWorkspaceBackend implements BackendPort {
   async deleteMarker(itemId: string, markerId: string): Promise<void> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return;
       await this.ensureItemContent(itemId);
       const cache = this.cacheFor(itemId);
       const next = (cache.markers ?? []).filter((m) => m.id !== markerId);
       await this.persistQuotationFile(item, next);
+      await this.touchWorkspaceStateForCompanion();
     });
   }
 
   async replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return [];
       await this.ensureItemContent(itemId);
@@ -2132,6 +2191,7 @@ export class FsWorkspaceBackend implements BackendPort {
         color: normalizeMarkerColor(m.color),
       }));
       await this.persistQuotationFile(item, normalized);
+      await this.touchWorkspaceStateForCompanion();
       return this.getMarkers(itemId);
     });
   }
