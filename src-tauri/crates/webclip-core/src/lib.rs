@@ -8,6 +8,7 @@ pub mod rebuild;
 pub mod state;
 pub mod svg;
 pub mod workspace;
+pub mod workspace_state;
 
 use thiserror::Error;
 

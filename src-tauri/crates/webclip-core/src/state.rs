@@ -19,6 +19,10 @@ use crate::model::{
     format_size_bytes,
 };
 use crate::query::compare_natural;
+use crate::workspace_state::{
+    WORKSPACE_STATE_SYNC_KEY, WorkspaceCollectionRow, WorkspaceItemLinkRow, WorkspaceItemRow,
+    WorkspaceStateFile, WorkspaceStateSyncState,
+};
 use crate::{CoreError, CoreResult};
 
 /// Persisted cryptographic fingerprint of the last `catalog.jsonl` full projection into `state.db`
@@ -533,10 +537,374 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         Ok(serde_json::from_str::<CatalogProjectionState>(&json).ok())
     }
 
+    /// Minimal per-item rows for the open-time companion resync (Slice 3.2C) —
+    /// includes trashed rows because their companion files are still user data.
+    /// Scan rows for open-time companion reconciliation. The final flag reports whether the
+    /// item carries an app-written note triple (`note_hash IS NOT NULL`) — the difference
+    /// between a Desktop-managed note (whose triple tracks the disk projection and must follow
+    /// external edits) and an unmanaged one (whose absent triple is itself the conflict-safe
+    /// patch-export signal, so sync must never fabricate it).
+    #[allow(clippy::type_complexity)]
+    pub fn list_companion_sync_rows(
+        &self,
+    ) -> CoreResult<Vec<(String, String, String, bool, i64, i64, bool)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, i.path, i.file_stem, i.link_only, i.has_note, i.quote_count,
+                    i.note_hash IS NOT NULL
+             FROM items i ORDER BY i.id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)? != 0,
+            ))
+        })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
+    /// Content-affecting per-item preimage for open-time index reconciliation (Slice 3.2C):
+    /// `id → (updated_at, size_bytes, path)`. A changed triple means the externally rewritten
+    /// catalog row carries new or relocated payload bytes, so the index document must be
+    /// re-synced even when the item COUNT never moved (purge+add substitution is count-blind).
+    pub fn catalog_index_preimage(
+        &self,
+    ) -> CoreResult<std::collections::HashMap<String, (String, i64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT id, updated_at, size_bytes, path FROM items")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ),
+            ))
+        })?;
+        Ok(rows.collect::<Result<std::collections::HashMap<_, _>, _>>()?)
+    }
+
+    /// Mirror-state preimage for index reconciliation: `id → sorted-tags key`. Tags are part
+    /// of the FTS document, so a Workspace-mode tag edit must re-index the item even though
+    /// no catalog byte moved. Flags/trash/collection affect SQL filters, not document content.
+    pub fn mirror_index_preimage(&self) -> CoreResult<std::collections::HashMap<String, String>> {
+        let mut out = std::collections::HashMap::new();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, IFNULL(GROUP_CONCAT(it.tag_name, '\u{1f}'), '')
+             FROM items i
+             LEFT JOIN item_tags it ON it.item_id = i.id
+             GROUP BY i.id",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (id, concat) = row?;
+            // GROUP_CONCAT order is unspecified — sort the fragments for a stable key.
+            let mut parts: Vec<&str> = concat.split('\u{1f}').filter(|p| !p.is_empty()).collect();
+            parts.sort_unstable();
+            out.insert(id, parts.join("\u{1f}"));
+        }
+        Ok(out)
+    }
+
+    /// Reads the persisted `workspace-state.json` sync fingerprint from `app_settings`.
+    pub fn get_workspace_state_sync_state(&self) -> CoreResult<Option<WorkspaceStateSyncState>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value_json FROM app_settings WHERE key = ?1",
+                params![WORKSPACE_STATE_SYNC_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(json) = raw else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<WorkspaceStateSyncState>(&json).ok())
+    }
+
+    /// Writes the sync fingerprint inside an existing transaction (the mirror write and
+    /// the fingerprint update must commit or roll back together).
+    pub fn set_workspace_state_sync_state(
+        &mut self,
+        fp: &CatalogFileFingerprint,
+    ) -> CoreResult<()> {
+        let state = WorkspaceStateSyncState {
+            sha256: fp.sha256.clone(),
+            bytes: fp.bytes,
+        };
+        let json = serde_json::to_string(&state)?;
+        self.conn.execute(
+            "
+            INSERT INTO app_settings (key, value_json)
+            VALUES (?1, ?2)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json
+            ",
+            params![WORKSPACE_STATE_SYNC_KEY, json],
+        )?;
+        Ok(())
+    }
+
+    /// Dumps the current `state.db` mutable state into the ADR-16 mirror document shape.
+    /// Deterministic ordering (sort_order/id for collections, id for items/links) keeps
+    /// the written bytes stable across identical states.
+    pub fn dump_workspace_state_mirror(&self, updated_at: &str) -> CoreResult<WorkspaceStateFile> {
+        let mut col_stmt = self.conn.prepare_cached(
+            "SELECT id, name, parent_id, sort_order, is_system FROM collections ORDER BY sort_order, id",
+        )?;
+        let collections: Vec<WorkspaceCollectionRow> = col_stmt
+            .query_map([], |r| {
+                Ok(WorkspaceCollectionRow {
+                    id: r.get(0)?,
+                    name: r.get(1)?,
+                    parent_id: r.get(2)?,
+                    sort_order: r.get(3)?,
+                    is_system: r.get::<_, i64>(4)? != 0,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut item_stmt = self.conn.prepare_cached(
+            "SELECT id, collection_id, unread, fav, trashed_at FROM items ORDER BY id",
+        )?;
+        let mut items = BTreeMap::new();
+        let item_rows = item_stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in item_rows {
+            let (id, collection_id, unread, fav, trashed_at) = row?;
+            items.insert(
+                id.clone(),
+                WorkspaceItemRow {
+                    collection_id,
+                    tags: self.get_item_tags(&id)?,
+                    unread,
+                    fav,
+                    trashed_at,
+                },
+            );
+        }
+        let mut link_stmt = self.conn.prepare_cached(
+            "SELECT source_id, target_id, created_at FROM item_links ORDER BY source_id, target_id",
+        )?;
+        let item_links: Vec<WorkspaceItemLinkRow> = link_stmt
+            .query_map([], |r| {
+                Ok(WorkspaceItemLinkRow {
+                    source_id: r.get(0)?,
+                    target_id: r.get(1)?,
+                    created_at: r.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(WorkspaceStateFile {
+            schema: 1,
+            updated_at: updated_at.to_string(),
+            collections,
+            items,
+            item_links,
+        })
+    }
+
+    /// Applies an externally written `workspace-state.json` (Workspace mode edits) inside a
+    /// single SQLite transaction. The mirror is authoritative for the mutable-state columns
+    /// it carries; content columns (`title`/`url`/…) and `raindrop_id` are never touched.
+    /// Returns `(collections upserted, items applied, links synchronized)`.
+    pub fn apply_workspace_state_import(
+        &mut self,
+        file: &WorkspaceStateFile,
+    ) -> CoreResult<(usize, usize, usize)> {
+        let tx = self.conn.transaction()?;
+
+        // --- collections: upsert in topological order so FK checks never fire mid-pass;
+        // rows whose parent is missing or cyclic are re-rooted (never dropped). Existing
+        // `raindrop_id` values survive — the mirror does not carry them.
+        let rows: Vec<&WorkspaceCollectionRow> = file.collections.iter().collect();
+        let mut inserted: HashSet<String> = HashSet::new();
+        let mut pending: Vec<&WorkspaceCollectionRow> = rows.clone();
+        let mut collections_applied = 0usize;
+        // `unsorted` first — it must always exist and mirror rows never redefine it.
+        tx.execute(
+            "INSERT OR IGNORE INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+             VALUES ('unsorted', '未分類', NULL, -1, 0, 1, '1970-01-01T00:00:00Z')",
+            [],
+        )?;
+        inserted.insert("unsorted".to_string());
+        let mut guard = 0usize;
+        while !pending.is_empty() && guard <= rows.len() + 1 {
+            guard += 1;
+            let mut next_pending = Vec::new();
+            let mut progress = false;
+            for row in pending {
+                let parent_ready = match &row.parent_id {
+                    None => true,
+                    Some(p) => inserted.contains(p),
+                };
+                if parent_ready {
+                    let effective_parent: Option<&str> = row
+                        .parent_id
+                        .as_deref()
+                        .filter(|p| *p != row.id && inserted.contains(*p));
+                    tx.execute(
+                        "
+                        INSERT INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+                        VALUES (?1, ?2, ?3, NULL, ?4, ?5, datetime('now'))
+                        ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            parent_id = excluded.parent_id,
+                            sort_order = excluded.sort_order,
+                            is_system = excluded.is_system,
+                            updated_at = excluded.updated_at
+                        ",
+                        params![
+                            row.id,
+                            row.name,
+                            effective_parent,
+                            row.sort_order,
+                            i64::from(row.is_system),
+                        ],
+                    )?;
+                    inserted.insert(row.id.clone());
+                    collections_applied += 1;
+                    progress = true;
+                } else {
+                    next_pending.push(row);
+                }
+            }
+            if !progress {
+                // Cyclic or dangling-parent remainder: re-root at top level.
+                for row in next_pending {
+                    tx.execute(
+                        "
+                        INSERT INTO collections (id, name, parent_id, raindrop_id, sort_order, is_system, updated_at)
+                        VALUES (?1, ?2, NULL, NULL, ?3, ?4, datetime('now'))
+                        ON CONFLICT(id) DO UPDATE SET
+                            name = excluded.name,
+                            parent_id = NULL,
+                            sort_order = excluded.sort_order,
+                            is_system = excluded.is_system,
+                            updated_at = excluded.updated_at
+                        ",
+                        params![row.id, row.name, row.sort_order, i64::from(row.is_system)],
+                    )?;
+                    inserted.insert(row.id.clone());
+                    collections_applied += 1;
+                }
+                break;
+            }
+            pending = next_pending;
+        }
+
+        let valid_collections: HashSet<String> = inserted;
+
+        // --- items: apply mutable state only for rows that exist (mirror rows referencing
+        // purged/unknown items are skipped rather than resurrecting ghosts).
+        let mut items_applied = 0usize;
+        {
+            let mut exists_stmt = tx.prepare_cached("SELECT 1 FROM items WHERE id = ?1")?;
+            let mut update_stmt = tx.prepare_cached(
+                "UPDATE items SET collection_id = ?2, unread = ?3, fav = ?4,
+                    trashed_at = ?5, trashed_by = ?6 WHERE id = ?1",
+            )?;
+            for (item_id, row) in &file.items {
+                let exists = exists_stmt
+                    .query_row(params![item_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                if !exists {
+                    continue;
+                }
+                let collection_id: &str = if valid_collections.contains(&row.collection_id) {
+                    &row.collection_id
+                } else {
+                    "unsorted"
+                };
+                let (trashed_at, trashed_by): (Option<&str>, Option<&str>) = match &row.trashed_at {
+                    Some(ts) if !ts.is_empty() => (Some(ts.as_str()), Some("local")),
+                    _ => (None, None),
+                };
+                update_stmt.execute(params![
+                    item_id,
+                    collection_id,
+                    i64::from(row.unread),
+                    i64::from(row.fav),
+                    trashed_at,
+                    trashed_by,
+                ])?;
+                // Tags are a complete replacement set in the mirror.
+                Self::set_item_tags_tx(&tx, item_id, &row.tags)?;
+                items_applied += 1;
+            }
+        }
+
+        // --- links: authoritative sync — the mirror carries the complete edge set, so
+        // edges absent from it are removed and edges present are inserted with their
+        // original `created_at`. Only edges between existing items survive.
+        let mut links_applied = 0usize;
+        {
+            let mirror_edges: HashSet<(String, String)> = file
+                .item_links
+                .iter()
+                .map(|l| (l.source_id.clone(), l.target_id.clone()))
+                .collect();
+            let mut existing_stmt =
+                tx.prepare_cached("SELECT source_id, target_id FROM item_links")?;
+            let existing: Vec<(String, String)> = existing_stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut del_stmt = tx
+                .prepare_cached("DELETE FROM item_links WHERE source_id = ?1 AND target_id = ?2")?;
+            for (s, t) in existing {
+                if !mirror_edges.contains(&(s.clone(), t.clone())) {
+                    del_stmt.execute(params![s, t])?;
+                }
+            }
+            let mut item_exists = tx.prepare_cached("SELECT 1 FROM items WHERE id = ?1")?;
+            let mut ins_stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO item_links (source_id, target_id, created_at) VALUES (?1, ?2, ?3)",
+            )?;
+            for link in &file.item_links {
+                if link.source_id == link.target_id {
+                    continue;
+                }
+                let src = item_exists
+                    .query_row(params![link.source_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                let tgt = item_exists
+                    .query_row(params![link.target_id], |r| r.get::<_, i64>(0))
+                    .optional()?
+                    .is_some();
+                if !src || !tgt {
+                    continue;
+                }
+                let created_at = if link.created_at.is_empty() {
+                    "1970-01-01T00:00:00Z"
+                } else {
+                    link.created_at.as_str()
+                };
+                links_applied +=
+                    ins_stmt.execute(params![link.source_id, link.target_id, created_at])?;
+            }
+        }
+
+        tx.commit()?;
+        Ok((collections_applied, items_applied, links_applied))
+    }
+
     /// Projects `catalog.jsonl` content SSOT records into `state.db.items` and `bundle_children`
     /// without overwriting user-owned state columns (`collection_id`, `unread`, `fav`, `trashed_at`).
     pub fn project_catalog(&mut self, records: &[CatalogRecord]) -> CoreResult<usize> {
-        self.project_catalog_inner(records, None)
+        self.project_catalog_inner(records, None, false)
     }
 
     /// Projects `catalog.jsonl` records and atomically records the exact content fingerprint
@@ -546,13 +914,28 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         records: &[CatalogRecord],
         fingerprint: &CatalogFileFingerprint,
     ) -> CoreResult<usize> {
-        self.project_catalog_inner(records, Some(fingerprint))
+        self.project_catalog_inner(records, Some(fingerprint), false)
+    }
+
+    /// Full-catalog projection used exclusively by the open-time authority read (Slice 3.2C):
+    /// identical to [`Self::project_catalog_with_fingerprint`] plus ghost reconciliation —
+    /// items and bundle children absent from the catalog were removed externally (Workspace
+    /// mode `purgeItems` / `createBundle` rewrites) and must not linger in `state.db`.
+    /// Incremental mutation projections must NEVER call this: they pass partial record sets
+    /// that would mass-delete everything else.
+    pub fn project_full_catalog_with_fingerprint(
+        &mut self,
+        records: &[CatalogRecord],
+        fingerprint: &CatalogFileFingerprint,
+    ) -> CoreResult<usize> {
+        self.project_catalog_inner(records, Some(fingerprint), true)
     }
 
     fn project_catalog_inner(
         &mut self,
         records: &[CatalogRecord],
         fingerprint: Option<&CatalogFileFingerprint>,
+        reconcile_ghosts: bool,
     ) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         let mut projected = 0usize;
@@ -649,6 +1032,51 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                     ])?;
                 }
                 projected += 1;
+            }
+        }
+        if reconcile_ghosts {
+            // Slice 3.2C: full-catalog open-time projection only — rows missing from the
+            // catalog are ghosts left by external `purgeItems` / `createBundle` rewrites.
+            // The deletion rides the SAME transaction as the upserts and the fingerprint
+            // write, so a failure anywhere leaves no half-projected state behind.
+            let catalog_ids: HashSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+            let catalog_child_ids: HashSet<&str> = records
+                .iter()
+                .flat_map(|r| r.children.iter().map(|c| c.id.as_str()))
+                .collect();
+            let mut ghost_items: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached("SELECT id FROM items")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let id = row?;
+                    if !catalog_ids.contains(id.as_str()) {
+                        ghost_items.push(id);
+                    }
+                }
+            }
+            if !ghost_items.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM items WHERE id = ?1")?;
+                for id in &ghost_items {
+                    del.execute(params![id])?;
+                }
+            }
+            let mut ghost_children: Vec<String> = Vec::new();
+            {
+                let mut stmt = tx.prepare_cached("SELECT id FROM bundle_children")?;
+                let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let id = row?;
+                    if !catalog_child_ids.contains(id.as_str()) {
+                        ghost_children.push(id);
+                    }
+                }
+            }
+            if !ghost_children.is_empty() {
+                let mut del = tx.prepare_cached("DELETE FROM bundle_children WHERE id = ?1")?;
+                for id in &ghost_children {
+                    del.execute(params![id])?;
+                }
             }
         }
         if let Some(fp) = fingerprint {
@@ -751,6 +1179,17 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
 
     pub fn set_item_tags(&mut self, item_id: &str, tags: &[String]) -> CoreResult<()> {
         let tx = self.conn.transaction()?;
+        Self::set_item_tags_tx(&tx, item_id, tags)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Transaction-bound tag replacement shared with the workspace-state import path.
+    fn set_item_tags_tx(
+        tx: &rusqlite::Transaction<'_>,
+        item_id: &str,
+        tags: &[String],
+    ) -> CoreResult<()> {
         tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])?;
         {
             let mut ins_tag = tx.prepare_cached("INSERT OR IGNORE INTO tags (name) VALUES (?1)")?;
@@ -766,7 +1205,6 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 ins_rel.execute(params![item_id, cleaned])?;
             }
         }
-        tx.commit()?;
         Ok(())
     }
 

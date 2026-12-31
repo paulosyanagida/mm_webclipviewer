@@ -622,6 +622,18 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   /**
+   * Companion-edit mirror touch (Slice 3.2C): notes/quotations live OUTSIDE the state mirror,
+   * so a pure companion edit never changed its bytes — and Desktop's O(1) fingerprint check
+   * would skip the companion resync forever. Rewriting the mirror refreshes `updated_at`,
+   * flipping the fingerprint so `LibraryWorkspace::open` provably re-syncs companions.
+   * Runs inside the same serialized mutation queue, so TD-13 conflict detection applies
+   * exactly as it does for structural edits.
+   */
+  private async touchWorkspaceStateForCompanion(): Promise<void> {
+    await this.persistWorkspaceState();
+  }
+
+  /**
    * State-only transaction: apply the memory mutation, persist `workspace-state.json`,
    * and roll the memory back wholesale when the write fails — the user-facing state
    * never diverges from what is actually on disk.
@@ -2042,6 +2054,7 @@ export class FsWorkspaceBackend implements BackendPort {
       const item = this.itemsById.get(itemId);
       if (!item) return;
       await this.persistNoteFile(item, markdown);
+      await this.touchWorkspaceStateForCompanion();
     });
   }
 
@@ -2082,6 +2095,7 @@ export class FsWorkspaceBackend implements BackendPort {
       cache.note = winner;
       cache.noteDiskProjection = winner ? formatNoteForDisk(item.title, winner) : null;
       this.invalidateQueryCaches(item.id);
+      await this.touchWorkspaceStateForCompanion();
 
       return {
         activeNote: winner,
@@ -2104,6 +2118,7 @@ export class FsWorkspaceBackend implements BackendPort {
       if (idx >= 0) current[idx] = normalized;
       else current.push(normalized);
       await this.persistQuotationFile(item, current);
+      await this.touchWorkspaceStateForCompanion();
       return normalized;
     });
   }
@@ -2117,6 +2132,7 @@ export class FsWorkspaceBackend implements BackendPort {
       const cache = this.cacheFor(itemId);
       const next = (cache.markers ?? []).filter((m) => m.id !== markerId);
       await this.persistQuotationFile(item, next);
+      await this.touchWorkspaceStateForCompanion();
     });
   }
 
@@ -2132,6 +2148,7 @@ export class FsWorkspaceBackend implements BackendPort {
         color: normalizeMarkerColor(m.color),
       }));
       await this.persistQuotationFile(item, normalized);
+      await this.touchWorkspaceStateForCompanion();
       return this.getMarkers(itemId);
     });
   }

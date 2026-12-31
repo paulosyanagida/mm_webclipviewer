@@ -32,6 +32,10 @@ use crate::query::{
 };
 use crate::rebuild::{IndexRebuildHandle, index_needs_rebuild, rebuild_index_sync};
 use crate::state::{StateStore, StructuredListFilter, normalize_canonical_url};
+use crate::workspace_state::{
+    WORKSPACE_STATE_FILE_NAME, WorkspaceStateRead, fingerprint_of_text, read_workspace_state_file,
+    serialize_workspace_state,
+};
 use crate::{CoreError, CoreResult};
 
 /// Baseline for one item's note content as of workspace-session start (Slice 1C).
@@ -168,6 +172,10 @@ struct LinkOnlyPromotionJournal {
 /// Writes into a freshly created file at `dest`, removing the partial file when the
 /// write fails partway (Slice 2A final review: a failed backup copy must not leak a
 /// corrupt backup that a later rollback could restore over the good original).
+/// Minimum interval between full `workspace-state.json` rewrites within one Desktop
+/// session (Slice 3.2C). Interactive first-writes are immediate; bulk bursts coalesce.
+const MIRROR_WRITE_THROTTLE_MS: u128 = 2_000;
+
 fn write_into_new_file(
     dest: &Path,
     write: impl FnOnce(&mut fs::File) -> std::io::Result<()>,
@@ -302,6 +310,8 @@ pub struct LibraryWorkspace {
     body_file_reads: std::cell::Cell<u64>,
     session_opened_at: SystemTime,
     index_rebuild: IndexRebuildHandle,
+    mirror_dirty: bool,
+    last_mirror_write: Option<SystemTime>,
 }
 
 /// Directory inside the workspace root where ingest assets are spooled to disk instead of
@@ -417,6 +427,16 @@ fn plan_reordered_bundle_children(
     keyed.into_iter().map(|(_, child)| child).collect()
 }
 
+impl Drop for LibraryWorkspace {
+    /// End-of-session mirror flush: throttled mid-session writes coalesce, but cross-runtime
+    /// alternation requires the FINAL state on disk before a Workspace mode connect can
+    /// occur. Best-effort — a failed flush never panics during teardown, and the stale
+    /// fingerprint simply makes the next open treat the mirror as externally unchanged.
+    fn drop(&mut self) {
+        let _ = self.flush_workspace_state_mirror();
+    }
+}
+
 impl LibraryWorkspace {
     /// Opens an existing or fresh workspace at `root`, runs forward SQLite migrations,
     /// projects `catalog.jsonl` into `state.db` if present, and synchronously rebuilds
@@ -438,7 +458,20 @@ impl LibraryWorkspace {
         let mut state = StateStore::open_file(&root.join("state.db"))?;
         let index = SearchIndex::open_file(&root.join("index.db"))?;
 
+        // Genuine pre-existence signal for the reconciliation gates below: whether `state.db`
+        // knew ANY item before this open's import phase. A first-time projection of a fresh
+        // database makes every catalog row look externally "added" — reindexing there is
+        // rebuild-owned, not diff-owned. This is independent of whether the catalog
+        // projection itself runs (fingerprint-gated), unlike the preimage maps.
+        let preexisting_items: i64 = state
+            .catalog_projection_counts()
+            .map(|(count, _)| i64::try_from(count).unwrap_or(0))
+            .unwrap_or(0);
+        let workspace_preexisted = preexisting_items > 0;
+
         let catalog_path = root.join("catalog.jsonl");
+        let mut catalog_projected = false;
+        let mut catalog_preimage = std::collections::HashMap::new();
         if catalog_path.exists() {
             let disk_fp = hash_catalog_jsonl(&catalog_path)?;
             let needs_projection = match state.get_catalog_projection_state()? {
@@ -452,8 +485,58 @@ impl LibraryWorkspace {
                 None => true,
             };
             if needs_projection {
+                catalog_preimage = state.catalog_index_preimage()?;
                 let (records, parsed_fp) = read_catalog_jsonl_with_fingerprint(&catalog_path)?;
-                state.project_catalog_with_fingerprint(&records, &parsed_fp)?;
+                // Full-catalog projection with ghost reconciliation (Slice 3.2C): rows the
+                // Workspace mode removed via purgeItems/createBundle must not linger.
+                state.project_full_catalog_with_fingerprint(&records, &parsed_fp)?;
+                catalog_projected = true;
+            }
+        }
+
+        // Slice 3.2C — `workspace-state.json` mirror synchronization (ADR-16). The mirror is
+        // the cross-runtime mutable-state contract: when its on-disk bytes differ from the
+        // fingerprint recorded at the last sync, a Workspace mode session wrote state,
+        // structure, or companion changes that must flow into `state.db` BEFORE any query.
+        let workspace_state_path = root.join(WORKSPACE_STATE_FILE_NAME);
+        let mirror_read = read_workspace_state_file(&workspace_state_path, |p| {
+            // Symlink defense: the mirror must be a real in-workspace file. At this point
+            // `self` does not exist yet, so the check is the free-function equivalent.
+            is_regular_file_no_symlink(p) && !path_or_parent_is_symlink_within(root, p)
+        })?;
+        let mut mirror_changed = false;
+        let mut mirror_preimage = std::collections::HashMap::new();
+        match mirror_read {
+            WorkspaceStateRead::Missing => {
+                // Pre-3.2C Desktop folder (or a fresh workspace): never delete anything —
+                // export the current state.db truth so the first Workspace mode connect
+                // sees Desktop's collections/tags/flags immediately.
+                let mirror = state.dump_workspace_state_mirror(&current_iso_timestamp())?;
+                let text = serialize_workspace_state(&mirror)?;
+                write_text_atomic(&workspace_state_path, &text)?;
+                let fp = fingerprint_of_text(&text);
+                state.set_workspace_state_sync_state(&fp)?;
+            }
+            WorkspaceStateRead::Corrupt => {
+                // Fail-soft: never crash the open and never overwrite user bytes with a
+                // regenerated mirror. `state.db` stays exactly as it was; a warning is all
+                // the contract allows.
+                eprintln!(
+                    "webclip-core: workspace-state.json is corrupt or unsafe — skipping mirror synchronization"
+                );
+            }
+            WorkspaceStateRead::Parsed(file, disk_fp) => {
+                let stored = state.get_workspace_state_sync_state()?;
+                let differs = match &stored {
+                    Some(s) => s.sha256 != disk_fp.sha256 || s.bytes != disk_fp.bytes,
+                    None => true,
+                };
+                if differs {
+                    mirror_changed = true;
+                    mirror_preimage = state.mirror_index_preimage()?;
+                    state.apply_workspace_state_import(&file)?;
+                    state.set_workspace_state_sync_state(&disk_fp)?;
+                }
             }
         }
 
@@ -473,6 +556,8 @@ impl LibraryWorkspace {
             body_file_reads: std::cell::Cell::new(0),
             session_opened_at: SystemTime::now(),
             index_rebuild: IndexRebuildHandle::new(IndexRebuildStatus::idle(0, 0)),
+            mirror_dirty: false,
+            last_mirror_write: None,
         };
         // Evaluate rebuild need BEFORE link-only migration recovery so a single recovered item
         // syncing into an otherwise empty index.db never masks a missing index. Also include
@@ -484,6 +569,55 @@ impl LibraryWorkspace {
             index_needs_rebuild(total_items, doc_count, persisted_state.as_deref());
         workspace.clean_ingest_staging_dir()?;
         workspace.recover_link_only_annotation_migrations()?;
+        // Slice 3.2C: external Workspace mode writes proved by either fingerprint must
+        // flow companions into state.db/index.db before the first query. Unchanged warm
+        // opens skip this entirely — not a single companion file is even statted.
+        if catalog_projected || mirror_changed {
+            // Inline reindexing inside the scan is meaningful only for a pre-existing
+            // workspace whose mirror changed; first-time population is rebuild-owned.
+            workspace.sync_companions_from_disk(mirror_changed && workspace_preexisted)?;
+        }
+
+        // Delta-driven index reconciliation (Slice 3.2C): external rewrites can substitute
+        // items without moving the COUNT (purge+add), so the count-based rebuild check is
+        // blind to identity changes. Diff the pre/post images instead — reindex exactly the
+        // added/content-changed/tag-changed items and drop the removed ones. Cost is
+        // proportional to the external delta; the unchanged warm path never reaches here.
+        //
+        // The diff is meaningful only when the workspace was ALREADY KNOWN (`state.db` held
+        // items before this open): a first-time projection of a fresh `state.db` makes every
+        // item look "added", and reindexing all of them here would be both a massive
+        // open-time cost and logically wrong — the count/integrity-based rebuild machinery
+        // owns index consistency for first-time population, exactly as it did pre-3.2C.
+        if catalog_projected && workspace_preexisted {
+            let post = workspace.state.catalog_index_preimage()?;
+            let mut removed: Vec<String> = Vec::new();
+            for (id, pre) in &catalog_preimage {
+                match post.get(id) {
+                    None => removed.push(id.clone()),
+                    Some(post_values) if post_values != pre => {
+                        let _ = workspace.sync_item_index_reconcile(id);
+                    }
+                    _ => {}
+                }
+            }
+            for id in post.keys() {
+                if !catalog_preimage.contains_key(id) {
+                    let _ = workspace.sync_item_index_reconcile(id);
+                }
+            }
+            for id in removed {
+                let _ = workspace.delete_item_from_index_reconcile(&id);
+            }
+        }
+        if mirror_changed && workspace_preexisted {
+            let post = workspace.state.mirror_index_preimage()?;
+            for (id, key) in &post {
+                if mirror_preimage.get(id) != Some(key) {
+                    let _ = workspace.sync_item_index_reconcile(id);
+                }
+            }
+        }
         if rebuild_needed {
             if defer_index_rebuild {
                 workspace.index_rebuild.set_status(IndexRebuildStatus {
@@ -507,6 +641,197 @@ impl LibraryWorkspace {
         workspace.patch_baseline = workspace.capture_patch_baseline()?;
         workspace.session_opened_at = SystemTime::now();
         Ok(workspace)
+    }
+
+    /// Writes the ADR-16 `workspace-state.json` mirror after a successful mutation (Slice 3.2C,
+    /// Rust → TS direction): the file is rewritten atomically through the symlink guard and the
+    /// sync fingerprint is updated in the same breath, so a Workspace mode connect always sees
+    /// Desktop's latest state — and a mirror byte change flips the TS-side TD-13 fingerprint,
+    /// making concurrent Workspace mode writes fail-closed instead of clobbering.
+    /// Failure surfaces as an error even though the originating mutation already committed:
+    /// the mirror is a derivative and re-converges on the next successful mutation.
+    fn persist_workspace_state_mirror(&mut self) -> CoreResult<()> {
+        // Bulk-ingest protection (30k, REQ-NFR-01): a full mirror rewrite is O(library size),
+        // so mutation bursts within the throttle window coalesce into one write — the final
+        // state is always flushed on Drop, keeping cross-runtime alternation exact while
+        // interactive single mutations (the first in a burst) still write immediately.
+        self.mirror_dirty = true;
+        let due = self.last_mirror_write.is_none_or(|t| {
+            t.elapsed()
+                .map(|e| e.as_millis() >= MIRROR_WRITE_THROTTLE_MS)
+                .unwrap_or(true)
+        });
+        if due {
+            self.flush_workspace_state_mirror()?;
+        }
+        Ok(())
+    }
+
+    /// Writes the dirty mirror unconditionally. Called by the throttle, by `Drop`, and by
+    /// tests that need byte-exact mid-session verification.
+    fn flush_workspace_state_mirror(&mut self) -> CoreResult<()> {
+        if !self.mirror_dirty {
+            return Ok(());
+        }
+        let path = self.root.join(WORKSPACE_STATE_FILE_NAME);
+        self.ensure_no_symlinked_workspace_path(&path)?;
+        let mirror = self
+            .state
+            .dump_workspace_state_mirror(&current_iso_timestamp())?;
+        let text = serialize_workspace_state(&mirror)?;
+        write_text_atomic(&path, &text)?;
+        let fp = fingerprint_of_text(&text);
+        self.state.set_workspace_state_sync_state(&fp)?;
+        self.mirror_dirty = false;
+        self.last_mirror_write = Some(SystemTime::now());
+        Ok(())
+    }
+
+    /// Slice 3.2C open-time companion reconciliation. Workspace mode writes `_note.md` /
+    /// `_quotation.md` directly without touching `state.db`, so when the catalog or the
+    /// state mirror proved externally changed, every item's on-disk companions are the
+    /// authoritative content and `state.db`/`index.db` must be brought back in line:
+    /// markers are re-parsed and replaced, `has_note`/`note_hash`/file-state triples are
+    /// rebuilt, and changed items are re-indexed. Items carrying child-scoped (bundle
+    /// page) markers are skipped rather than risk clobbering child annotations.
+    /// Runs ONLY behind the fingerprint-changed guard — unchanged warm opens never pay
+    /// a single file stat here (O(1) warm start, REQ-NFR-01).
+    /// Reconciles note/marker projections with companion files on disk. `reindex_items`
+    /// controls whether changed items are re-indexed inline: it must be true only when the
+    /// mirror fingerprint proved external writes (the Workspace-mode companion-edit case).
+    /// A catalog-projection-only open must NOT reindex — nothing external touched the
+    /// companions, the existing index documents already reflect them, and re-reading every
+    /// body file would both waste the warm path and clobber consistent pre-built documents
+    /// before session-time metadata is reattached.
+    fn sync_companions_from_disk(&mut self, reindex_items: bool) -> CoreResult<usize> {
+        let rows = self.state.list_companion_sync_rows()?;
+        let mut changed_items = 0usize;
+        for (id, path, file_stem, link_only, has_note_db, _quote_count_db, has_meta) in rows {
+            let stem = if file_stem.is_empty() {
+                id.clone()
+            } else {
+                file_stem
+            };
+            let is_link_only = path.is_empty() || link_only;
+            let mut item_changed = false;
+
+            // ---- quotation: canonical location first, pre-TD-12 compatibility second ----
+            let quote_file = format!("{stem}_quotation.md");
+            let canonical_rel = if is_link_only {
+                format!("quotes/{id}/{quote_file}")
+            } else {
+                format!("{}{quote_file}", path)
+            };
+            let legacy_rel = format!("notes/{id}/{quote_file}");
+            let mut disk_quote: Option<String> = None;
+            for rel in [canonical_rel, legacy_rel] {
+                let abs = self.safe_join(&rel)?;
+                if self.is_safe_workspace_regular_file(&abs)
+                    && let Ok(bytes) = fs::read(&abs)
+                    && let Ok(text) = String::from_utf8(bytes)
+                {
+                    disk_quote = Some(text);
+                    break;
+                }
+            }
+
+            // Child-scoped (bundle page) markers are out of scope for file-driven sync.
+            let state_markers = self.state.get_markers(&id)?;
+            let has_child_markers = state_markers.iter().any(|m| m.child_id.is_some());
+            if !has_child_markers {
+                let mut disk_markers: Vec<Marker> = match &disk_quote {
+                    Some(text) => parse_quotation_markdown(&id, text),
+                    None => Vec::new(),
+                };
+                // File-carried ids can collide with markers owned by other items (the rescue
+                // machinery has long established this) — adopt through the SAME deterministic
+                // uniquify pass so cross-open comparisons stay stable instead of churning.
+                self.uniquify_adopted_marker_ids(&id, &mut disk_markers)?;
+                let normalize =
+                    |markers: &[Marker]| -> Vec<(String, String, String, String, String, String)> {
+                        let mut v: Vec<_> = markers
+                            .iter()
+                            .map(|m| {
+                                (
+                                    m.id.clone(),
+                                    format!("{:?}", m.color),
+                                    m.order.to_string(),
+                                    m.quote.clone(),
+                                    m.note.clone().unwrap_or_default(),
+                                    m.anchor.clone(),
+                                )
+                            })
+                            .collect();
+                        v.sort();
+                        v
+                    };
+                if normalize(&disk_markers) != normalize(&state_markers) {
+                    // The file is the authority — adopt it wholesale, preserving the
+                    // parsed ids so cross-references never churn.
+                    self.state.replace_markers(&id, &disk_markers)?;
+                    item_changed = true;
+                }
+            }
+
+            // ---- note: existence + non-empty content drives has_note/hash/meta ----
+            let note_file = format!("{stem}_note.md");
+            let note_rel = if is_link_only {
+                format!("notes/{id}/{note_file}")
+            } else {
+                format!("{path}{note_file}")
+            };
+            let note_abs = self.safe_join(&note_rel)?;
+            let mut note_text = String::new();
+            let mut note_size: Option<u64> = None;
+            let mut note_mtime_ns: Option<i64> = None;
+            let mut note_read_failed = false;
+            if self.is_safe_workspace_regular_file(&note_abs) {
+                if let Ok(meta) = fs::metadata(&note_abs) {
+                    note_size = Some(meta.len());
+                    note_mtime_ns = Some(mtime_ns(&meta));
+                }
+                if let Ok(bytes) = fs::read(&note_abs) {
+                    if let Ok(raw) = String::from_utf8(bytes) {
+                        note_text = strip_note_disk_header(&raw);
+                    }
+                } else {
+                    note_read_failed = true;
+                }
+            }
+            // Unreadable-but-present note: never report has_note=false on degraded evidence —
+            // existence + non-zero size is the only truthful signal available (matches the
+            // rebuild path's tolerance for unreadable companions).
+            let actual_has_note = if note_read_failed {
+                note_size.unwrap_or(0) > 0
+            } else {
+                !note_text.trim().is_empty()
+            };
+            if actual_has_note != (has_note_db != 0) {
+                self.state.set_item_has_note(&id, actual_has_note)?;
+                item_changed = true;
+            }
+            // Keep the external-edit detection triple consistent with post-sync disk truth —
+            // but ONLY for notes Desktop already manages. For unmanaged notes the absent triple
+            // is itself the conflict-safe patch-export signal (patch_lazy_baseline): fabricating
+            // one here would silently convert every externally written note into a trusted
+            // baseline and break conflict-safe export.
+            if has_meta {
+                let note_hash = hash_text_deterministic(&note_text);
+                self.state
+                    .set_item_note_meta(&id, &note_hash, note_size, note_mtime_ns)?;
+            }
+
+            if item_changed {
+                changed_items += 1;
+                if reindex_items {
+                    // Fail-soft by design: one unreadable companion file must never make the
+                    // workspace unopenable — the index rebuild/repair path stays authoritative
+                    // for full-text recovery, exactly like the degraded-rebuild contract.
+                    let _ = self.sync_item_index(&id);
+                }
+            }
+        }
+        Ok(changed_items)
     }
 
     pub fn root(&self) -> &Path {
@@ -1032,11 +1357,15 @@ impl LibraryWorkspace {
     }
 
     pub fn toggle_fav(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
-        self.state.toggle_item_fav(item_id)
+        let result = self.state.toggle_item_fav(item_id)?;
+        self.persist_workspace_state_mirror()?;
+        Ok(result)
     }
 
     pub fn toggle_read(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
-        self.state.toggle_item_read(item_id)
+        let result = self.state.toggle_item_read(item_id)?;
+        self.persist_workspace_state_mirror()?;
+        Ok(result)
     }
 
     /// Reorders bundle child pages authority-first (REQ-DATA-01/03, Slice 2E hardening):
@@ -1073,6 +1402,7 @@ impl LibraryWorkspace {
         if before != updated {
             self.structure_changes_since_baseline += 1;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(updated)
     }
 
@@ -1134,11 +1464,14 @@ impl LibraryWorkspace {
             self.structure_changes_since_baseline += 1;
             self.sync_item_index(&item.id)?;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(created)
     }
 
     pub fn set_items_read(&mut self, ids: &[String], unread: bool) -> CoreResult<()> {
-        self.state.bulk_set_read(ids, unread)
+        self.state.bulk_set_read(ids, unread)?;
+        self.persist_workspace_state_mirror()?;
+        Ok(())
     }
 
     pub fn add_tag_to_items(&mut self, ids: &[String], tag: &str) -> CoreResult<()> {
@@ -1146,6 +1479,7 @@ impl LibraryWorkspace {
         for id in ids {
             self.sync_item_index(id)?;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -1154,6 +1488,7 @@ impl LibraryWorkspace {
         for id in ids {
             self.sync_item_index(id)?;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -1166,7 +1501,9 @@ impl LibraryWorkspace {
             .state
             .resolve_collection_id(collection_name_or_id)?
             .unwrap_or_else(|| crate::state::UNSORTED_COLLECTION_ID.to_string());
-        self.state.bulk_move_collection(ids, &col_id)
+        self.state.bulk_move_collection(ids, &col_id)?;
+        self.persist_workspace_state_mirror()?;
+        Ok(())
     }
 
     /// Logical soft delete: marks `trashed_at`/`trashed_by` without moving physical files (REQ-DATA-04).
@@ -1179,6 +1516,7 @@ impl LibraryWorkspace {
         for id in ids {
             self.state.soft_delete_item(id, trashed_at, trashed_by)?;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -1201,6 +1539,7 @@ impl LibraryWorkspace {
                 return Err(sync_error);
             }
         }
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -1398,6 +1737,7 @@ impl LibraryWorkspace {
                 write_catalog_jsonl_atomic(&catalog_path, &records)?;
             }
         }
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -1862,6 +2202,7 @@ impl LibraryWorkspace {
             applied_items += 1;
         }
 
+        self.persist_workspace_state_mirror()?;
         Ok(PatchApplyReport {
             applied_items,
             skipped_items,
@@ -1885,6 +2226,7 @@ impl LibraryWorkspace {
             .state
             .create_collection(&id, name, parent_id, now_iso)?;
         self.structure_changes_since_baseline += 1;
+        self.persist_workspace_state_mirror()?;
         Ok(node)
     }
 
@@ -1903,6 +2245,7 @@ impl LibraryWorkspace {
         if after.outgoing.len() > before.outgoing.len() {
             self.structure_changes_since_baseline += 1;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(after)
     }
 
@@ -1916,6 +2259,7 @@ impl LibraryWorkspace {
         if after.outgoing.len() < before.outgoing.len() {
             self.structure_changes_since_baseline += 1;
         }
+        self.persist_workspace_state_mirror()?;
         Ok(after)
     }
 
@@ -1968,21 +2312,7 @@ impl LibraryWorkspace {
     /// itself may legitimately be reached through an OS-level symlink (for example `/tmp`), so the
     /// check intentionally stops at the configured root.
     fn path_or_parent_is_symlink(&self, path: &Path) -> bool {
-        let root = self.root.as_path();
-        let mut current = Some(path);
-        while let Some(candidate) = current {
-            if candidate == root || !candidate.starts_with(root) {
-                break;
-            }
-            if fs::symlink_metadata(candidate)
-                .map(|metadata| metadata.file_type().is_symlink())
-                .unwrap_or(false)
-            {
-                return true;
-            }
-            current = candidate.parent();
-        }
-        false
+        path_or_parent_is_symlink_within(&self.root, path)
     }
 
     fn ensure_no_symlinked_workspace_path(&self, path: &Path) -> CoreResult<()> {
@@ -3741,6 +4071,7 @@ impl LibraryWorkspace {
                     if asset_persisted && let Some(token) = staged_token.as_deref() {
                         self.consume_staged_asset_after_commit(token);
                     }
+                    self.persist_workspace_state_mirror()?;
                     return Ok(IngestClipResult {
                         status: "updated".into(),
                         item: refreshed,
@@ -3905,6 +4236,7 @@ impl LibraryWorkspace {
         if asset_persisted && let Some(token) = staged_token.as_deref() {
             self.consume_staged_asset_after_commit(token);
         }
+        self.persist_workspace_state_mirror()?;
         Ok(IngestClipResult {
             status: "created".into(),
             item: created,
@@ -4158,6 +4490,7 @@ impl LibraryWorkspace {
         self.state
             .set_item_note_meta(item_id, &written_hash, file_size, file_mtime)?;
         self.sync_item_index(item_id)?;
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -4176,6 +4509,7 @@ impl LibraryWorkspace {
         self.state.upsert_marker(&normalized)?;
         self.persist_quotation_file(&normalized.item_id, &before_markers)?;
         self.sync_item_index(&normalized.item_id)?;
+        self.persist_workspace_state_mirror()?;
         Ok(normalized)
     }
 
@@ -4186,6 +4520,7 @@ impl LibraryWorkspace {
         self.state.delete_marker(item_id, marker_id)?;
         self.persist_quotation_file(item_id, &before_markers)?;
         self.sync_item_index(item_id)?;
+        self.persist_workspace_state_mirror()?;
         Ok(())
     }
 
@@ -4202,6 +4537,7 @@ impl LibraryWorkspace {
         let updated = self.state.replace_markers(item_id, &normalized)?;
         self.persist_quotation_file(item_id, &before_markers)?;
         self.sync_item_index(item_id)?;
+        self.persist_workspace_state_mirror()?;
         Ok(updated)
     }
 
@@ -4764,6 +5100,25 @@ impl LibraryWorkspace {
         }
         Ok(self.root.join(rel_path))
     }
+}
+
+/// Workspace-rooted symlink walk shared by the `LibraryWorkspace` method and the
+/// pre-construction open path (Slice 3.2C mirror read happens before `self` exists).
+fn path_or_parent_is_symlink_within(root: &Path, path: &Path) -> bool {
+    let mut current = Some(path);
+    while let Some(candidate) = current {
+        if candidate == root || !candidate.starts_with(root) {
+            break;
+        }
+        if fs::symlink_metadata(candidate)
+            .map(|metadata| metadata.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        current = candidate.parent();
+    }
+    false
 }
 
 fn is_regular_file_no_symlink(path: &Path) -> bool {
