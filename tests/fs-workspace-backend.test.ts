@@ -757,10 +757,13 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
     });
   });
 
-  describe('read-only boundary (Slice 3.2A) and capabilities', () => {
-    it('rejects persistent writes with an explicit read-only error instead of silent no-ops', async () => {
+  describe('capabilities', () => {
+    // Slice 3.2B spec change: the read-only boundary intentionally moved — persistent
+    // writes are now implemented (covered exhaustively in fs-workspace-write.test.ts).
+    it('rejects writes after dispose instead of silent no-ops', async () => {
       const backend = await connectBackend();
-      await expect(backend.saveNote(HTML_ID, 'x')).rejects.toThrow(/読取専用|read-only/i);
+      backend.dispose();
+      await expect(backend.saveNote(HTML_ID, 'x')).rejects.toThrow();
       await expect(
         backend.upsertMarker({
           id: 'mk-x',
@@ -771,8 +774,7 @@ describe('REQ-DUAL-03c FsWorkspaceBackend — Slice 3.2A read-only workspace con
           anchor: '',
           created: '',
         }),
-      ).rejects.toThrow(/読取専用|read-only/i);
-      backend.dispose();
+      ).rejects.toThrow();
     });
 
     it('reports singlehtml-fs capabilities per the runtime matrix', async () => {
@@ -946,6 +948,7 @@ describe('PR20 review hardening: image ObjectURL generation guard (Fix 2)', () =
       name: string;
       getDirectoryHandle(n: string): Promise<Handle>;
       getFileHandle(n: string): Promise<{ name: string; getFile(): Promise<File> }>;
+      removeEntry?(n: string, o?: { recursive?: boolean }): Promise<void>;
     };
     let gateResolve: (f: File) => void = () => undefined;
     const wrap = (node: Handle, path: string): Handle => ({
@@ -965,11 +968,23 @@ describe('PR20 review hardening: image ObjectURL generation guard (Fix 2)', () =
             }
             return fh.getFile();
           },
+          // Write surface pass-through: the wrapper only intercepts reads.
+          createWritable: () =>
+            (fh as unknown as { createWritable(): Promise<unknown> }).createWritable(),
         };
       },
+      removeEntry: (n: string, o?: { recursive?: boolean }) =>
+        (
+          node as unknown as { removeEntry(x: string, y?: { recursive?: boolean }): Promise<void> }
+        ).removeEntry(n, o),
     });
 
-    const backend = await FsWorkspaceBackend.connect(wrap(inner as unknown as Handle, ''));
+    const backend = await FsWorkspaceBackend.connect(
+      wrap(
+        inner as unknown as Handle,
+        '',
+      ) as unknown as import('../src/adapters/fs/fsTypes').FsDirectoryHandleLite,
+    );
     // Kick off image A (hangs inside getFile), then navigate to image B which completes.
     const promiseA = backend.getItem(HTML_ID);
     await new Promise((r) => setTimeout(r, 20));

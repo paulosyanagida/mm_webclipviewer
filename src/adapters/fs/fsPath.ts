@@ -6,7 +6,7 @@
  * workspace folder. Any segment that is empty (interior), `.` or `..`, any leading slash,
  * backslash, drive letter or NUL byte rejects the whole path.
  */
-import type { FsDirectoryHandleLite, FsFileHandleLite } from './fsTypes';
+import type { FsDirectoryHandleLite, FsFileHandleLite, FsWritableFileStreamLite } from './fsTypes';
 
 /**
  * Splits a workspace-relative POSIX-style path into validated segments, or returns `null`
@@ -137,4 +137,127 @@ export function resolveCoverImageRelPath(itemPath: string, coverPath: string): s
     return null;
   }
   return `${base}${rel}`;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3.2B — fail-closed write surface.
+//
+// Every mutating helper validates the workspace-relative path through
+// `splitSafeRelativePath` before touching a single handle, so a corrupt catalog or
+// hostile caller can never write or delete outside the connected folder. Writes go
+// through `createWritable`: if any `write()` rejects, `abort()` is attempted so the
+// partial payload never becomes the committed file content (the browser implements
+// writables over a swap file — aborting discards it).
+// ---------------------------------------------------------------------------
+
+/** Validates `rel` and throws a descriptive error when unsafe — writes never fail soft. */
+function requireSafeSegments(rel: string): readonly string[] {
+  const segments = splitSafeRelativePath(rel);
+  if (!segments) {
+    throw new Error(`安全でないワークスペース相対パスを拒否しました: ${JSON.stringify(rel)}`);
+  }
+  return segments;
+}
+
+async function resolveDirectoryForWrite(
+  root: FsDirectoryHandleLite,
+  segments: readonly string[],
+  create: boolean,
+): Promise<FsDirectoryHandleLite> {
+  let current: FsDirectoryHandleLite = root;
+  for (const seg of segments) {
+    current = await current.getDirectoryHandle(seg, { create });
+  }
+  return current;
+}
+
+/** Creates (or reuses) every directory level of a workspace-relative directory path. */
+export async function ensureDirectory(
+  root: FsDirectoryHandleLite,
+  rel: string,
+): Promise<FsDirectoryHandleLite> {
+  const segments = requireSafeSegments(rel);
+  return resolveDirectoryForWrite(root, segments, true);
+}
+
+async function writableFileStream(
+  root: FsDirectoryHandleLite,
+  rel: string,
+  createParents: boolean,
+): Promise<FsWritableFileStreamLite> {
+  const segments = requireSafeSegments(rel);
+  const fileName = segments[segments.length - 1];
+  if (fileName === undefined) throw new Error(`ファイル名のないパスを拒否しました: ${rel}`);
+  const dir = await resolveDirectoryForWrite(root, segments.slice(0, -1), createParents);
+  const handle = await dir.getFileHandle(fileName, { create: true });
+  return handle.createWritable();
+}
+
+async function writeThroughWritable(
+  writable: FsWritableFileStreamLite,
+  data: string | Uint8Array | Blob,
+): Promise<void> {
+  try {
+    await writable.write(data);
+    await writable.close();
+  } catch (err) {
+    // Never let a partial payload settle as the file content.
+    try {
+      await writable.abort?.();
+    } catch {
+      // abort is best-effort — the original error is the meaningful one.
+    }
+    throw err;
+  }
+}
+
+/**
+ * Writes UTF-8 text to a workspace-relative file, creating parent directories as needed.
+ * Throws on unsafe paths or I/O failure — callers decide whether the failure is fatal.
+ */
+export async function writeTextFile(
+  root: FsDirectoryHandleLite,
+  rel: string,
+  text: string,
+): Promise<void> {
+  const writable = await writableFileStream(root, rel, true);
+  await writeThroughWritable(writable, text);
+}
+
+/** Writes binary content to a workspace-relative file, creating parent directories. */
+export async function writeBinaryFile(
+  root: FsDirectoryHandleLite,
+  rel: string,
+  data: Uint8Array | Blob,
+): Promise<void> {
+  const writable = await writableFileStream(root, rel, true);
+  await writeThroughWritable(writable, data);
+}
+
+/**
+ * Removes a workspace-relative file or (recursively) directory. Returns `false` when the
+ * entry does not exist — deletion of an already-absent companion is not an error — and
+ * throws for unsafe paths or genuine I/O failures.
+ */
+export async function removeWorkspaceEntry(
+  root: FsDirectoryHandleLite,
+  rel: string,
+  options: { recursive?: boolean } = {},
+): Promise<boolean> {
+  const segments = requireSafeSegments(rel);
+  const name = segments[segments.length - 1];
+  if (name === undefined) throw new Error(`削除対象名のないパスを拒否しました: ${rel}`);
+  let dir: FsDirectoryHandleLite;
+  try {
+    dir = await resolveDirectoryForWrite(root, segments.slice(0, -1), false);
+  } catch {
+    return false;
+  }
+  try {
+    await dir.removeEntry(name, { recursive: options.recursive === true });
+    return true;
+  } catch (err) {
+    if (err instanceof Error && err.name === 'NotFoundError') return false;
+    throw err;
+  }
 }

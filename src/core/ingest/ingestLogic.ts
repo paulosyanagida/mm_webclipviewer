@@ -503,3 +503,66 @@ export function buildExcerpt(text: string, maxLen = 140): string {
   if (plain.length <= maxLen) return plain;
   return `${plain.slice(0, maxLen).trimEnd()}…`;
 }
+
+/**
+ * RFC3339 seconds-precision UTC timestamp matching `webclip-core` `now_iso_timestamp`
+ * byte-for-byte (`YYYY-MM-DDTHH:MM:SSZ` — no milliseconds).
+ */
+export function nowIsoSeconds(date?: Date): string {
+  return (date ?? new Date()).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+
+/**
+ * Directory slug sanitization matching `webclip-core` `sanitize_slug` byte-for-byte:
+ * ASCII alphanumerics lowercase, everything else collapses to single dashes, leading /
+ * trailing dashes trimmed, 32-char cap, empty falls back to `clip`.
+ */
+export function sanitizeSlug(raw: string): string {
+  let out = '';
+  let prevDash = false;
+  for (const ch of raw) {
+    if (/^[a-zA-Z0-9]$/.test(ch)) {
+      out += ch.toLowerCase();
+      prevDash = false;
+    } else if (!prevDash && out.length > 0) {
+      out += '-';
+      prevDash = true;
+    }
+    if (out.length >= 32) break;
+  }
+  const trimmed = out.replace(/^-+|-+$/g, '');
+  return trimmed.length > 0 ? trimmed : 'clip';
+}
+
+/**
+ * Original-binary file name matching `webclip-core` `original_file_name` byte-for-byte:
+ * the extension comes from the import file name when present (ASCII alphanumerics only,
+ * 12-char cap, lowercase) and otherwise falls back per format.
+ */
+export function originalFileName(format: ClipFormat, fileName?: string): string {
+  let extFromName: string | null = null;
+  if (fileName) {
+    const dot = fileName.lastIndexOf('.');
+    if (dot >= 0 && dot < fileName.length - 1) {
+      const cleaned = fileName
+        .slice(dot + 1)
+        .replace(/[^a-zA-Z0-9]/g, '')
+        .slice(0, 12)
+        .toLowerCase();
+      if (cleaned.length > 0) extFromName = cleaned;
+    }
+  }
+  const fallback =
+    format === 'html'
+      ? 'html'
+      : format === 'pdf'
+        ? 'pdf'
+        : format === 'image'
+          ? 'png'
+          : format === 'video'
+            ? 'mp4'
+            : format === 'epub'
+              ? 'epub'
+              : 'bin';
+  return `original.${extFromName ?? fallback}`;
+}

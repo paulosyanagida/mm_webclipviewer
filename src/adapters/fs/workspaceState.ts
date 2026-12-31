@@ -27,6 +27,8 @@ export interface WorkspaceStateData {
   readonly collections: readonly CollectionNode[];
   readonly items: ReadonlyMap<string, WorkspaceItemStateWire>;
   readonly itemLinks: readonly (readonly [string, string])[];
+  /** `source\ttarget` → original `created_at` — preserved across write round-trips. */
+  readonly itemLinkCreatedAt: ReadonlyMap<string, string>;
   /** collection id → display name, for resolving item states into the TS domain model. */
   readonly collectionNames: ReadonlyMap<string, string>;
 }
@@ -160,12 +162,17 @@ export function parseWorkspaceState(text: string): WorkspaceStateData | null {
   }
 
   const itemLinks: (readonly [string, string])[] = [];
+  const itemLinkCreatedAt = new Map<string, string>();
   if (Array.isArray(rec.item_links)) {
     for (const raw of rec.item_links) {
       if (typeof raw !== 'object' || raw === null) continue;
       const link = raw as Record<string, unknown>;
       if (typeof link.source_id === 'string' && typeof link.target_id === 'string') {
         itemLinks.push([link.source_id, link.target_id] as const);
+        itemLinkCreatedAt.set(
+          `${link.source_id}\t${link.target_id}`,
+          typeof link.created_at === 'string' ? link.created_at : '1970-01-01T00:00:00Z',
+        );
       }
     }
   }
@@ -176,6 +183,7 @@ export function parseWorkspaceState(text: string): WorkspaceStateData | null {
     collections: hasUnsorted ? tree : [...DEFAULT_WORKSPACE_COLLECTIONS, ...tree],
     items,
     itemLinks,
+    itemLinkCreatedAt,
     collectionNames,
   };
 }
@@ -194,4 +202,117 @@ export function resolveCollectionName(
     if (name !== undefined) return name;
   }
   return UNSORTED_NAME;
+}
+
+// ---------------------------------------------------------------------------
+// Slice 3.2B — `workspace-state.json` (schema v1) writing.
+//
+// The write shape is the exact inverse of `parseWorkspaceState`: flat collection rows in
+// tree order (`parent_id`/`sort_order`/`is_system`), per-item mutable state keyed by id
+// (`collection_id` resolved from the TS domain's display NAME back to the row id), and
+// `item_links` rows mirroring the Rust composite key. Pretty-printed with 2-space indent
+// so the shared mirror stays a human-inspectable SSOT.
+// ---------------------------------------------------------------------------
+
+export interface WorkspaceStateWriteInput {
+  readonly collections: readonly CollectionNode[];
+  /** itemId → mutable state; `collection` carries the TS domain display name. */
+  readonly items: ReadonlyMap<
+    string,
+    {
+      readonly collection: string;
+      /** Authoritative mirror row id — wins over the display-name reverse lookup when set. */
+      readonly collectionId?: string;
+      readonly tags: readonly string[];
+      readonly unread: boolean;
+      readonly fav: boolean;
+      readonly trashedAt?: string;
+    }
+  >;
+  /** Pair key `source\ttarget` → created_at ISO preserved from the original mirror. */
+  readonly itemLinks: ReadonlyMap<string, string>;
+  readonly updatedAt: string;
+}
+
+interface FlatCollectionRow {
+  readonly id: string;
+  readonly name: string;
+  readonly parent_id: string | null;
+  readonly sort_order: number;
+  readonly is_system: boolean;
+}
+
+function flattenTree(
+  nodes: readonly CollectionNode[],
+  parentId: string | null,
+  out: FlatCollectionRow[],
+): void {
+  nodes.forEach((node, index) => {
+    out.push({
+      id: node.id,
+      name: node.name,
+      parent_id: parentId,
+      sort_order: index,
+      is_system: node.isSystem === true,
+    });
+    flattenTree(node.children, node.id, out);
+  });
+}
+
+/** Serializes the mutable-state mirror. The system 未分類 row is always guaranteed. */
+export function serializeWorkspaceState(input: WorkspaceStateWriteInput): string {
+  const rows: FlatCollectionRow[] = [];
+  flattenTree(input.collections, null, rows);
+  if (!rows.some((row) => row.id === 'unsorted')) {
+    rows.unshift({
+      id: 'unsorted',
+      name: '未分類',
+      parent_id: null,
+      sort_order: 0,
+      is_system: true,
+    });
+  }
+
+  // Display-name → row id resolution inverts `resolveCollectionName`; duplicate names
+  // resolve to the shallowest/first row, unknown names fall back to the system node.
+  const idByName = new Map<string, string>();
+  for (const row of rows) {
+    if (!idByName.has(row.name)) idByName.set(row.name, row.id);
+  }
+
+  const items: Record<string, unknown> = {};
+  const validIds = new Set(rows.map((r) => r.id));
+  for (const [itemId, state] of input.items.entries()) {
+    // The authoritative row linkage survives duplicate display names; the name-based
+    // reverse lookup is only a fallback for items never seen in the mirror (Codex P2).
+    const collectionId =
+      state.collectionId && validIds.has(state.collectionId)
+        ? state.collectionId
+        : (idByName.get(state.collection) ?? 'unsorted');
+    items[itemId] = {
+      collection_id: collectionId,
+      tags: [...state.tags],
+      unread: state.unread,
+      fav: state.fav,
+      trashed_at: typeof state.trashedAt === 'string' && state.trashedAt ? state.trashedAt : null,
+    };
+  }
+
+  const itemLinks = [...input.itemLinks.entries()].map(([pair, createdAt]) => {
+    const sep = pair.indexOf('\t');
+    return {
+      source_id: pair.slice(0, sep),
+      target_id: pair.slice(sep + 1),
+      created_at: createdAt,
+    };
+  });
+
+  const doc = {
+    schema: 1,
+    updated_at: input.updatedAt,
+    collections: rows,
+    items,
+    item_links: itemLinks,
+  };
+  return `${JSON.stringify(doc, null, 2)}\n`;
 }

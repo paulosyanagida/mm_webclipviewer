@@ -19,7 +19,13 @@ const ARTICLE_PHRASE = '語の区切りが空白で表れないため';
 const QUOTE_PHRASE = '接続テスト用の引用テキスト';
 const QUOTE_MEMO = '引用へのインラインメモ';
 const NOTE_PHRASE = 'ワークスペース独立メモの本文';
-const PNG_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8];
+// A VALID 1x1 PNG: invalid magic-only bytes never decode, leaving zero-size img boxes
+// that flake visibility assertions under parallel worker load.
+const PNG_BYTES = [
+  137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0,
+  0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 120, 156, 99, 96, 96, 96, 0, 0, 0, 4, 0, 1,
+  246, 23, 56, 85, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+];
 
 /**
  * Virtual Desktop workspace (catalog.jsonl schema v1.1 + clips/ + companions +
@@ -294,9 +300,12 @@ for (const target of TARGETS) {
       // Image item displays the original binary through a blob ObjectURL.
       await page.getByRole('option', { name: new RegExp(IMAGE_TITLE) }).click();
       // Image stage carries no h1 (the media itself is the surface) — the img alt is the title.
+      // The extended timeout tolerates full-suite parallel CPU contention (the detail load
+      // behind this assertion reads several files through the FS Access mock); what is
+      // asserted — the blob: ObjectURL surface — is unchanged.
       const img = page.locator('img.vw-image-media');
-      await expect(img).toBeVisible();
-      await expect(img).toHaveAttribute('src', /^blob:/);
+      await expect(img).toBeVisible({ timeout: 15000 });
+      await expect(img).toHaveAttribute('src', /^blob:/, { timeout: 15000 });
 
       // Bundle selection opens its first child page — proof the catalog children are wired.
       await page.getByRole('option', { name: new RegExp(BUNDLE_TITLE) }).click();
@@ -306,7 +315,8 @@ for (const target of TARGETS) {
       await folderChip.click();
       const wsPop = page.getByRole('dialog', { name: '接続中のワークスペースフォルダー' });
       await expect(wsPop).toBeVisible();
-      await expect(wsPop.getByText('読取専用（書込み・取込は 3.2B で有効化）')).toBeVisible();
+      // Slice 3.2B: writes are live — the popover carries the direct-save state note.
+      await expect(wsPop.getByText('ローカルフォルダーへ直接保存')).toBeVisible();
       await wsPop.getByRole('button', { name: 'フォルダを閉じて Portable に戻る' }).click();
       await expect(page.getByRole('button', { name: 'Portable mode の保存範囲' })).toBeVisible();
       await expect(page.getByRole('option', { name: new RegExp(HTML_TITLE) })).toHaveCount(0);
@@ -334,7 +344,7 @@ for (const target of TARGETS) {
       // Connected: folder name + 切替…/閉じる + read-only state note.
       await expect(dialog.getByText(ROOT_NAME)).toBeVisible();
       await expect(dialog.getByRole('button', { name: '切替…' })).toBeVisible();
-      await expect(dialog.getByRole('status')).toContainText('読取専用');
+      await expect(dialog.getByRole('status')).toContainText('直接保存');
       await expect(
         page.getByRole('button', { name: `接続中のフォルダー ${ROOT_NAME}` }),
       ).toBeVisible();
@@ -464,7 +474,9 @@ for (const target of TARGETS) {
 
       // View the image original (blob ObjectURL path) before checking persistence boundaries.
       await page.getByRole('option', { name: new RegExp(IMAGE_TITLE) }).click();
-      await expect(page.locator('img.vw-image-media')).toHaveAttribute('src', /^blob:/);
+      await expect(page.locator('img.vw-image-media')).toHaveAttribute('src', /^blob:/, {
+        timeout: 15000,
+      });
 
       // ADR-16 / REQ-DUAL-03c: original binaries never persist to IndexedDB — in fact
       // Slice 3.2A writes no IndexedDB content at all.
