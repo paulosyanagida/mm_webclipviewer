@@ -11,13 +11,30 @@
  * of silently dropping user intent. Original binaries are served as temporary ObjectURLs
  * only — never persisted to IndexedDB — and revoked on item switch / `dispose()`.
  */
-import { isWebCanonicalUrl, normalizeCanonicalUrl } from '../../core/ingest/ingestLogic';
-import { parseQuotationMarkdown, stripNoteDiskHeader } from '../../core/markdown/companion';
-import { hashTextDeterministic } from '../../core/patch/patchMerge';
+import {
+  buildConflictBackupFileName,
+  buildExcerpt,
+  extractHostFromUrl,
+  formatSizeLabel,
+  isWebCanonicalUrl,
+  normalizeCanonicalUrl,
+  nowIsoSeconds,
+  originalFileName,
+  sanitizeSlug,
+  sanitizeSvgContent,
+} from '../../core/ingest/ingestLogic';
+import {
+  formatNoteForDisk,
+  parseQuotationMarkdown,
+  serializeQuotationMarkdown,
+  stripNoteDiskHeader,
+} from '../../core/markdown/companion';
+import { hashTextDeterministic, mergeWebclipPatchInMemory } from '../../core/patch/patchMerge';
 import type { BackendPort } from '../../core/ports/backend';
 import {
   activeItemsOf,
   computeNavCounts,
+  flattenCollectionNodes,
   type InMemoryQueryModel,
   listQueryCacheKey,
   matchQueryEntries,
@@ -33,6 +50,8 @@ import {
   type BundleChild,
   type ClipItem,
   type CollectionNode,
+  type ConflictResolution,
+  type ConflictResolutionResult,
   DEFAULT_LIST_PAGE_SIZE,
   type ExternalNoteChange,
   type IndexRebuildStatus,
@@ -43,28 +62,84 @@ import {
   type ListQuery,
   type Marker,
   type NavCounts,
+  normalizeMarkerColor,
   type PatchApplyReport,
   type RuntimeCapabilities,
   type WebclipPatch,
 } from '../../core/types/clip';
 import { loadStoredSettings, persistStoredSettings } from '../memory/memoryBackend';
-import { parseCatalogJsonl, wireToBundleChildren, wireToClipItem } from './catalogRead';
+import {
+  type CatalogRecordWire,
+  parseCatalogJsonl,
+  wireToBundleChildren,
+  wireToClipItem,
+} from './catalogRead';
+import { serializeCatalogJsonl } from './catalogWrite';
 import {
   readBinaryFile,
   readTextFile,
+  removeWorkspaceEntry,
   resolveCoverImageRelPath,
   splitSafeRelativePath,
+  writeBinaryFile,
+  writeTextFile,
 } from './fsPath';
 import type { FsDirectoryHandleLite } from './fsTypes';
 import {
   DEFAULT_WORKSPACE_COLLECTIONS,
   parseWorkspaceState,
   resolveCollectionName,
+  serializeWorkspaceState,
   type WorkspaceItemStateWire,
 } from './workspaceState';
 
 const READ_ONLY_MESSAGE =
-  'Workspace mode は Slice 3.2A 時点では読取専用です（書込み・取込は 3.2B で有効化されます）';
+  'Workspace mode のこの操作は永続化できません（フォルダーが切断されました）';
+
+/**
+ * TD-13 optimistic concurrency: an external writer (Desktop, another Viewer, a text
+ * editor) changed `catalog.jsonl` / `workspace-state.json` since our last known
+ * fingerprint. Never overwrite external edits implicitly — the user must reconnect.
+ */
+export class WorkspaceWriteConflictError extends Error {
+  readonly fileName: 'catalog.jsonl' | 'workspace-state.json';
+  constructor(fileName: 'catalog.jsonl' | 'workspace-state.json') {
+    super(
+      `${fileName} が外部（Desktop 等）で変更されています。競合を避けるため上書きせず中断しました — フォルダーを再接続してください`,
+    );
+    this.name = 'WorkspaceWriteConflictError';
+    this.fileName = fileName;
+  }
+}
+
+/** Byte-length + raw FNV-1a fingerprint of file content; `<absent>` sentinel for missing files. */
+interface FileFingerprint {
+  readonly bytes: number;
+  readonly hash: string;
+}
+
+const ABSENT_FINGERPRINT: FileFingerprint = { bytes: -1, hash: '<absent>' };
+
+/**
+ * Raw FNV-1a over UTF-8 bytes — deliberately NOT `hashTextDeterministic` (which trims
+ * input): trailing-newline-only external edits must still trip conflict detection.
+ */
+function fnv1aRawHex(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let hash = 0xcbf29ce484222325n;
+  const prime = 0x00000100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (const byte of bytes) {
+    hash ^= BigInt(byte);
+    hash = (hash * prime) & mask;
+  }
+  return hash.toString(16).padStart(16, '0');
+}
+
+function fingerprintOf(text: string | null): FileFingerprint {
+  if (text === null) return ABSENT_FINGERPRINT;
+  return { bytes: new TextEncoder().encode(text).length, hash: fnv1aRawHex(text) };
+}
 
 /** Binary originals probed per format, in likelihood order (fail-closed: misses are cheap). */
 const IMAGE_ORIGINAL_CANDIDATES = [
@@ -77,6 +152,21 @@ const IMAGE_ORIGINAL_CANDIDATES = [
   'original.svg',
 ] as const;
 
+/** Directory-exists probe that never throws (id allocation collision check). */
+async function resolveDirectoryExists(root: FsDirectoryHandleLite, rel: string): Promise<boolean> {
+  const segments = splitSafeRelativePath(rel);
+  if (!segments) return false;
+  let current: FsDirectoryHandleLite = root;
+  try {
+    for (const seg of segments) {
+      current = await current.getDirectoryHandle(seg);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function readOnlyError(): Error {
   return new Error(READ_ONLY_MESSAGE);
 }
@@ -87,6 +177,13 @@ interface ItemContentCache {
   note?: string;
   markers?: readonly Marker[];
   originalHtml?: string | null;
+  /**
+   * Exact on-disk companion bytes this backend last read or wrote — the expected
+   * projection for ADR-09 divergence detection. `undefined` = never observed,
+   * `null` = known absent.
+   */
+  noteDiskProjection?: string | null;
+  quotationDiskProjection?: string | null;
 }
 
 export class FsWorkspaceBackend implements BackendPort {
@@ -94,7 +191,7 @@ export class FsWorkspaceBackend implements BackendPort {
   private readonly root: FsDirectoryHandleLite;
   private items: ClipItem[];
   private readonly itemsById: Map<string, ClipItem>;
-  private readonly collections: readonly CollectionNode[];
+  private collections: readonly CollectionNode[];
   private readonly links: Set<string>;
   private readonly bundleChildren: Map<string, readonly BundleChild[]>;
   private readonly contentCache = new Map<string, ItemContentCache>();
@@ -106,7 +203,20 @@ export class FsWorkspaceBackend implements BackendPort {
   private bodyIndexedCount = 0;
   private disposed = false;
   private settings: AppSettings;
-  private readonly indexPromise: Promise<void>;
+  private indexPromise: Promise<void>;
+  // ---- Slice 3.2B write state ----
+  /** Full wire records retained at connect — mutation never loses unmodified fields. */
+  private readonly wireRecords = new Map<string, CatalogRecordWire>();
+  /** `source\ttarget` → `created_at` preserved from the mirror (new links get now-ISO). */
+  private readonly linkCreatedAt = new Map<string, string>();
+  private catalogFingerprint: FileFingerprint;
+  private stateFingerprint: FileFingerprint;
+  /** Single mutation queue: persistent writes never interleave (TD-13 in-process). */
+  private mutationQueue: Promise<unknown> = Promise.resolve();
+  /** Session-memory-only staged original binaries — NEVER IndexedDB (ADR-05/REQ-DUAL-03c). */
+  private readonly stagedAssets = new Map<string, Blob>();
+  private stagedAssetSeq = 0;
+  private rebuildRunning = false;
 
   private constructor(
     root: FsDirectoryHandleLite,
@@ -114,6 +224,10 @@ export class FsWorkspaceBackend implements BackendPort {
     collections: readonly CollectionNode[],
     links: readonly (readonly [string, string])[],
     bundleChildren: Map<string, readonly BundleChild[]>,
+    wireRecords: Map<string, CatalogRecordWire>,
+    linkCreatedAt: Map<string, string>,
+    catalogFingerprint: FileFingerprint,
+    stateFingerprint: FileFingerprint,
   ) {
     this.root = root;
     this.folderName = root.name;
@@ -122,6 +236,10 @@ export class FsWorkspaceBackend implements BackendPort {
     this.collections = collections;
     this.links = new Set(links.map(([s, t]) => `${s}\t${t}`));
     this.bundleChildren = bundleChildren;
+    this.wireRecords = wireRecords;
+    this.linkCreatedAt = linkCreatedAt;
+    this.catalogFingerprint = catalogFingerprint;
+    this.stateFingerprint = stateFingerprint;
     this.settings = loadStoredSettings();
     this.indexPromise = this.buildContentIndex();
   }
@@ -151,6 +269,7 @@ export class FsWorkspaceBackend implements BackendPort {
     // disagree about which record an id carries (a hand-edited or concurrently appended
     // catalog can otherwise resurrect stale metadata depending on the read path).
     const itemsByIdOrdered = new Map<string, ClipItem>();
+    const wireRecords = new Map<string, CatalogRecordWire>();
     const bundleChildren = new Map<string, readonly BundleChild[]>();
     for (const rec of records) {
       const itemState = itemStates.get(rec.id);
@@ -161,13 +280,33 @@ export class FsWorkspaceBackend implements BackendPort {
           collection: resolveCollectionName(itemState, collectionNames),
         }),
       );
+      // Full wire fidelity: mutations rewrite these records, so the original ISO
+      // timestamps and untouched optional fields must survive every round-trip.
+      wireRecords.set(rec.id, rec);
       if (rec.format === 'bundle') {
         bundleChildren.set(rec.id, wireToBundleChildren(rec.id, rec.children));
       }
     }
     const items: ClipItem[] = [...itemsByIdOrdered.values()];
 
-    return new FsWorkspaceBackend(root, items, collections, itemLinks, bundleChildren);
+    const linkCreatedAt = new Map<string, string>();
+    if (state) {
+      for (const [pair, createdAt] of state.itemLinkCreatedAt.entries()) {
+        linkCreatedAt.set(pair, createdAt);
+      }
+    }
+
+    return new FsWorkspaceBackend(
+      root,
+      items,
+      collections,
+      itemLinks,
+      bundleChildren,
+      wireRecords,
+      linkCreatedAt,
+      fingerprintOf(catalogText),
+      fingerprintOf(stateText),
+    );
   }
 
   /** Revokes every outstanding ObjectURL and stops further indexing work. */
@@ -180,6 +319,7 @@ export class FsWorkspaceBackend implements BackendPort {
     this.queryCache.clear();
     this.searchFieldsCache.clear();
     this.contentCache.clear();
+    this.stagedAssets.clear();
   }
 
   /**
@@ -262,12 +402,26 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   private async readCompanion(item: ClipItem, kind: 'note' | 'quotation'): Promise<string | null> {
+    let sawAny = false;
+    let firstBytes: string | null = null;
     for (const rel of this.companionRelPaths(item, kind)) {
       if (!splitSafeRelativePath(rel)) continue;
       const text = await readTextFile(this.root, rel);
-      if (text !== null) return text;
+      if (text !== null) {
+        if (!sawAny) {
+          sawAny = true;
+          firstBytes = text;
+        }
+        break;
+      }
     }
-    return null;
+    // Record the exact bytes as the ADR-09 expected projection — a later write can then
+    // detect external edits precisely instead of guessing.
+    const cache = this.cacheFor(item.id);
+    const projection = sawAny ? firstBytes : null;
+    if (kind === 'note') cache.noteDiskProjection = projection;
+    else cache.quotationDiskProjection = projection;
+    return firstBytes;
   }
 
   private async readArticleBody(item: ClipItem): Promise<string | null> {
@@ -342,6 +496,257 @@ export class FsWorkspaceBackend implements BackendPort {
       }
     }
     return cache;
+  }
+
+  // -------------------------------------------------------------------------
+  // Slice 3.2B — write infrastructure: single mutation queue, TD-13 optimistic
+  // fingerprint concurrency, catalog/state persistence with rollback.
+  // -------------------------------------------------------------------------
+
+  private assertLive(): void {
+    if (this.disposed) throw readOnlyError();
+  }
+
+  /**
+   * Serializes every persistent mutation through one promise chain — concurrent saves,
+   * rapid-fire toggles, and overlapping imports can never interleave their multi-file
+   * write sequences (in-process half of the TD-13 protection).
+   */
+  private enqueueMutation<T>(op: () => Promise<T>): Promise<T> {
+    const result = this.mutationQueue.then(op);
+    this.mutationQueue = result.catch(() => undefined);
+    return result;
+  }
+
+  private rebuildItemsById(): void {
+    this.itemsById.clear();
+    for (const item of this.items) this.itemsById.set(item.id, item);
+  }
+
+  private replaceItem(next: ClipItem): void {
+    this.items = this.items.map((it) => (it.id === next.id ? next : it));
+    this.itemsById.set(next.id, next);
+    this.invalidateQueryCaches(next.id);
+  }
+
+  /**
+   * Re-reads a shared file and verifies it still matches the fingerprint we recorded at
+   * connect / after our own last write. A mismatch means an external writer touched the
+   * workspace — refuse to overwrite instead of silently clobbering their edits.
+   */
+  private async assertUnchanged(
+    fileName: 'catalog.jsonl' | 'workspace-state.json',
+    expected: FileFingerprint,
+  ): Promise<void> {
+    const current = fingerprintOf(await readTextFile(this.root, fileName));
+    if (current.bytes !== expected.bytes || current.hash !== expected.hash) {
+      throw new WorkspaceWriteConflictError(fileName);
+    }
+  }
+
+  /** Rewrites `catalog.jsonl` from the wire records, with pre-write conflict detection. */
+  private async persistCatalog(): Promise<void> {
+    await this.assertUnchanged('catalog.jsonl', this.catalogFingerprint);
+    const records = [...this.wireRecords.values()];
+    const text = serializeCatalogJsonl(records);
+    await writeTextFile(this.root, 'catalog.jsonl', text);
+    this.catalogFingerprint = fingerprintOf(text);
+  }
+
+  /** Rewrites `workspace-state.json` from the live in-memory projection. */
+  private async persistWorkspaceState(): Promise<void> {
+    await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
+    const items = new Map<
+      string,
+      {
+        readonly collection: string;
+        readonly tags: readonly string[];
+        readonly unread: boolean;
+        readonly fav: boolean;
+        readonly trashedAt?: string;
+      }
+    >();
+    for (const item of this.items) {
+      items.set(item.id, {
+        collection: item.collection,
+        tags: item.tags,
+        unread: item.unread,
+        fav: item.fav,
+        ...(item.trashedAt ? { trashedAt: item.trashedAt } : {}),
+      });
+    }
+    const text = serializeWorkspaceState({
+      collections: this.collections,
+      items,
+      itemLinks: this.linkCreatedAt,
+      updatedAt: nowIsoSeconds(),
+    });
+    await writeTextFile(this.root, 'workspace-state.json', text);
+    this.stateFingerprint = fingerprintOf(text);
+  }
+
+  /**
+   * State-only transaction: apply the memory mutation, persist `workspace-state.json`,
+   * and roll the memory back wholesale when the write fails — the user-facing state
+   * never diverges from what is actually on disk.
+   */
+  private async transactStateOnly<T>(mutate: () => T): Promise<T> {
+    const prevItems = this.items;
+    const prevCollections = this.collections;
+    const prevLinks = new Map(this.linkCreatedAt);
+    const prevLinkSet = new Set(this.links);
+    const result = mutate();
+    try {
+      await this.persistWorkspaceState();
+    } catch (err) {
+      this.items = prevItems;
+      this.collections = prevCollections;
+      this.linkCreatedAt.clear();
+      for (const [k, v] of prevLinks) this.linkCreatedAt.set(k, v);
+      this.links.clear();
+      for (const k of prevLinkSet) this.links.add(k);
+      this.rebuildItemsById();
+      this.invalidateQueryCaches();
+      throw err;
+    }
+    return result;
+  }
+
+  /** Catalog transaction: same rollback discipline for `catalog.jsonl` mutations. */
+  private async transactCatalog<T>(mutate: () => T): Promise<T> {
+    const prevItems = this.items;
+    const prevWire = new Map(this.wireRecords);
+    const prevChildren = new Map(this.bundleChildren);
+    const result = mutate();
+    try {
+      await this.persistCatalog();
+    } catch (err) {
+      this.items = prevItems;
+      this.wireRecords.clear();
+      for (const [k, v] of prevWire) this.wireRecords.set(k, v);
+      this.bundleChildren.clear();
+      for (const [k, v] of prevChildren) this.bundleChildren.set(k, v);
+      this.rebuildItemsById();
+      this.invalidateQueryCaches();
+      throw err;
+    }
+    return result;
+  }
+
+  /** Preflight both shared files before a multi-file transaction (ingest/purge/patch). */
+  private async assertSharedFilesUnchanged(): Promise<void> {
+    await this.assertUnchanged('catalog.jsonl', this.catalogFingerprint);
+    await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
+  }
+
+  /** Canonical companion write location — first candidate of the read list (TD-12). */
+  private companionWriteRelPath(item: ClipItem, kind: 'note' | 'quotation'): string | null {
+    const rel = this.companionRelPaths(item, kind)[0];
+    return rel && splitSafeRelativePath(rel) ? rel : null;
+  }
+
+  /** Legacy pre-TD-12 quotation location eligible for safe retirement (link-only items). */
+  private legacyQuotationRelPath(item: ClipItem): string | null {
+    if (!item.linkOnly && item.path) return null;
+    const stem = item.fileStem ?? item.id;
+    const rel = `notes/${item.id}/${stem}_quotation.md`;
+    return splitSafeRelativePath(rel) ? rel : null;
+  }
+
+  /**
+   * Writes `<stem>_note.md` (`# <title>_note` disk format) or deletes it for an empty
+   * body, then mirrors the result into the content cache. File first, memory second —
+   * a failed write leaves both memory and disk untouched.
+   */
+  private async persistNoteFile(item: ClipItem, bodyMarkdown: string): Promise<void> {
+    const rel = this.companionWriteRelPath(item, 'note');
+    if (!rel) throw new Error('メモの書込み先を解決できません（不正なクリップパス）');
+    const trimmed = bodyMarkdown.trim();
+    if (trimmed) {
+      await writeTextFile(this.root, rel, formatNoteForDisk(item.title, trimmed));
+    } else {
+      await removeWorkspaceEntry(this.root, rel);
+    }
+    const cache = this.cacheFor(item.id);
+    cache.note = trimmed;
+    cache.noteDiskProjection = trimmed ? formatNoteForDisk(item.title, trimmed) : null;
+    this.invalidateQueryCaches(item.id);
+  }
+
+  /**
+   * Writes `<stem>_quotation.md` with ADR-09 byte preservation: when the on-disk content
+   * diverges from the projection this backend last read or wrote, the diverged bytes are
+   * first rescued to `<stem>_quotation.conflict-<ts>.md` — external edits are never
+   * silently overwritten. Zero markers delete the file (both canonical and legacy).
+   * After a successful canonical write the pre-TD-12 legacy file is retired (TD-12).
+   */
+  private async persistQuotationFile(item: ClipItem, markers: readonly Marker[]): Promise<void> {
+    const rel = this.companionWriteRelPath(item, 'quotation');
+    if (!rel) throw new Error('引用の書込み先を解決できません（不正なクリップパス）');
+    const cache = this.cacheFor(item.id);
+    const serialized = serializeQuotationMarkdown(item.title, markers);
+
+    const diskNow = await readTextFile(this.root, rel);
+    const expected = cache.quotationDiskProjection;
+    const diverged =
+      diskNow !== null && expected !== undefined && diskNow !== expected && diskNow !== serialized;
+    if (diverged && diskNow !== null) {
+      const stem = item.fileStem ?? item.id;
+      const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
+        '_note.conflict-',
+        '_quotation.conflict-',
+      );
+      const backupRel = rel.replace(/[^/]+$/, backupName);
+      if (splitSafeRelativePath(backupRel)) {
+        await writeTextFile(this.root, backupRel, diskNow);
+      }
+    }
+
+    if (markers.length > 0) {
+      await writeTextFile(this.root, rel, serialized);
+      cache.quotationDiskProjection = serialized;
+      // Canonical write succeeded — the pre-TD-12 compatibility file can retire safely.
+      const legacy = this.legacyQuotationRelPath(item);
+      if (legacy && legacy !== rel) {
+        const legacyContent = await readTextFile(this.root, legacy);
+        if (legacyContent !== null && legacyContent !== serialized) {
+          // Byte-divergent legacy content is user data too — preserve before retiring.
+          const stem = item.fileStem ?? item.id;
+          const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
+            '_note.conflict-',
+            '_quotation.conflict-',
+          );
+          const backupRel = legacy.replace(/[^/]+$/, backupName);
+          if (splitSafeRelativePath(backupRel)) {
+            await writeTextFile(this.root, backupRel, legacyContent);
+          }
+        }
+        if (legacyContent !== null) {
+          await removeWorkspaceEntry(this.root, legacy);
+        }
+      }
+    } else {
+      await removeWorkspaceEntry(this.root, rel);
+      cache.quotationDiskProjection = null;
+      const legacy = this.legacyQuotationRelPath(item);
+      if (legacy && legacy !== rel) {
+        const legacyContent = await readTextFile(this.root, legacy);
+        if (legacyContent !== null) {
+          const stem = item.fileStem ?? item.id;
+          const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
+            '_note.conflict-',
+            '_quotation.conflict-',
+          );
+          const backupRel = legacy.replace(/[^/]+$/, backupName);
+          if (splitSafeRelativePath(backupRel)) {
+            await writeTextFile(this.root, backupRel, legacyContent);
+          }
+          await removeWorkspaceEntry(this.root, legacy);
+        }
+      }
+    }
+    cache.markers = [...markers];
+    this.invalidateQueryCaches(item.id);
   }
 
   capabilities(): RuntimeCapabilities {
@@ -437,6 +842,10 @@ export class FsWorkspaceBackend implements BackendPort {
         this.objectUrls.delete(otherId);
       }
     }
+    // Synchronous generation capture (Slice 3.2A review finish): the sequence must be
+    // taken BEFORE any await — a rapid A→B switch is then superseded even while the
+    // content load is still in flight, not just after it settles.
+    const selectionSeq = ++this.activeImageRequestSeq;
     const cache = await this.ensureItemContent(id);
     const body = cache?.body ?? item.body;
     let result: ClipItem = body && body !== item.body ? { ...item, body } : { ...item };
@@ -444,22 +853,18 @@ export class FsWorkspaceBackend implements BackendPort {
     // Image originals: vend a temporary ObjectURL for direct display (ADR-16 — the binary
     // itself never enters IndexedDB; URLs are revoked on item switch and dispose()).
     if (item.format === 'image') {
-      const url = await this.imageObjectUrl(item);
+      const url = await this.imageObjectUrl(item, selectionSeq);
       if (url) result = { ...result, coverUrl: url };
-    } else {
-      // Selecting a non-image item also supersedes any in-flight image read: without this
-      // bump a stale completion could register a blob for an item nobody is viewing.
-      this.activeImageRequestSeq += 1;
     }
     return result;
   }
 
   /** Locates the original binary for an image item and returns a tracked ObjectURL. */
-  private async imageObjectUrl(item: ClipItem): Promise<string | null> {
+  private async imageObjectUrl(item: ClipItem, seq: number): Promise<string | null> {
     if (!item.path || !splitSafeRelativePath(item.path)) return null;
-    // Generation guard (race fix): every new request invalidates in-flight older reads.
-    // A stale completion must neither revoke the live item's URL nor register its own.
-    const seq = ++this.activeImageRequestSeq;
+    // Generation guard (race fix): `seq` was captured synchronously by the caller before
+    // its first await — a stale completion must neither revoke the live item's URL nor
+    // register its own.
     const cached = this.objectUrls.get(item.id);
     if (cached) return cached;
 
@@ -630,107 +1035,913 @@ export class FsWorkspaceBackend implements BackendPort {
 
   // ---- Slice 3.2A read-only boundary: every persistent mutation fails explicitly. ----
 
-  async createCollection(_name: string, _parentId?: string | null): Promise<never> {
-    throw readOnlyError();
+  async createCollection(name: string, parentId?: string | null): Promise<CollectionNode> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const cleaned = name.trim();
+      if (!cleaned) throw new Error('コレクション名が空です');
+      const id = `col-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const node: CollectionNode = { id, name: cleaned, children: [] };
+      return this.transactStateOnly(() => {
+        const attach = (list: readonly CollectionNode[]): CollectionNode[] =>
+          list.map((col) =>
+            col.id === parentId
+              ? { ...col, children: [...col.children, node] }
+              : { ...col, children: attach(col.children) },
+          );
+        this.collections = parentId ? attach(this.collections) : [...this.collections, node];
+        return node;
+      });
+    });
   }
 
-  async addItemLink(_sourceId: string, _targetId: string): Promise<never> {
-    throw readOnlyError();
+  async addItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      if (sourceId && targetId && sourceId !== targetId) {
+        await this.transactStateOnly(() => {
+          const key = `${sourceId}\t${targetId}`;
+          if (!this.links.has(key)) {
+            this.links.add(key);
+            this.linkCreatedAt.set(key, nowIsoSeconds());
+          }
+        });
+      }
+      return this.getItemLinks(sourceId);
+    });
   }
 
-  async removeItemLink(_sourceId: string, _targetId: string): Promise<never> {
-    throw readOnlyError();
+  async removeItemLink(sourceId: string, targetId: string): Promise<ItemLinksData> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.transactStateOnly(() => {
+        const key = `${sourceId}\t${targetId}`;
+        this.links.delete(key);
+        this.linkCreatedAt.delete(key);
+      });
+      return this.getItemLinks(sourceId);
+    });
   }
 
-  async updateItemUrl(_itemId: string, _url: string): Promise<never> {
-    throw readOnlyError();
+  async updateItemUrl(itemId: string, url: string): Promise<ClipItem | null> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(itemId);
+      const wire = this.wireRecords.get(itemId);
+      if (!item || !wire) return null;
+      const trimmed = url.trim();
+      const nextHost = extractHostFromUrl(trimmed);
+      const next: ClipItem = {
+        ...item,
+        url: trimmed,
+        host: nextHost,
+        updated: nowIsoSeconds().slice(0, 10),
+      };
+      return this.transactCatalog(() => {
+        // Catalog-first ordering (Slice 2E): memory changes only travel with a committed
+        // catalog write; on failure the rollback restores both untouched.
+        this.wireRecords.set(itemId, {
+          ...wire,
+          url: trimmed,
+          host: nextHost,
+          updated_at: nowIsoSeconds(),
+        });
+        this.replaceItem(next);
+        return next;
+      });
+    });
   }
 
-  async ingestClip(_input: IngestClipInput): Promise<IngestClipResult> {
-    throw readOnlyError();
+  async ingestClip(input: IngestClipInput): Promise<IngestClipResult> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      // Preflight both shared files before touching anything — a conflict detected here
+      // means zero bytes were written and zero memory changed.
+      await this.assertSharedFilesUnchanged();
+
+      const canonicalUrl = normalizeCanonicalUrl(input.url);
+      const nowIso = nowIsoSeconds();
+      const today = nowIso.slice(0, 10);
+      const maxBytes = this.settings.maxImportSizeMb * 1024 * 1024;
+      const rawHtml =
+        input.originalHtml && input.fileName?.toLowerCase().endsWith('.svg')
+          ? sanitizeSvgContent(input.originalHtml)
+          : input.originalHtml;
+      const body = input.body ?? '';
+
+      // Resolve the original binary payload: inline bytes or a session-staged asset.
+      let assetBytes: Uint8Array | null = null;
+      if (input.originalFileBytes) {
+        assetBytes = input.originalFileBytes;
+      } else if (input.assetToken) {
+        const staged = this.stagedAssets.get(input.assetToken);
+        if (staged) assetBytes = new Uint8Array(await staged.arrayBuffer());
+      }
+
+      const sizeBytes =
+        input.sizeBytes ?? Math.max(body.length, rawHtml?.length ?? 0, assetBytes?.byteLength ?? 0);
+
+      let warning = input.failureReason;
+      const linkOnly = Boolean(input.linkOnly) || sizeBytes > maxBytes;
+      if (sizeBytes > maxBytes && !warning) {
+        warning = `ファイルサイズが上限（${this.settings.maxImportSizeMb} MB）を超えたためリンクのみ保存しました`;
+      }
+
+      // ---- rollback journal: created paths removed, overwritten bytes restored ----
+      const createdPaths: string[] = [];
+      const overwritten = new Map<string, string | Uint8Array>();
+      const rollback = async (): Promise<void> => {
+        for (const rel of [...createdPaths].reverse()) {
+          try {
+            await removeWorkspaceEntry(this.root, rel);
+          } catch {
+            // best-effort cleanup — the original error is the meaningful one.
+          }
+        }
+        for (const [rel, bytes] of overwritten) {
+          try {
+            if (typeof bytes === 'string') await writeTextFile(this.root, rel, bytes);
+            else await writeBinaryFile(this.root, rel, bytes);
+          } catch {
+            // best-effort restore.
+          }
+        }
+      };
+      const writeNew = async (
+        rel: string,
+        data: string | Uint8Array,
+        binary = false,
+      ): Promise<void> => {
+        const existing = binary
+          ? await readBinaryFile(this.root, rel)
+          : await readTextFile(this.root, rel);
+        if (existing !== null && !overwritten.has(rel)) {
+          overwritten.set(
+            rel,
+            binary ? new Uint8Array(await (existing as File).arrayBuffer()) : (existing as string),
+          );
+        }
+        if (binary) await writeBinaryFile(this.root, rel, data as Uint8Array);
+        else await writeTextFile(this.root, rel, data as string);
+        if (!overwritten.has(rel)) createdPaths.push(rel);
+      };
+
+      const policy = input.duplicatePolicy ?? 'detect';
+      if (canonicalUrl && isWebCanonicalUrl(canonicalUrl)) {
+        const existing = this.items.find(
+          (it) => !it.trashedAt && normalizeCanonicalUrl(it.url) === canonicalUrl,
+        );
+        if (existing && policy !== 'create_new') {
+          if (policy === 'detect') {
+            return {
+              status: 'duplicate_found',
+              item: existing,
+              canonicalUrl,
+              ...(warning ? { warning } : {}),
+            };
+          }
+          // ---- update path: merge into the existing clip ----
+          const wire = this.wireRecords.get(existing.id);
+          if (!wire) throw new Error('既存レコードの wire 情報が見つかりません');
+          try {
+            const hasPayload = Boolean(body || rawHtml || assetBytes);
+            const acceptsPayload = hasPayload && !linkOnly;
+            const targetPath =
+              acceptsPayload && !existing.path
+                ? `clips/${today.replace(/-/g, '/')}/${existing.id}-${sanitizeSlug(existing.title)}/`
+                : existing.path;
+            if (acceptsPayload && targetPath) {
+              if (body) await writeNew(`${targetPath}article.md`, body);
+              if (rawHtml) await writeNew(`${targetPath}original.html`, rawHtml);
+              if (assetBytes) {
+                await writeNew(
+                  `${targetPath}${originalFileName(input.format, input.fileName)}`,
+                  assetBytes,
+                  true,
+                );
+              }
+            }
+            const mergedTags = [...new Set([...existing.tags, ...(input.tags ?? [])])];
+            const assetPersisted = Boolean(assetBytes) && acceptsPayload;
+            const nextLinkOnly = acceptsPayload ? false : Boolean(existing.linkOnly);
+            const updatedWire: CatalogRecordWire = {
+              ...wire,
+              title: input.title.trim() || wire.title,
+              excerpt: input.excerpt?.trim() || (body ? buildExcerpt(body) : wire.excerpt),
+              size_bytes: sizeBytes > 0 ? sizeBytes : wire.size_bytes,
+              updated_at: nowIso,
+              path: acceptsPayload && !wire.path ? targetPath : wire.path,
+              link_only: nextLinkOnly,
+              ...(input.format === 'image' && assetPersisted
+                ? { cover_path: originalFileName(input.format, input.fileName) }
+                : {}),
+            };
+            const updated: ClipItem = {
+              ...existing,
+              title: updatedWire.title,
+              tags: mergedTags,
+              updated: today,
+              path: updatedWire.path,
+              excerpt: updatedWire.excerpt,
+              size: sizeBytes > 0 ? formatSizeLabel(sizeBytes) : existing.size,
+              linkOnly: nextLinkOnly,
+              ...(input.format === 'image' && assetPersisted
+                ? { coverPath: originalFileName(input.format, input.fileName) }
+                : {}),
+            };
+            this.wireRecords.set(existing.id, updatedWire);
+            try {
+              await this.persistCatalog();
+              if (mergedTags.length > 0 || acceptsPayload) {
+                this.items = this.items.map((it) => (it.id === existing.id ? updated : it));
+                this.rebuildItemsById();
+                await this.persistWorkspaceState();
+              }
+            } catch (err) {
+              // Catalog rollback: restore the pre-update record so disk and memory
+              // never diverge — then restore/remove payload files best-effort.
+              this.wireRecords.set(existing.id, wire);
+              try {
+                await this.persistCatalog();
+              } catch {
+                // best-effort — the original error is surfaced regardless.
+              }
+              await rollback();
+              this.rebuildItemsById();
+              this.invalidateQueryCaches();
+              throw err;
+            }
+            this.items = this.items.map((it) => (it.id === existing.id ? updated : it));
+            this.rebuildItemsById();
+            const cache = this.contentCache.get(existing.id);
+            if (cache) {
+              delete cache.body;
+              delete cache.originalHtml;
+            }
+            this.invalidateQueryCaches(existing.id);
+            if (input.assetToken) this.stagedAssets.delete(input.assetToken);
+            return {
+              status: 'updated',
+              item: updated,
+              canonicalUrl,
+              ...(warning ? { warning } : {}),
+            };
+          } catch (err) {
+            if (err instanceof WorkspaceWriteConflictError) throw err;
+            await rollback();
+            throw err;
+          }
+        }
+      }
+
+      // ---- create path: collision-free id + Desktop-identical directory layout ----
+      const slug = sanitizeSlug(input.title.trim() || 'clip');
+      const ymd = today.split('-');
+      const yyyy = ymd[0] ?? '2026';
+      const mm = ymd[1] ?? '01';
+      const dd = ymd[2] ?? '01';
+      const hhmm = nowIso.slice(11, 16).replace(':', '');
+      const baseEntropy = hashTextDeterministic(`${nowIso}|${input.url}|${input.title}`);
+      let attempt = 0;
+      let id = '';
+      for (;;) {
+        const entropy =
+          attempt === 0 ? baseEntropy : hashTextDeterministic(`${baseEntropy}|${attempt}`);
+        const candidate = `wc-${yyyy}${mm}${dd}-${hhmm}-${entropy.slice(0, 4)}`;
+        const dirRel = `clips/${yyyy}/${mm}/${dd}/${candidate}-${slug}`;
+        const dirTaken =
+          (await readTextFile(this.root, `${dirRel}/article.md`)) !== null ||
+          (await readBinaryFile(this.root, `${dirRel}/original.html`)) !== null ||
+          (await resolveDirectoryExists(this.root, dirRel));
+        if (!dirTaken && !this.itemsById.has(candidate) && !this.wireRecords.has(candidate)) {
+          id = candidate;
+          break;
+        }
+        attempt += 1;
+      }
+
+      const relPath = linkOnly ? '' : `clips/${yyyy}/${mm}/${dd}/${id}-${slug}/`;
+      const title =
+        input.title.trim() || input.fileName?.trim() || input.url.trim() || '無題のクリップ';
+      const host = extractHostFromUrl(input.url);
+      const excerpt =
+        input.excerpt?.trim() ||
+        (warning ? `リンクのみ保存（${warning}）` : buildExcerpt(body || rawHtml || title));
+
+      let assetPersisted = false;
+      try {
+        if (relPath) {
+          if (body) await writeNew(`${relPath}article.md`, body);
+          const assetCoversHtml =
+            assetBytes !== null &&
+            originalFileName(input.format, input.fileName) === 'original.html';
+          if (rawHtml && !assetCoversHtml) {
+            await writeNew(`${relPath}original.html`, rawHtml);
+          }
+          if (assetBytes) {
+            await writeNew(
+              `${relPath}${originalFileName(input.format, input.fileName)}`,
+              assetBytes,
+              true,
+            );
+            assetPersisted = true;
+          }
+        }
+
+        const wire: CatalogRecordWire = {
+          schema: 1,
+          id,
+          title,
+          url: input.url.trim(),
+          host,
+          format: input.format,
+          path: relPath,
+          file_stem: slug,
+          saved_at: nowIso,
+          updated_at: nowIso,
+          size_bytes: sizeBytes,
+          excerpt,
+          link_only: linkOnly,
+          ...(input.format === 'image' && assetPersisted
+            ? { cover_path: originalFileName(input.format, input.fileName) }
+            : {}),
+        };
+
+        const item: ClipItem = {
+          id,
+          title,
+          host,
+          url: input.url.trim(),
+          format: input.format,
+          saved: today,
+          updated: today,
+          collection: input.collection?.trim() || '未分類',
+          tags: [...new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean))],
+          unread: true,
+          fav: false,
+          path: relPath,
+          fileStem: slug,
+          excerpt,
+          size: formatSizeLabel(sizeBytes),
+          body: linkOnly ? excerpt : body || excerpt,
+          ...(linkOnly ? { linkOnly: true } : {}),
+          ...(input.format === 'image' && assetPersisted
+            ? { coverPath: originalFileName(input.format, input.fileName) }
+            : {}),
+        };
+
+        // Commit sequence: catalog first, then the state mirror, then memory. Any failure
+        // before the memory commit rolls the whole ingest back best-effort.
+        this.wireRecords.set(id, wire);
+        try {
+          await this.persistCatalog();
+          this.items = [...this.items, item];
+          this.rebuildItemsById();
+          await this.persistWorkspaceState();
+        } catch (err) {
+          this.wireRecords.delete(id);
+          this.items = this.items.filter((it) => it.id !== id);
+          try {
+            await this.persistCatalog();
+          } catch {
+            // best-effort catalog rollback.
+          }
+          await rollback();
+          this.rebuildItemsById();
+          this.invalidateQueryCaches();
+          throw err;
+        }
+
+        this.invalidateQueryCaches(id);
+        if (input.assetToken) this.stagedAssets.delete(input.assetToken);
+        return {
+          status: 'created',
+          item,
+          canonicalUrl,
+          ...(warning ? { warning } : {}),
+        };
+      } catch (err) {
+        if (err instanceof WorkspaceWriteConflictError) throw err;
+        await rollback();
+        throw err;
+      }
+    });
   }
 
-  async stageClipAsset(_data: Blob): Promise<never> {
-    throw readOnlyError();
+  async stageClipAsset(data: Blob): Promise<string | null> {
+    // Session-memory-only staging (ADR-05 / REQ-DUAL-03c): the bytes never touch
+    // IndexedDB — they live exactly until ingest commit, discard, or dispose().
+    this.stagedAssetSeq += 1;
+    const token = `fs-stage-${Date.now().toString(36)}-${this.stagedAssetSeq}`;
+    this.stagedAssets.set(token, data);
+    return token;
   }
 
-  async discardClipAsset(_token: string): Promise<never> {
-    throw readOnlyError();
+  async discardClipAsset(token: string): Promise<void> {
+    this.stagedAssets.delete(token);
   }
 
-  async reorderBundleChildren(_bundleId: string, _orderedIds: readonly string[]): Promise<never> {
-    throw readOnlyError();
+  async reorderBundleChildren(
+    bundleId: string,
+    childIds: readonly string[],
+  ): Promise<readonly BundleChild[]> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const existing = this.bundleChildren.get(bundleId);
+      const wire = this.wireRecords.get(bundleId);
+      if (!existing || !wire) return [];
+      const byId = new Map(existing.map((c) => [c.id, c]));
+      const reordered: BundleChild[] = [];
+      let order = 10;
+      for (const id of childIds) {
+        const child = byId.get(id);
+        if (child) {
+          reordered.push({ ...child, sortOrder: order });
+          byId.delete(id);
+          order += 10;
+        }
+      }
+      for (const leftover of byId.values()) {
+        reordered.push({ ...leftover, sortOrder: order });
+        order += 10;
+      }
+      return this.transactCatalog(() => {
+        // The wire child order IS the sort order on disk — rewrite the children array in
+        // the new order while preserving every per-child timestamp byte (Rust parity).
+        const wireChildren = [...(wire.children ?? [])];
+        const wireById = new Map(wireChildren.map((c) => [c.id, c]));
+        const nextWireChildren = [];
+        for (const child of reordered) {
+          const wc = wireById.get(child.id);
+          if (wc) nextWireChildren.push(wc);
+        }
+        this.wireRecords.set(bundleId, {
+          ...wire,
+          updated_at: nowIsoSeconds(),
+          children: nextWireChildren,
+        });
+        this.bundleChildren.set(bundleId, reordered);
+        return reordered;
+      });
+    });
   }
 
-  async createBundle(_itemIds: readonly string[], _title?: string): Promise<never> {
-    throw readOnlyError();
+  async createBundle(itemIds: readonly string[], title?: string): Promise<ClipItem | null> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const sources = itemIds
+        .map((id) => this.itemsById.get(id))
+        .filter((i): i is ClipItem => Boolean(i && i.format !== 'bundle' && !i.trashedAt));
+      if (sources.length < 2) return null;
+
+      const first = sources[0];
+      if (!first) return null;
+      const nowIso = nowIsoSeconds();
+      const stamp = nowIso.replace(/[-:TZ]/g, '');
+      const bundleId = `wc-bundle-${stamp.slice(0, 14)}`;
+      if (this.itemsById.has(bundleId)) return null;
+      const bundleTitle = title?.trim() || `${first.title} ほか ${sources.length - 1} 件`;
+      const mergedTags = [...new Set(sources.flatMap((s) => s.tags))];
+      const today = nowIso.slice(0, 10);
+
+      const children: BundleChild[] = sources.map((src, idx) => ({
+        id: `${bundleId}-p${idx + 1}`,
+        bundleId,
+        sortOrder: (idx + 1) * 10,
+        title: src.title,
+        url: src.url,
+        host: src.host,
+        // Rust parity: the child points at the source clip DIRECTORY — the original
+        // files stay in place when the source rows leave the catalog.
+        fileRelPath: src.path || `pages/p${idx + 1}.md`,
+        excerpt: src.excerpt,
+        headings: [],
+        saved: src.saved,
+        updated: src.updated,
+        sizeBytes: 0,
+        unread: src.unread,
+        fav: src.fav,
+        body: src.body,
+        ...(src.originalHtml ? { originalHtml: src.originalHtml } : {}),
+      }));
+
+      const bundleItem: ClipItem = {
+        id: bundleId,
+        title: bundleTitle,
+        host: first.host,
+        url: first.url,
+        format: 'bundle',
+        saved: today,
+        updated: today,
+        collection: first.collection,
+        tags: mergedTags,
+        unread: sources.some((s) => s.unread),
+        fav: sources.some((s) => s.fav),
+        path: '',
+        fileStem: bundleId,
+        excerpt: `${sources.length} つのページをまとめたバンドル`,
+        size: '—',
+        pages: sources.length,
+        body: sources.map((s) => s.body).join('\n\n'),
+      };
+
+      const removeSet = new Set(sources.map((s) => s.id));
+      const childWires = sources.map((src, idx) => {
+        const srcWire = this.wireRecords.get(src.id);
+        return {
+          id: `${bundleId}-p${idx + 1}`,
+          title: src.title,
+          url: src.url,
+          host: src.host,
+          file_rel_path: src.path || `pages/p${idx + 1}.md`,
+          saved_at: srcWire?.saved_at ?? `${src.saved}T00:00:00Z`,
+          updated_at: srcWire?.updated_at ?? `${src.updated}T00:00:00Z`,
+          size_bytes: 0,
+          excerpt: src.excerpt,
+          headings: [],
+        };
+      });
+
+      const bundleWire: CatalogRecordWire = {
+        schema: 1,
+        id: bundleId,
+        title: bundleTitle,
+        url: first.url,
+        host: first.host,
+        format: 'bundle',
+        path: '',
+        file_stem: bundleId,
+        saved_at: nowIso,
+        updated_at: nowIso,
+        size_bytes: 0,
+        excerpt: `${sources.length} つのページをまとめたバンドル`,
+        link_only: false,
+        pages: sources.length,
+        children: childWires,
+      };
+
+      return this.transactCatalog(() => {
+        for (const id of removeSet) {
+          this.wireRecords.delete(id);
+        }
+        this.wireRecords.set(bundleId, bundleWire);
+        this.items = [bundleItem, ...this.items.filter((i) => !removeSet.has(i.id))];
+        this.rebuildItemsById();
+        this.bundleChildren.set(bundleId, children);
+        this.invalidateQueryCaches();
+        return bundleItem;
+      });
+    });
   }
 
-  async toggleFav(_id: string): Promise<never> {
-    throw readOnlyError();
+  async toggleFav(id: string): Promise<ClipItem | null> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(id);
+      if (!item) return null;
+      const next: ClipItem = { ...item, fav: !item.fav };
+      return this.transactStateOnly(() => {
+        this.replaceItem(next);
+        return next;
+      });
+    });
   }
 
-  async toggleRead(_id: string): Promise<never> {
-    throw readOnlyError();
+  async toggleRead(id: string): Promise<ClipItem | null> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(id);
+      if (!item) return null;
+      const next: ClipItem = { ...item, unread: !item.unread };
+      return this.transactStateOnly(() => {
+        this.replaceItem(next);
+        return next;
+      });
+    });
   }
 
-  async setItemsRead(_ids: readonly string[], _unread: boolean): Promise<never> {
-    throw readOnlyError();
+  async setItemsRead(ids: readonly string[], unread: boolean): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.transactStateOnly(() => {
+        const target = new Set(ids);
+        this.items = this.items.map((it) => (target.has(it.id) ? { ...it, unread } : it));
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async addTagToItems(_ids: readonly string[], _tag: string): Promise<never> {
-    throw readOnlyError();
+  async addTagToItems(ids: readonly string[], tag: string): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const cleaned = tag.trim();
+      if (!cleaned) return;
+      await this.transactStateOnly(() => {
+        const target = new Set(ids);
+        this.items = this.items.map((it) => {
+          if (!target.has(it.id) || it.tags.includes(cleaned)) return it;
+          return { ...it, tags: [...it.tags, cleaned] };
+        });
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async removeTagFromItems(_ids: readonly string[], _tag: string): Promise<never> {
-    throw readOnlyError();
+  async removeTagFromItems(ids: readonly string[], tag: string): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const cleaned = tag.trim().toLowerCase();
+      if (!cleaned) return;
+      await this.transactStateOnly(() => {
+        const target = new Set(ids);
+        this.items = this.items.map((it) => {
+          if (!target.has(it.id)) return it;
+          return { ...it, tags: it.tags.filter((t) => t.toLowerCase() !== cleaned) };
+        });
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async moveItemsToCollection(
-    _ids: readonly string[],
-    _collectionNameOrId: string,
-  ): Promise<never> {
-    throw readOnlyError();
+  async moveItemsToCollection(ids: readonly string[], collectionNameOrId: string): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.transactStateOnly(() => {
+        const flat = flattenCollectionNodes(this.collections);
+        const col = flat.find((c) => c.id === collectionNameOrId || c.name === collectionNameOrId);
+        const nextName = col?.name ?? collectionNameOrId;
+        const target = new Set(ids);
+        this.items = this.items.map((it) =>
+          target.has(it.id) ? { ...it, collection: nextName } : it,
+        );
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async trashItems(_ids: readonly string[]): Promise<never> {
-    throw readOnlyError();
+  async trashItems(ids: readonly string[]): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.transactStateOnly(() => {
+        const ts = nowIsoSeconds();
+        const target = new Set(ids);
+        this.items = this.items.map((it) =>
+          target.has(it.id) ? { ...it, trashedAt: ts, trashedBy: 'local' } : it,
+        );
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async restoreItems(_ids: readonly string[]): Promise<never> {
-    throw readOnlyError();
+  async restoreItems(ids: readonly string[]): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.transactStateOnly(() => {
+        const target = new Set(ids);
+        this.items = this.items.map((it) => {
+          if (!target.has(it.id)) return it;
+          const { trashedAt: _t, trashedBy: _b, ...rest } = it;
+          return rest;
+        });
+        this.rebuildItemsById();
+        this.invalidateQueryCaches();
+      });
+    });
   }
 
-  async purgeItems(_ids: readonly string[]): Promise<never> {
-    throw readOnlyError();
+  async purgeItems(ids: readonly string[]): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.assertSharedFilesUnchanged();
+      const target = new Set(ids);
+      const purged = this.items.filter((it) => target.has(it.id));
+
+      // Catalog first, state second, memory last — the memory commit only happens for a
+      // fully persisted purge (Slice 2E ordering).
+      for (const id of target) this.wireRecords.delete(id);
+      await this.persistCatalog();
+      this.items = this.items.filter((it) => !target.has(it.id));
+      this.rebuildItemsById();
+      await this.persistWorkspaceState();
+
+      // Owned-directory deletion is strictly validated: only the item's own clip dir plus
+      // its link-only companion dirs — path validation is fail-closed, so a corrupt
+      // catalog path can never delete outside the workspace.
+      for (const item of purged) {
+        const rels = [`notes/${item.id}`, `quotes/${item.id}`];
+        if (item.path) rels.unshift(item.path.replace(/\/$/, ''));
+        for (const rel of rels) {
+          if (!splitSafeRelativePath(rel)) continue;
+          try {
+            await removeWorkspaceEntry(this.root, rel, { recursive: true });
+          } catch {
+            // Best-effort: the catalog row is already gone — leftover files are inert.
+          }
+        }
+        const url = this.objectUrls.get(item.id);
+        if (url) {
+          URL.revokeObjectURL(url);
+          this.objectUrls.delete(item.id);
+        }
+        this.contentCache.delete(item.id);
+        this.bundleChildren.delete(item.id);
+      }
+      this.invalidateQueryCaches();
+    });
   }
 
-  async saveNote(_itemId: string, _markdown: string): Promise<never> {
-    throw readOnlyError();
+  async saveNote(itemId: string, markdown: string): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(itemId);
+      if (!item) return;
+      await this.persistNoteFile(item, markdown);
+    });
   }
 
   async resolveNoteConflict(
-    _itemId: string,
-    _resolution: 'keep_external' | 'keep_viewer',
-    _viewerNote?: string,
-  ): Promise<never> {
-    throw readOnlyError();
+    itemId: string,
+    viewerNote: string,
+    resolution: ConflictResolution,
+  ): Promise<ConflictResolutionResult> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(itemId);
+      if (!item) throw new Error('対象アイテムが見つかりません');
+      const stem = item.fileStem ?? item.id;
+      // Read the CURRENT disk bytes — the conflict resolution must decide against what
+      // is actually there, not against a possibly stale cache (ADR-09).
+      const rel = this.companionWriteRelPath(item, 'note');
+      if (!rel) throw new Error('メモの書込み先を解決できません（不正なクリップパス）');
+      const diskRaw = await readTextFile(this.root, rel);
+      const externalNote = diskRaw !== null ? stripNoteDiskHeader(diskRaw) : '';
+      const cleanedViewer = viewerNote.trim();
+      const conflictFile = buildConflictBackupFileName(stem, nowIsoSeconds());
+
+      const winner = resolution === 'keep_external' ? externalNote : cleanedViewer;
+      const loser = resolution === 'keep_external' ? cleanedViewer : externalNote;
+
+      // The losing side is byte-preserved next to the note before anything is written.
+      const backupRel = rel.replace(/[^/]+$/, conflictFile);
+      if (loser && splitSafeRelativePath(backupRel)) {
+        await writeTextFile(this.root, backupRel, loser);
+      }
+
+      if (winner) {
+        await writeTextFile(this.root, rel, formatNoteForDisk(item.title, winner));
+      } else {
+        await removeWorkspaceEntry(this.root, rel);
+      }
+      const cache = this.cacheFor(item.id);
+      cache.note = winner;
+      cache.noteDiskProjection = winner ? formatNoteForDisk(item.title, winner) : null;
+      this.invalidateQueryCaches(item.id);
+
+      return {
+        activeNote: winner,
+        activeHash: hashTextDeterministic(winner),
+        conflictFile,
+      };
+    });
   }
 
-  async upsertMarker(_marker: Marker): Promise<never> {
-    throw readOnlyError();
+  async upsertMarker(marker: Marker): Promise<Marker> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(marker.itemId);
+      if (!item) throw new Error('対象アイテムが見つかりません');
+      await this.ensureItemContent(marker.itemId);
+      const cache = this.cacheFor(marker.itemId);
+      const current = [...(cache.markers ?? [])];
+      const normalized: Marker = { ...marker, color: normalizeMarkerColor(marker.color) };
+      const idx = current.findIndex((m) => m.id === normalized.id);
+      if (idx >= 0) current[idx] = normalized;
+      else current.push(normalized);
+      await this.persistQuotationFile(item, current);
+      return normalized;
+    });
   }
 
-  async deleteMarker(_itemId: string, _markerId: string): Promise<never> {
-    throw readOnlyError();
+  async deleteMarker(itemId: string, markerId: string): Promise<void> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(itemId);
+      if (!item) return;
+      await this.ensureItemContent(itemId);
+      const cache = this.cacheFor(itemId);
+      const next = (cache.markers ?? []).filter((m) => m.id !== markerId);
+      await this.persistQuotationFile(item, next);
+    });
   }
 
-  async replaceMarkers(_itemId: string, _markers: readonly Marker[]): Promise<never> {
-    throw readOnlyError();
+  async replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      const item = this.itemsById.get(itemId);
+      if (!item) return [];
+      await this.ensureItemContent(itemId);
+      const normalized = markers.map((m) => ({
+        ...m,
+        itemId,
+        color: normalizeMarkerColor(m.color),
+      }));
+      await this.persistQuotationFile(item, normalized);
+      return this.getMarkers(itemId);
+    });
   }
 
-  async applyPatch(_patch: WebclipPatch): Promise<PatchApplyReport> {
-    throw readOnlyError();
+  async applyPatch(patch: WebclipPatch): Promise<PatchApplyReport> {
+    return this.enqueueMutation(async () => {
+      this.assertLive();
+      await this.assertSharedFilesUnchanged();
+      // The merge runs against the full in-memory projection — lazy content must be
+      // materialized first so notes/markers compare against real current state.
+      await this.whenIndexed();
+      for (const change of patch.items) {
+        await this.ensureItemContent(change.itemId);
+      }
+
+      const markersByItem = new Map<string, readonly Marker[]>();
+      const notes = new Map<string, string>();
+      for (const item of this.items) {
+        const cache = this.contentCache.get(item.id);
+        if (cache?.markers) markersByItem.set(item.id, cache.markers);
+        if (cache?.note) notes.set(item.id, cache.note);
+      }
+
+      const merged = mergeWebclipPatchInMemory({
+        patch,
+        items: this.items,
+        markersByItem,
+        notes,
+      });
+
+      // Persist per-item companion changes first, then the state mirror wholesale.
+      const prevNotes = notes;
+      const itemIds = new Set(patch.items.map((c) => c.itemId));
+      for (const itemId of itemIds) {
+        const item = this.itemsById.get(itemId);
+        if (!item) continue;
+        const nextMarkers = merged.markersByItem.get(itemId) ?? [];
+        const prevMarkers = markersByItem.get(itemId) ?? [];
+        const markersChanged =
+          nextMarkers.length !== prevMarkers.length ||
+          JSON.stringify(nextMarkers) !== JSON.stringify(prevMarkers);
+        if (markersChanged) {
+          await this.persistQuotationFile(item, nextMarkers);
+        }
+        const nextNote = merged.notes.get(itemId) ?? '';
+        const prevNote = prevNotes.get(itemId) ?? '';
+        if (nextNote !== prevNote) {
+          await this.persistNoteFile(item, nextNote);
+        }
+      }
+
+      // ADR-09 conflict backups produced by the merge become real files next to the note.
+      // The map key is `<stem>_note.conflict-<ts>.md` — the owner is the item whose
+      // fileStem forms the prefix, never the item id.
+      for (const [fileName, content] of merged.conflictFiles.entries()) {
+        const stem = fileName.split('_note.conflict-')[0] ?? '';
+        const owner = this.items.find((it) => (it.fileStem || it.id) === stem);
+        const rel = owner
+          ? (this.companionWriteRelPath(owner, 'note') ?? '').replace(/[^/]+$/, fileName)
+          : '';
+        if (rel && splitSafeRelativePath(rel)) {
+          await writeTextFile(this.root, rel, content);
+        }
+      }
+
+      // Item-level state changes ride the state mirror — memory commits last, and any
+      // failure restores the pre-patch projections so memory never diverges from disk.
+      const priorItems = this.items;
+      const priorCache = new Map(this.contentCache);
+      this.items = [...merged.items];
+      this.rebuildItemsById();
+      for (const itemId of itemIds) {
+        const cache = this.contentCache.get(itemId);
+        if (cache) {
+          cache.note = merged.notes.get(itemId) ?? cache.note ?? '';
+          cache.markers = [...(merged.markersByItem.get(itemId) ?? cache.markers ?? [])];
+        }
+      }
+      try {
+        await this.persistWorkspaceState();
+      } catch (err) {
+        this.items = priorItems;
+        this.rebuildItemsById();
+        this.contentCache.clear();
+        for (const [id, cache] of priorCache) this.contentCache.set(id, cache);
+        this.invalidateQueryCaches();
+        throw err;
+      }
+      this.invalidateQueryCaches();
+      return merged.report;
+    });
   }
 
   async exportBackup(): Promise<BackupResult> {
@@ -777,15 +1988,34 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   async startIndexRebuild(): Promise<IndexRebuildStatus> {
-    throw readOnlyError();
+    // Workspace mode has no `index.db` — the "rebuild" is a full content re-scan of the
+    // in-memory index: companion Markdown and article bodies are re-read from disk so
+    // external edits become searchable. Idempotent while a pass is already running.
+    if (!this.rebuildRunning) {
+      this.rebuildRunning = true;
+      this.indexingComplete = false;
+      this.bodyIndexedCount = 0;
+      this.contentCache.clear();
+      this.invalidateQueryCaches();
+      this.indexPromise = this.buildContentIndex().finally(() => {
+        this.rebuildRunning = false;
+      });
+    }
+    return this.getIndexRebuildStatus();
   }
 
-  async openInExternalEditor(_itemId: string, _kind: 'note' | 'quotation'): Promise<never> {
-    throw readOnlyError();
+  async openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string> {
+    // No external editor can be launched from a browser sandbox — return the honest
+    // workspace-relative path so the UI can display it, matching MemoryBackend semantics.
+    const item = this.itemsById.get(itemId);
+    const stem = item?.fileStem ?? itemId;
+    return `${stem}_${kind}.md`;
   }
 
-  async revealInFileManager(_itemId: string): Promise<never> {
-    throw readOnlyError();
+  async revealInFileManager(itemId: string): Promise<string> {
+    // Browsers cannot shell out to a file manager — the honest answer is the path itself.
+    const item = this.itemsById.get(itemId);
+    return item?.path ?? '';
   }
 
   /** Test/diagnostic hook: resolves when background content indexing has completed. */

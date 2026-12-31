@@ -173,7 +173,7 @@ function TitleBarImpl({
               aria-label="接続中のワークスペースフォルダー"
               style={popShift !== 0 ? { transform: `translateX(${popShift}px)` } : undefined}
             >
-              <p>読取専用（書込み・取込は 3.2B で有効化）</p>
+              <p>ローカルフォルダーへ直接保存</p>
               <div className="vw-portable-pop-actions">
                 {onOpenLocalFolder && (
                   <button

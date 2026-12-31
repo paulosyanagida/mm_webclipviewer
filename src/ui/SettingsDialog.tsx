@@ -770,7 +770,7 @@ export function SettingsDialog({
                       </div>
                       {workspaceFolderName !== null && (
                         <p className="vw-settings-workspace-state" role="status">
-                          読取専用（書込み・取込は 3.2B で有効化）
+                          ローカルフォルダーへ直接保存
                         </p>
                       )}
                     </div>
