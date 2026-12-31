@@ -892,3 +892,127 @@ fn companion_note_content_replacement_reindexes_fts() {
         );
     }
 }
+
+/// Slice 3.2C final review fix 1: the mirror write path must never clobber a mirror that was
+/// externally rewritten mid-session, nor the corrupt bytes a fail-soft open preserved.
+/// Without a pre-write fingerprint check, any Desktop mutation (or the Drop flush) would
+/// destroy Workspace-mode state — or the evidence of corruption — with stale `state.db` data.
+#[test]
+fn mirror_write_never_clobbers_external_or_corrupt_mirror() {
+    // ---- Part A: externally rewritten mirror survives mutation + drop ----
+    let dir = tempdir().expect("tempdir");
+    let id;
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        id = ingest_html(
+            &mut ws,
+            "https://example.test/extmirror",
+            "外部ミラー記事",
+            "外部ミラー本文。",
+            T1,
+        );
+    }
+    let external_bytes: &[u8] =
+        b"{\"schema\":1,\"updated_at\":\"2099-01-01T00:00:00.000Z\",\"collections\":[],\"items\":{},\"item_links\":[]}\n";
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        // Workspace mode rewrites the mirror WHILE Desktop holds the folder open.
+        fs::write(dir.path().join("workspace-state.json"), external_bytes)
+            .expect("external rewrite");
+        let _ = ws.toggle_fav(&id);
+        drop(ws);
+        let after = fs::read(dir.path().join("workspace-state.json")).expect("read back");
+        assert_eq!(
+            after, external_bytes,
+            "externally rewritten mirror bytes must survive Desktop mutation + drop"
+        );
+    }
+
+    // ---- Part B: fail-soft-preserved corrupt mirror survives mutation + drop ----
+    let dir2 = tempdir().expect("tempdir");
+    let id2;
+    {
+        let mut ws = LibraryWorkspace::open(dir2.path()).expect("open");
+        id2 = ingest_html(
+            &mut ws,
+            "https://example.test/corruptmirror",
+            "破損ミラー記事",
+            "破損ミラー本文。",
+            T1,
+        );
+    }
+    let corrupt_bytes: &[u8] = b"{ this is not valid json at all \x00\x01";
+    {
+        let ws = LibraryWorkspace::open(dir2.path()).expect("reopen clean");
+        fs::write(dir2.path().join("workspace-state.json"), corrupt_bytes).expect("corrupt write");
+        // Reopen: fail-soft preserves the corrupt bytes and leaves the sync state unsynced.
+        drop(ws);
+        let mut ws2 = LibraryWorkspace::open(dir2.path()).expect("fail-soft open");
+        let _ = ws2.toggle_fav(&id2);
+        drop(ws2);
+        let after = fs::read(dir2.path().join("workspace-state.json")).expect("read back");
+        assert_eq!(
+            after, corrupt_bytes,
+            "corrupt mirror bytes must survive fail-soft open + mutation + drop"
+        );
+    }
+}
+
+/// Slice 3.2C final review fix 2a: a present-but-unreadable `_quotation.md` (invalid UTF-8
+/// here — symlink/permission variants share the same guard) must NEVER be treated as absent.
+/// Before the fix the scan conflated read failure with nonexistence and `replace_markers(&[])`
+/// wiped every marker out of `state.db` — silent annotation loss on the next open.
+#[test]
+fn unreadable_quotation_preserves_existing_markers() {
+    let dir = tempdir().expect("tempdir");
+    let id;
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        id = ingest_html(
+            &mut ws,
+            "https://example.test/unreadable-quote",
+            "引用保護記事",
+            "引用保護本文。",
+            T1,
+        );
+        ws.upsert_marker(&marker(
+            &id,
+            "m-keep-1",
+            MarkerColor::Yellow,
+            10.0,
+            "消えてはいけない引用",
+            Some("消えてはいけない引用内メモ"),
+        ))
+        .expect("marker");
+    }
+
+    let (path_rel, stem) = {
+        let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let item = ws.get_item(&id).expect("get").expect("exists");
+        (
+            item.path.clone(),
+            item.file_stem.clone().unwrap_or_else(|| id.clone()),
+        )
+    };
+
+    // Corrupt the quotation file with invalid UTF-8, then bump the mirror so the rescan runs.
+    fs::write(
+        dir.path().join(format!("{path_rel}{stem}_quotation.md")),
+        [0xffu8, 0xfe, 0xfd, 0x00, 0x01],
+    )
+    .expect("corrupt quotation");
+    let mut mirror = read_mirror(dir.path());
+    mirror["updated_at"] = serde_json::Value::String("2026-12-15T10:00:00.000Z".into());
+    write_mirror(dir.path(), &mirror);
+
+    {
+        let ws = LibraryWorkspace::open(dir.path()).expect("sync open");
+        let markers = ws.get_markers(&id).expect("markers");
+        assert_eq!(
+            markers.len(),
+            1,
+            "existing markers must survive an unreadable quotation file"
+        );
+        assert_eq!(markers[0].quote, "消えてはいけない引用");
+    }
+}

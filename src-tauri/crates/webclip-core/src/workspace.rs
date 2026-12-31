@@ -8,8 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{
-    hash_catalog_jsonl, read_catalog_jsonl, read_catalog_jsonl_with_fingerprint,
-    write_catalog_jsonl_atomic,
+    CatalogFileFingerprint, hash_catalog_jsonl, read_catalog_jsonl,
+    read_catalog_jsonl_with_fingerprint, sha256_hex, write_catalog_jsonl_atomic,
 };
 use crate::companion::{
     format_note_for_disk, parse_quotation_markdown, serialize_quotation_markdown,
@@ -675,6 +675,35 @@ impl LibraryWorkspace {
         }
         let path = self.root.join(WORKSPACE_STATE_FILE_NAME);
         self.ensure_no_symlinked_workspace_path(&path)?;
+        // Pre-write conflict check: never clobber a mirror that is not byte-identical to what
+        // this session last synchronized. Two destructive cases share one guard —
+        //   (a) Workspace mode rewrote the mirror while Desktop held the folder open: writing
+        //       now would destroy the external state with stale `state.db` content.
+        //   (b) A corrupt mirror was fail-soft preserved at open (no stored fingerprint):
+        //       writing now would erase the evidence bytes the user may still recover.
+        // Only a genuinely absent file is safe to (re)create. `Drop` flushes through the same
+        // path, so shutdown can never trample external or corrupt bytes either.
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let disk_fp = fs::read(&path).ok().map(|bytes| CatalogFileFingerprint {
+                    bytes: bytes.len() as u64,
+                    sha256: sha256_hex(&bytes),
+                });
+                let stored = self.state.get_workspace_state_sync_state()?;
+                let in_sync = match (&stored, &disk_fp) {
+                    (Some(s), Some(d)) => s.sha256 == d.sha256 && s.bytes == d.bytes,
+                    _ => false,
+                };
+                if !in_sync {
+                    return Err(CoreError::InvalidInput(
+                        "workspace-state.json changed externally (or is unsynchronized/corrupt) — refusing to overwrite it with stale state; reopen the workspace to resynchronize"
+                            .into(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(CoreError::Io(e)),
+        }
         let mirror = self
             .state
             .dump_workspace_state_mirror(&current_iso_timestamp())?;
@@ -724,23 +753,57 @@ impl LibraryWorkspace {
             } else {
                 format!("{}{quote_file}", path)
             };
+            // The pre-TD-12 `notes/<id>/` fallback belongs to link-only items ONLY — a
+            // normal/promoted clip never touches `notes/<id>/` again (PR #14 contract).
             let legacy_rel = format!("notes/{id}/{quote_file}");
+            let candidates: Vec<&String> = if is_link_only {
+                vec![&canonical_rel, &legacy_rel]
+            } else {
+                vec![&canonical_rel]
+            };
             let mut disk_quote: Option<String> = None;
-            for rel in [canonical_rel, legacy_rel] {
-                let abs = self.safe_join(&rel)?;
-                if self.is_safe_workspace_regular_file(&abs)
-                    && let Ok(bytes) = fs::read(&abs)
-                    && let Ok(text) = String::from_utf8(bytes)
-                {
-                    disk_quote = Some(text);
-                    break;
+            // Read failure is NOT absence: a present-but-unreadable quotation file (symlink,
+            // non-regular, I/O error, invalid UTF-8) must never be treated as an empty file —
+            // adopting `[]` here would wipe every existing marker out of `state.db`. This is
+            // the exact symmetrical guard to the note path's `note_read_failed` below.
+            let mut quote_read_failed = false;
+            for rel in candidates {
+                let abs = self.safe_join(rel)?;
+                match fs::symlink_metadata(&abs) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => {
+                        quote_read_failed = true;
+                        break;
+                    }
+                    Ok(_) => {
+                        if !self.is_safe_workspace_regular_file(&abs) {
+                            quote_read_failed = true;
+                            break;
+                        }
+                        match fs::read(&abs) {
+                            Ok(bytes) => match String::from_utf8(bytes) {
+                                Ok(text) => {
+                                    disk_quote = Some(text);
+                                    break;
+                                }
+                                Err(_) => {
+                                    quote_read_failed = true;
+                                    break;
+                                }
+                            },
+                            Err(_) => {
+                                quote_read_failed = true;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
 
             // Child-scoped (bundle page) markers are out of scope for file-driven sync.
             let state_markers = self.state.get_markers(&id)?;
             let has_child_markers = state_markers.iter().any(|m| m.child_id.is_some());
-            if !has_child_markers {
+            if !has_child_markers && !quote_read_failed {
                 let mut disk_markers: Vec<Marker> = match &disk_quote {
                     Some(text) => parse_quotation_markdown(&id, text),
                     None => Vec::new(),
@@ -11090,6 +11153,99 @@ mod tests {
         assert_eq!(
             healed, forward,
             "catalog authority order must be restored on reopen"
+        );
+    }
+
+    // PR #22 final review (Codex P2 5107291279 / independent #1): `sync_companions_from_disk`
+    // must probe the pre-TD-12 `notes/<id>/` fallback ONLY for link-only items — a normal or
+    // promoted clip never treats `notes/<id>/` as a live source (PR #14 contract). This is
+    // verified at scan level, in isolation from the open-time rescue sweep
+    // (`rescue_promoted_annotation_files`), which is intentional Phase 3.1 recovery machinery
+    // and stays unchanged: the scan is invoked directly on an already-open workspace, so no
+    // open-time rescue pass interferes.
+    fn seed_legacy_quotation(dir: &tempfile::TempDir, item_id: &str, stem: &str, title: &str) {
+        let legacy_dir = dir.path().join(format!("notes/{item_id}"));
+        std::fs::create_dir_all(&legacy_dir).expect("legacy dir");
+        let markers = vec![Marker {
+            id: "m-stale".into(),
+            item_id: item_id.into(),
+            child_id: None,
+            order: 1.0,
+            color: MarkerColor::Red,
+            quote: "採用されてはいけない旧引用".into(),
+            note: None,
+            anchor: "採用されてはいけない旧引用".into(),
+            created: "2026-12-15T09:30:00Z".into(),
+            manual: None,
+        }];
+        std::fs::write(
+            legacy_dir.join(format!("{stem}_quotation.md")),
+            serialize_quotation_markdown(title, &markers),
+        )
+        .expect("write stale legacy quotation");
+    }
+
+    #[test]
+    fn companion_scan_ignores_legacy_notes_quotation_for_normal_clips() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "通常記事",
+                    "https://example.test/normal-clip-scan",
+                    Some("本文。"),
+                    false,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest normal clip");
+        let item = created.item.clone();
+        let stem = item.file_stem.clone().unwrap_or_else(|| item.id.clone());
+        seed_legacy_quotation(&dir, &item.id, &stem, &item.title);
+
+        ws.sync_companions_from_disk(false).expect("direct scan");
+        let markers = ws.get_markers(&item.id).expect("markers");
+        assert!(
+            markers.is_empty(),
+            "sync_companions_from_disk must never adopt legacy notes/<id>/ quotation markers \
+             for a normal/promoted clip, got: {markers:?}"
+        );
+    }
+
+    #[test]
+    fn companion_scan_reads_legacy_notes_quotation_for_link_only_clips() {
+        let dir = tempdir().expect("tempdir");
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open workspace");
+        let created = ws
+            .ingest_clip(
+                &ingest_html_input(
+                    "リンクのみ記事",
+                    "https://example.test/link-only-scan",
+                    None,
+                    true,
+                    DuplicatePolicy::Detect,
+                ),
+                "2026-12-15T10:00:00Z",
+            )
+            .expect("ingest link-only clip");
+        let item = created.item.clone();
+        assert!(
+            item.path.is_empty() || item.link_only.unwrap_or(false),
+            "precondition: item must be link-only"
+        );
+        let stem = item.file_stem.clone().unwrap_or_else(|| item.id.clone());
+        seed_legacy_quotation(&dir, &item.id, &stem, &item.title);
+
+        ws.sync_companions_from_disk(false).expect("direct scan");
+        let markers = ws.get_markers(&item.id).expect("markers");
+        assert!(
+            markers
+                .iter()
+                .any(|m| m.quote == "採用されてはいけない旧引用"),
+            "sync_companions_from_disk must still adopt the legacy notes/<id>/ quotation \
+             for link-only items (pre-TD-12 compatibility), got: {markers:?}"
         );
     }
 }

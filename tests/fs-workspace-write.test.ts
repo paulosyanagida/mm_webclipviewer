@@ -633,6 +633,40 @@ describe('Slice 3.2B TD-13 optimistic concurrency (external rewrite detection)',
   });
 });
 
+describe('Slice 3.2C final review: corrupt workspace-state.json write refusal', () => {
+  it('refuses state/companion writes while browsing stays fail-soft, bytes untouched', async () => {
+    const corruptBytes = '{"schema":1,"updated_at":"2026-12-15T00:00:00Z","items":{ 壊れたJSON';
+    const tree = workspaceTree();
+    tree['workspace-state.json'] = corruptBytes;
+    const { backend, root } = await connectPair(tree);
+
+    // Browsing is fail-soft: the catalog still loads and items are visible.
+    expect(await backend.getItem(HTML_ID)).not.toBeNull();
+    expect((await backend.getItem(HTML_ID))?.title).toBe('SQLite FTS5 trigram');
+
+    const notePath = `${HTML_DIR}sqlite-fts5_note.md`;
+    const quotationPath = `${HTML_DIR}sqlite-fts5_quotation.md`;
+    const noteBefore = root.controls.readRaw(notePath);
+    const quotationBefore = root.controls.readRaw(quotationPath);
+
+    // Every write path must be refused with a clear corruption error — writing the
+    // fail-soft default mirror over the corrupt file would destroy Desktop-side state.
+    await expect(backend.saveNote(HTML_ID, '破損ミラー上で書かれてはいけないメモ')).rejects.toThrow(
+      /破損/,
+    );
+    await expect(backend.upsertMarker(marker(HTML_ID, 'm-corrupt', 'red', 1))).rejects.toThrow(
+      /破損/,
+    );
+    await expect(backend.toggleFav(HTML_ID)).rejects.toThrow(/破損/);
+
+    // The corrupt mirror bytes survive bit-for-bit, and companion files are never touched.
+    expect(root.controls.readRaw('workspace-state.json')).toBe(corruptBytes);
+    expect(root.controls.readRaw(notePath)).toBe(noteBefore);
+    expect(root.controls.readRaw(quotationPath)).toBe(quotationBefore);
+    backend.dispose();
+  });
+});
+
 describe('Slice 3.2B write-failure rollback', () => {
   it('cleans up orphan files when the catalog write fails mid-ingest', async () => {
     const { backend, root } = await connectPair(workspaceTree());

@@ -216,6 +216,14 @@ export class FsWorkspaceBackend implements BackendPort {
    */
   private readonly itemCollectionIds = new Map<string, string>();
   private stateFingerprint: FileFingerprint;
+  /**
+   * `true` when `workspace-state.json` existed at connect but failed to parse (Slice 3.2C
+   * final review, Codex P2): the in-memory state is a fail-soft DEFAULT projection, so any
+   * mirror write would overwrite the user's corrupt-but-recoverable bytes with empty
+   * defaults and wipe Desktop-side state on next open. Every write path refuses while this
+   * is set; reads/browsing/backup stay fail-soft.
+   */
+  private readonly stateMirrorCorrupt: boolean;
   /** Single mutation queue: persistent writes never interleave (TD-13 in-process). */
   private mutationQueue: Promise<unknown> = Promise.resolve();
   /** Session-memory-only staged original binaries — NEVER IndexedDB (ADR-05/REQ-DUAL-03c). */
@@ -233,6 +241,7 @@ export class FsWorkspaceBackend implements BackendPort {
     linkCreatedAt: Map<string, string>,
     catalogFingerprint: FileFingerprint,
     stateFingerprint: FileFingerprint,
+    stateMirrorCorrupt: boolean,
   ) {
     this.root = root;
     this.folderName = root.name;
@@ -245,6 +254,7 @@ export class FsWorkspaceBackend implements BackendPort {
     this.linkCreatedAt = linkCreatedAt;
     this.catalogFingerprint = catalogFingerprint;
     this.stateFingerprint = stateFingerprint;
+    this.stateMirrorCorrupt = stateMirrorCorrupt;
     this.settings = loadStoredSettings();
     this.indexPromise = this.buildContentIndex();
   }
@@ -311,6 +321,7 @@ export class FsWorkspaceBackend implements BackendPort {
       linkCreatedAt,
       fingerprintOf(catalogText),
       fingerprintOf(stateText),
+      stateText !== null && state === null,
     );
     // Duplicate display names make name-based resolution lossy — preserve the authoritative
     // `collection_id` row linkage for every item the mirror knows about (Codex P2).
@@ -588,6 +599,7 @@ export class FsWorkspaceBackend implements BackendPort {
 
   /** Rewrites `workspace-state.json` from the live in-memory projection. */
   private async persistWorkspaceState(): Promise<void> {
+    this.assertStateMirrorIntact();
     await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
     const items = new Map<
       string,
@@ -686,8 +698,23 @@ export class FsWorkspaceBackend implements BackendPort {
 
   /** Preflight both shared files before a multi-file transaction (ingest/purge/patch). */
   private async assertSharedFilesUnchanged(): Promise<void> {
+    this.assertStateMirrorIntact();
     await this.assertUnchanged('catalog.jsonl', this.catalogFingerprint);
     await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
+  }
+
+  /**
+   * Write refusal while the state mirror is corrupt (Slice 3.2C final review): the corrupt
+   * file is user data we cannot parse but must never destroy — overwriting it with the
+   * fail-soft default projection would reset every collection/tag/link in Desktop's
+   * `state.db` on next open. The user must repair or move the file aside and reconnect.
+   */
+  private assertStateMirrorIntact(): void {
+    if (this.stateMirrorCorrupt) {
+      throw new Error(
+        'workspace-state.json が破損しているため保存できません。ファイルを修復または退避してから再接続してください',
+      );
+    }
   }
 
   /** Canonical companion write location — first candidate of the read list (TD-12). */
