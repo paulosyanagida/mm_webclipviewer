@@ -221,6 +221,8 @@ export interface WorkspaceStateWriteInput {
     string,
     {
       readonly collection: string;
+      /** Authoritative mirror row id — wins over the display-name reverse lookup when set. */
+      readonly collectionId?: string;
       readonly tags: readonly string[];
       readonly unread: boolean;
       readonly fav: boolean;
@@ -279,8 +281,14 @@ export function serializeWorkspaceState(input: WorkspaceStateWriteInput): string
   }
 
   const items: Record<string, unknown> = {};
+  const validIds = new Set(rows.map((r) => r.id));
   for (const [itemId, state] of input.items.entries()) {
-    const collectionId = idByName.get(state.collection) ?? 'unsorted';
+    // The authoritative row linkage survives duplicate display names; the name-based
+    // reverse lookup is only a fallback for items never seen in the mirror (Codex P2).
+    const collectionId =
+      state.collectionId && validIds.has(state.collectionId)
+        ? state.collectionId
+        : (idByName.get(state.collection) ?? 'unsorted');
     items[itemId] = {
       collection_id: collectionId,
       tags: [...state.tags],

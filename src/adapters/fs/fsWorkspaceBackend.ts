@@ -93,8 +93,7 @@ import {
   type WorkspaceItemStateWire,
 } from './workspaceState';
 
-const READ_ONLY_MESSAGE =
-  'Workspace mode のこの操作は永続化できません（フォルダーが切断されました）';
+const DISPOSED_MESSAGE = 'Workspace mode のこの操作は実行できません（フォルダーが切断されました）';
 
 /**
  * TD-13 optimistic concurrency: an external writer (Desktop, another Viewer, a text
@@ -167,8 +166,8 @@ async function resolveDirectoryExists(root: FsDirectoryHandleLite, rel: string):
   }
 }
 
-function readOnlyError(): Error {
-  return new Error(READ_ONLY_MESSAGE);
+function disposedError(): Error {
+  return new Error(DISPOSED_MESSAGE);
 }
 
 /** Per-item lazily-loaded content caches shared by the index pass and detail reads. */
@@ -210,6 +209,12 @@ export class FsWorkspaceBackend implements BackendPort {
   /** `source\ttarget` → `created_at` preserved from the mirror (new links get now-ISO). */
   private readonly linkCreatedAt = new Map<string, string>();
   private catalogFingerprint: FileFingerprint;
+  /**
+   * Item id → workspace-state `collection_id` row. Display names are ambiguous (duplicate
+   * names across parents), so the authoritative wire linkage is preserved id-for-id and
+   * only falls back to name resolution for items never seen in the mirror (Codex P2).
+   */
+  private readonly itemCollectionIds = new Map<string, string>();
   private stateFingerprint: FileFingerprint;
   /** Single mutation queue: persistent writes never interleave (TD-13 in-process). */
   private mutationQueue: Promise<unknown> = Promise.resolve();
@@ -296,7 +301,7 @@ export class FsWorkspaceBackend implements BackendPort {
       }
     }
 
-    return new FsWorkspaceBackend(
+    const backend = new FsWorkspaceBackend(
       root,
       items,
       collections,
@@ -307,6 +312,13 @@ export class FsWorkspaceBackend implements BackendPort {
       fingerprintOf(catalogText),
       fingerprintOf(stateText),
     );
+    // Duplicate display names make name-based resolution lossy — preserve the authoritative
+    // `collection_id` row linkage for every item the mirror knows about (Codex P2).
+    for (const rec of records) {
+      const wire = itemStates.get(rec.id);
+      backend.itemCollectionIds.set(rec.id, wire?.collectionId ?? 'unsorted');
+    }
+    return backend;
   }
 
   /** Revokes every outstanding ObjectURL and stops further indexing work. */
@@ -474,6 +486,10 @@ export class FsWorkspaceBackend implements BackendPort {
       jobs.push(
         this.readCompanion(item, 'note').then((raw) => {
           cache.note = raw !== null ? stripNoteDiskHeader(raw) : '';
+          // ADR-09 needs the RAW disk bytes as the divergence baseline — without this,
+          // the first write after connect cannot detect an external edit made behind the
+          // backend's back (the projection would stay `undefined` = "unknown").
+          cache.noteDiskProjection = raw;
         }),
       );
     }
@@ -481,6 +497,7 @@ export class FsWorkspaceBackend implements BackendPort {
       jobs.push(
         this.readCompanion(item, 'quotation').then((raw) => {
           cache.markers = raw !== null ? parseQuotationMarkdown(itemId, raw) : [];
+          cache.quotationDiskProjection = raw;
         }),
       );
     }
@@ -504,7 +521,7 @@ export class FsWorkspaceBackend implements BackendPort {
   // -------------------------------------------------------------------------
 
   private assertLive(): void {
-    if (this.disposed) throw readOnlyError();
+    if (this.disposed) throw disposedError();
   }
 
   /**
@@ -553,6 +570,22 @@ export class FsWorkspaceBackend implements BackendPort {
     this.catalogFingerprint = fingerprintOf(text);
   }
 
+  /**
+   * Byte-faithful catalog rollback: rewrites the exact pre-mutation bytes (reserialization
+   * would normalize optional fields and break byte equality) and re-aligns the fingerprint
+   * so subsequent mutations do not false-conflict. Best-effort callers catch failures.
+   */
+  private async restoreCatalogBytes(text: string | null): Promise<void> {
+    if (text === null) return;
+    await writeTextFile(this.root, 'catalog.jsonl', text);
+    this.catalogFingerprint = fingerprintOf(text);
+  }
+
+  /** Reads the live catalog bytes for pre-mutation rollback snapshots. */
+  private async readCatalogBytes(): Promise<string | null> {
+    return readTextFile(this.root, 'catalog.jsonl');
+  }
+
   /** Rewrites `workspace-state.json` from the live in-memory projection. */
   private async persistWorkspaceState(): Promise<void> {
     await this.assertUnchanged('workspace-state.json', this.stateFingerprint);
@@ -569,6 +602,9 @@ export class FsWorkspaceBackend implements BackendPort {
     for (const item of this.items) {
       items.set(item.id, {
         collection: item.collection,
+        ...(this.itemCollectionIds.has(item.id)
+          ? { collectionId: this.itemCollectionIds.get(item.id) as string }
+          : {}),
         tags: item.tags,
         unread: item.unread,
         fav: item.fav,
@@ -595,6 +631,7 @@ export class FsWorkspaceBackend implements BackendPort {
     const prevCollections = this.collections;
     const prevLinks = new Map(this.linkCreatedAt);
     const prevLinkSet = new Set(this.links);
+    const prevCollectionIds = new Map(this.itemCollectionIds);
     const result = mutate();
     try {
       await this.persistWorkspaceState();
@@ -605,6 +642,8 @@ export class FsWorkspaceBackend implements BackendPort {
       for (const [k, v] of prevLinks) this.linkCreatedAt.set(k, v);
       this.links.clear();
       for (const k of prevLinkSet) this.links.add(k);
+      this.itemCollectionIds.clear();
+      for (const [k, v] of prevCollectionIds) this.itemCollectionIds.set(k, v);
       this.rebuildItemsById();
       this.invalidateQueryCaches();
       throw err;
@@ -662,14 +701,33 @@ export class FsWorkspaceBackend implements BackendPort {
     const rel = this.companionWriteRelPath(item, 'note');
     if (!rel) throw new Error('メモの書込み先を解決できません（不正なクリップパス）');
     const trimmed = bodyMarkdown.trim();
-    if (trimmed) {
-      await writeTextFile(this.root, rel, formatNoteForDisk(item.title, trimmed));
+    const nextDisk = trimmed ? formatNoteForDisk(item.title, trimmed) : null;
+    const cache = this.cacheFor(item.id);
+
+    // ADR-09: before overwriting or deleting, compare the live disk bytes against the
+    // projection this backend last read or wrote. Externally diverged bytes are user
+    // data — rescue them to `<stem>_note.conflict-<ts>.md` first, mirroring the
+    // quotation-path contract (PR #14).
+    const diskNow = await readTextFile(this.root, rel);
+    const expected = cache.noteDiskProjection;
+    const diverged =
+      diskNow !== null && expected !== undefined && diskNow !== expected && diskNow !== nextDisk;
+    if (diverged && diskNow !== null) {
+      const stem = item.fileStem || item.id;
+      const backupName = buildConflictBackupFileName(stem, nowIsoSeconds());
+      const backupRel = rel.replace(/[^/]+$/, backupName);
+      if (splitSafeRelativePath(backupRel)) {
+        await writeTextFile(this.root, backupRel, diskNow);
+      }
+    }
+
+    if (nextDisk !== null) {
+      await writeTextFile(this.root, rel, nextDisk);
     } else {
       await removeWorkspaceEntry(this.root, rel);
     }
-    const cache = this.cacheFor(item.id);
     cache.note = trimmed;
-    cache.noteDiskProjection = trimmed ? formatNoteForDisk(item.title, trimmed) : null;
+    cache.noteDiskProjection = nextDisk;
     this.invalidateQueryCaches(item.id);
   }
 
@@ -680,11 +738,34 @@ export class FsWorkspaceBackend implements BackendPort {
    * silently overwritten. Zero markers delete the file (both canonical and legacy).
    * After a successful canonical write the pre-TD-12 legacy file is retired (TD-12).
    */
+  /**
+   * PR #14 retirement test: legacy pre-TD-12 bytes count as merely unmirrored — and retire
+   * silently — when they match ANY expected pre-change projection: the serialization of the
+   * marker set just written, whitespace-only content, the empty template, or the exact bytes
+   * this backend last read/wrote (`quotationDiskProjection` before this write). Anything
+   * else is externally diverged user data and must be preserved before retirement.
+   */
+  private isExpectedLegacyProjection(
+    legacyContent: string,
+    serialized: string,
+    projectionBeforeWrite: string | null | undefined,
+    item: ClipItem,
+  ): boolean {
+    if (legacyContent === serialized) return true;
+    if (!legacyContent.trim()) return true;
+    if (legacyContent === serializeQuotationMarkdown(item.title, [])) return true;
+    if (projectionBeforeWrite !== undefined && legacyContent === projectionBeforeWrite) return true;
+    return false;
+  }
+
   private async persistQuotationFile(item: ClipItem, markers: readonly Marker[]): Promise<void> {
     const rel = this.companionWriteRelPath(item, 'quotation');
     if (!rel) throw new Error('引用の書込み先を解決できません（不正なクリップパス）');
     const cache = this.cacheFor(item.id);
     const serialized = serializeQuotationMarkdown(item.title, markers);
+    // Pre-write projection — the baseline for judging whether legacy pre-TD-12 bytes are
+    // merely unmirrored (silent retirement) or externally diverged user data (preserve).
+    const projectionBeforeWrite = cache.quotationDiskProjection;
 
     const diskNow = await readTextFile(this.root, rel);
     const expected = cache.quotationDiskProjection;
@@ -706,22 +787,26 @@ export class FsWorkspaceBackend implements BackendPort {
       await writeTextFile(this.root, rel, serialized);
       cache.quotationDiskProjection = serialized;
       // Canonical write succeeded — the pre-TD-12 compatibility file can retire safely.
+      // PR #14 contract: retirement is SILENT when the legacy bytes match any expected
+      // pre-change projection (they carry no unmirrored user data); only truly divergent
+      // external bytes are preserved to `.conflict-*.md`.
       const legacy = this.legacyQuotationRelPath(item);
       if (legacy && legacy !== rel) {
         const legacyContent = await readTextFile(this.root, legacy);
-        if (legacyContent !== null && legacyContent !== serialized) {
-          // Byte-divergent legacy content is user data too — preserve before retiring.
-          const stem = item.fileStem ?? item.id;
-          const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
-            '_note.conflict-',
-            '_quotation.conflict-',
-          );
-          const backupRel = legacy.replace(/[^/]+$/, backupName);
-          if (splitSafeRelativePath(backupRel)) {
-            await writeTextFile(this.root, backupRel, legacyContent);
-          }
-        }
         if (legacyContent !== null) {
+          if (
+            !this.isExpectedLegacyProjection(legacyContent, serialized, projectionBeforeWrite, item)
+          ) {
+            const stem = item.fileStem ?? item.id;
+            const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
+              '_note.conflict-',
+              '_quotation.conflict-',
+            );
+            const backupRel = legacy.replace(/[^/]+$/, backupName);
+            if (splitSafeRelativePath(backupRel)) {
+              await writeTextFile(this.root, backupRel, legacyContent);
+            }
+          }
           await removeWorkspaceEntry(this.root, legacy);
         }
       }
@@ -732,14 +817,18 @@ export class FsWorkspaceBackend implements BackendPort {
       if (legacy && legacy !== rel) {
         const legacyContent = await readTextFile(this.root, legacy);
         if (legacyContent !== null) {
-          const stem = item.fileStem ?? item.id;
-          const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
-            '_note.conflict-',
-            '_quotation.conflict-',
-          );
-          const backupRel = legacy.replace(/[^/]+$/, backupName);
-          if (splitSafeRelativePath(backupRel)) {
-            await writeTextFile(this.root, backupRel, legacyContent);
+          if (
+            !this.isExpectedLegacyProjection(legacyContent, serialized, projectionBeforeWrite, item)
+          ) {
+            const stem = item.fileStem ?? item.id;
+            const backupName = buildConflictBackupFileName(stem, nowIsoSeconds()).replace(
+              '_note.conflict-',
+              '_quotation.conflict-',
+            );
+            const backupRel = legacy.replace(/[^/]+$/, backupName);
+            if (splitSafeRelativePath(backupRel)) {
+              await writeTextFile(this.root, backupRel, legacyContent);
+            }
           }
           await removeWorkspaceEntry(this.root, legacy);
         }
@@ -956,12 +1045,30 @@ export class FsWorkspaceBackend implements BackendPort {
     const children = [...(this.bundleChildren.get(bundleId) ?? [])].sort(
       (a, b) => a.sortOrder - b.sortOrder || a.id.localeCompare(b.id),
     );
-    // Child pages render from their stored HTML — read lazily per expansion, fail-closed.
+    // Child pages render from their stored content — read lazily per expansion, fail-closed.
+    // webclip-core copies the SOURCE CLIP'S DIRECTORY into `file_rel_path` (state.rs), so
+    // a directory reference resolves through `original.html` / `article.md` inside it;
+    // a direct file reference reads as-is (.md → body, otherwise originalHtml).
     return Promise.all(
       children.map(async (child) => {
         if (!splitSafeRelativePath(child.fileRelPath)) return child;
-        const html = await readTextFile(this.root, child.fileRelPath);
-        return html !== null ? { ...child, originalHtml: html } : child;
+        const direct = await readTextFile(this.root, child.fileRelPath);
+        if (direct !== null) {
+          if (/\.md$/i.test(child.fileRelPath)) {
+            return { ...child, body: direct };
+          }
+          return { ...child, originalHtml: direct };
+        }
+        const dir = child.fileRelPath.replace(/\/$/, '');
+        const [originalHtml, article] = await Promise.all([
+          readTextFile(this.root, `${dir}/original.html`),
+          readTextFile(this.root, `${dir}/article.md`),
+        ]);
+        return {
+          ...child,
+          ...(originalHtml !== null ? { originalHtml } : {}),
+          ...(article !== null ? { body: article } : {}),
+        };
       }),
     );
   }
@@ -1019,8 +1126,15 @@ export class FsWorkspaceBackend implements BackendPort {
     itemId: string,
     lastKnownHash: string,
   ): Promise<ExternalNoteChange> {
-    const diskNote = await this.getNote(itemId);
+    // ADR-09 detection must compare against the REAL disk bytes — the cached `getNote`
+    // projection is exactly what goes stale when the file is edited externally.
+    const item = this.itemsById.get(itemId);
+    const raw = item ? await this.readCompanion(item, 'note') : null;
+    const diskNote = raw !== null ? stripNoteDiskHeader(raw) : '';
     const diskHash = hashTextDeterministic(diskNote);
+    // Refresh the projection baseline too: the divergent-bytes rescue in
+    // persistNoteFile keys off this snapshot, so detection and preservation agree.
+    if (item) this.cacheFor(itemId).noteDiskProjection = raw;
     return {
       itemId,
       diskNote,
@@ -1033,7 +1147,7 @@ export class FsWorkspaceBackend implements BackendPort {
     // No reconstructable cache exists in Slice 3.2A — nothing to clear, honestly a no-op.
   }
 
-  // ---- Slice 3.2A read-only boundary: every persistent mutation fails explicitly. ----
+  // ---- Persistent mutations: every method below writes through the serialized queue ----
 
   async createCollection(name: string, parentId?: string | null): Promise<CollectionNode> {
     return this.enqueueMutation(async () => {
@@ -1249,26 +1363,49 @@ export class FsWorkspaceBackend implements BackendPort {
                 ? { coverPath: originalFileName(input.format, input.fileName) }
                 : {}),
             };
+            // Full rollback discipline (independent review #1): snapshot memory AND the
+            // pre-mutation catalog bytes before touching either file.
+            const catalogBytesBefore = await this.readCatalogBytes();
+            const prevItems = this.items;
+            const prevCollectionIds = new Map(this.itemCollectionIds);
+            const restoreUpdateMemory = () => {
+              this.wireRecords.set(existing.id, wire);
+              this.items = prevItems;
+              this.rebuildItemsById();
+              this.itemCollectionIds.clear();
+              for (const [k, v] of prevCollectionIds) this.itemCollectionIds.set(k, v);
+              this.invalidateQueryCaches();
+            };
             this.wireRecords.set(existing.id, updatedWire);
+            let catalogCommitted = false;
             try {
-              await this.persistCatalog();
+              try {
+                await this.persistCatalog();
+                catalogCommitted = true;
+              } catch (err) {
+                // The catalog write itself failed — possibly a conflict, in which case the
+                // externally edited file MUST NOT be rewritten by recovery. Restore memory
+                // only; payload cleanup still runs in the shared catch below.
+                restoreUpdateMemory();
+                throw err;
+              }
               if (mergedTags.length > 0 || acceptsPayload) {
                 this.items = this.items.map((it) => (it.id === existing.id ? updated : it));
                 this.rebuildItemsById();
                 await this.persistWorkspaceState();
               }
             } catch (err) {
-              // Catalog rollback: restore the pre-update record so disk and memory
-              // never diverge — then restore/remove payload files best-effort.
-              this.wireRecords.set(existing.id, wire);
-              try {
-                await this.persistCatalog();
-              } catch {
-                // best-effort — the original error is surfaced regardless.
+              restoreUpdateMemory();
+              if (catalogCommitted && !(err instanceof WorkspaceWriteConflictError)) {
+                try {
+                  await this.restoreCatalogBytes(catalogBytesBefore);
+                } catch {
+                  // best-effort — the original error is surfaced regardless.
+                }
               }
+              // Payload files written by THIS ingest must never orphan — cleanup runs even
+              // for conflict errors.
               await rollback();
-              this.rebuildItemsById();
-              this.invalidateQueryCaches();
               throw err;
             }
             this.items = this.items.map((it) => (it.id === existing.id ? updated : it));
@@ -1277,6 +1414,15 @@ export class FsWorkspaceBackend implements BackendPort {
             if (cache) {
               delete cache.body;
               delete cache.originalHtml;
+            }
+            // Image overwrite invalidates the old ObjectURL — otherwise viewers keep
+            // rendering the pre-update bytes until reconnect (independent review #1).
+            if (acceptsPayload && existing.format === 'image') {
+              const oldUrl = this.objectUrls.get(existing.id);
+              if (oldUrl) {
+                URL.revokeObjectURL(oldUrl);
+                this.objectUrls.delete(existing.id);
+              }
             }
             this.invalidateQueryCaches(existing.id);
             if (input.assetToken) this.stagedAssets.delete(input.assetToken);
@@ -1287,7 +1433,6 @@ export class FsWorkspaceBackend implements BackendPort {
               ...(warning ? { warning } : {}),
             };
           } catch (err) {
-            if (err instanceof WorkspaceWriteConflictError) throw err;
             await rollback();
             throw err;
           }
@@ -1391,21 +1536,39 @@ export class FsWorkspaceBackend implements BackendPort {
         };
 
         // Commit sequence: catalog first, then the state mirror, then memory. Any failure
-        // before the memory commit rolls the whole ingest back best-effort.
+        // before the memory commit rolls the whole ingest back best-effort — byte-faithful
+        // catalog restoration, and NEVER rewriting a catalog whose own write failed
+        // (a conflict means the disk copy carries external edits that must survive).
+        const catalogBytesBefore = await this.readCatalogBytes();
+        const newCollectionId =
+          flattenCollectionNodes(this.collections).find((c) => c.name === item.collection)?.id ??
+          'unsorted';
         this.wireRecords.set(id, wire);
+        let catalogCommitted = false;
         try {
-          await this.persistCatalog();
+          try {
+            await this.persistCatalog();
+            catalogCommitted = true;
+          } catch (err) {
+            this.wireRecords.delete(id);
+            throw err;
+          }
           this.items = [...this.items, item];
+          this.itemCollectionIds.set(id, newCollectionId);
           this.rebuildItemsById();
           await this.persistWorkspaceState();
         } catch (err) {
           this.wireRecords.delete(id);
           this.items = this.items.filter((it) => it.id !== id);
-          try {
-            await this.persistCatalog();
-          } catch {
-            // best-effort catalog rollback.
+          this.itemCollectionIds.delete(id);
+          if (catalogCommitted && !(err instanceof WorkspaceWriteConflictError)) {
+            try {
+              await this.restoreCatalogBytes(catalogBytesBefore);
+            } catch {
+              // best-effort catalog rollback.
+            }
           }
+          // Payload cleanup runs even for conflict errors — orphans are never acceptable.
           await rollback();
           this.rebuildItemsById();
           this.invalidateQueryCaches();
@@ -1421,7 +1584,8 @@ export class FsWorkspaceBackend implements BackendPort {
           ...(warning ? { warning } : {}),
         };
       } catch (err) {
-        if (err instanceof WorkspaceWriteConflictError) throw err;
+        // Outer safety net: payload files written by this ingest never orphan, even when
+        // the failure was a shared-file conflict.
         await rollback();
         throw err;
       }
@@ -1556,7 +1720,7 @@ export class FsWorkspaceBackend implements BackendPort {
           file_rel_path: src.path || `pages/p${idx + 1}.md`,
           saved_at: srcWire?.saved_at ?? `${src.saved}T00:00:00Z`,
           updated_at: srcWire?.updated_at ?? `${src.updated}T00:00:00Z`,
-          size_bytes: 0,
+          size_bytes: srcWire?.size_bytes ?? 0,
           excerpt: src.excerpt,
           headings: [],
         };
@@ -1573,14 +1737,28 @@ export class FsWorkspaceBackend implements BackendPort {
         file_stem: bundleId,
         saved_at: nowIso,
         updated_at: nowIso,
-        size_bytes: 0,
+        size_bytes: childWires.reduce((sum, c) => sum + (c.size_bytes ?? 0), 0),
         excerpt: `${sources.length} つのページをまとめたバンドル`,
         link_only: false,
         pages: sources.length,
         children: childWires,
       };
 
-      return this.transactCatalog(() => {
+      // Catalog AND state both change: sources vanish (their rows and links must not
+      // linger) while the bundle inherits collection/tags/fav/unread. Persist both files
+      // with full rollback — memory and disk never diverge (Codex P2 5106428580).
+      await this.assertSharedFilesUnchanged();
+      const snapshot = {
+        wire: new Map(this.wireRecords),
+        items: this.items,
+        children: new Map(this.bundleChildren),
+        collectionIds: new Map(this.itemCollectionIds),
+        links: new Set(this.links),
+        linkCreatedAt: new Map(this.linkCreatedAt),
+      };
+      let catalogCommitted = false;
+      const catalogBytesBefore = await this.readCatalogBytes();
+      try {
         for (const id of removeSet) {
           this.wireRecords.delete(id);
         }
@@ -1588,9 +1766,51 @@ export class FsWorkspaceBackend implements BackendPort {
         this.items = [bundleItem, ...this.items.filter((i) => !removeSet.has(i.id))];
         this.rebuildItemsById();
         this.bundleChildren.set(bundleId, children);
+        // The bundle inherits the first source's collection row linkage.
+        const inheritedCollection = this.itemCollectionIds.get(first.id) ?? 'unsorted';
+        for (const id of removeSet) this.itemCollectionIds.delete(id);
+        this.itemCollectionIds.set(bundleId, inheritedCollection);
+        // Links pointing at merged-away sources dangle — drop every edge touching them.
+        for (const pair of [...this.links]) {
+          const sep = pair.indexOf('\t');
+          const s = pair.slice(0, sep);
+          const t = pair.slice(sep + 1);
+          if (removeSet.has(s) || removeSet.has(t)) {
+            this.links.delete(pair);
+            this.linkCreatedAt.delete(pair);
+          }
+        }
         this.invalidateQueryCaches();
+        await this.persistCatalog();
+        catalogCommitted = true;
+        await this.persistWorkspaceState();
         return bundleItem;
-      });
+      } catch (err) {
+        this.wireRecords.clear();
+        for (const [k, v] of snapshot.wire) this.wireRecords.set(k, v);
+        this.items = snapshot.items;
+        this.rebuildItemsById();
+        this.bundleChildren.clear();
+        for (const [k, v] of snapshot.children) this.bundleChildren.set(k, v);
+        this.itemCollectionIds.clear();
+        for (const [k, v] of snapshot.collectionIds) this.itemCollectionIds.set(k, v);
+        this.links.clear();
+        for (const k of snapshot.links) this.links.add(k);
+        this.linkCreatedAt.clear();
+        for (const [k, v] of snapshot.linkCreatedAt) this.linkCreatedAt.set(k, v);
+        this.invalidateQueryCaches();
+        // Best-effort catalog restoration only when the catalog commit actually landed —
+        // if persistCatalog itself failed (incl. conflict), the disk file must not be
+        // touched again.
+        if (catalogCommitted && !(err instanceof WorkspaceWriteConflictError)) {
+          try {
+            await this.restoreCatalogBytes(catalogBytesBefore);
+          } catch {
+            // best-effort — the original error is surfaced regardless.
+          }
+        }
+        throw err;
+      }
     });
   }
 
@@ -1671,12 +1891,18 @@ export class FsWorkspaceBackend implements BackendPort {
       this.assertLive();
       await this.transactStateOnly(() => {
         const flat = flattenCollectionNodes(this.collections);
-        const col = flat.find((c) => c.id === collectionNameOrId || c.name === collectionNameOrId);
+        // Id match wins over name match — duplicate display names must never pull an item
+        // into the wrong row (Codex P2).
+        const col =
+          flat.find((c) => c.id === collectionNameOrId) ??
+          flat.find((c) => c.name === collectionNameOrId);
         const nextName = col?.name ?? collectionNameOrId;
         const target = new Set(ids);
-        this.items = this.items.map((it) =>
-          target.has(it.id) ? { ...it, collection: nextName } : it,
-        );
+        this.items = this.items.map((it) => {
+          if (!target.has(it.id)) return it;
+          this.itemCollectionIds.set(it.id, col?.id ?? 'unsorted');
+          return { ...it, collection: nextName };
+        });
         this.rebuildItemsById();
         this.invalidateQueryCaches();
       });
@@ -1721,13 +1947,67 @@ export class FsWorkspaceBackend implements BackendPort {
       const target = new Set(ids);
       const purged = this.items.filter((it) => target.has(it.id));
 
+      // Full rollback snapshot (Codex P2 5106428585): every mutation below must be
+      // reversible so memory and disk never diverge on either file's write failure.
+      const snapshot = {
+        wire: new Map(this.wireRecords),
+        items: this.items,
+        collectionIds: new Map(this.itemCollectionIds),
+        links: new Set(this.links),
+        linkCreatedAt: new Map(this.linkCreatedAt),
+      };
+      const restoreMemory = () => {
+        this.wireRecords.clear();
+        for (const [k, v] of snapshot.wire) this.wireRecords.set(k, v);
+        this.items = snapshot.items;
+        this.rebuildItemsById();
+        this.itemCollectionIds.clear();
+        for (const [k, v] of snapshot.collectionIds) this.itemCollectionIds.set(k, v);
+        this.links.clear();
+        for (const k of snapshot.links) this.links.add(k);
+        this.linkCreatedAt.clear();
+        for (const [k, v] of snapshot.linkCreatedAt) this.linkCreatedAt.set(k, v);
+        this.invalidateQueryCaches();
+      };
+
       // Catalog first, state second, memory last — the memory commit only happens for a
       // fully persisted purge (Slice 2E ordering).
+      const catalogBytesBefore = await this.readCatalogBytes();
       for (const id of target) this.wireRecords.delete(id);
-      await this.persistCatalog();
+      try {
+        await this.persistCatalog();
+      } catch (err) {
+        // The catalog write itself failed (possibly a conflict) — restore memory only;
+        // the on-disk catalog must not be touched again.
+        restoreMemory();
+        throw err;
+      }
       this.items = this.items.filter((it) => !target.has(it.id));
       this.rebuildItemsById();
-      await this.persistWorkspaceState();
+      for (const id of target) this.itemCollectionIds.delete(id);
+      // Purged items must not leave dangling edges in the mirror.
+      for (const pair of [...this.links]) {
+        const sep = pair.indexOf('\t');
+        if (target.has(pair.slice(0, sep)) || target.has(pair.slice(sep + 1))) {
+          this.links.delete(pair);
+          this.linkCreatedAt.delete(pair);
+        }
+      }
+      try {
+        await this.persistWorkspaceState();
+      } catch (err) {
+        restoreMemory();
+        // The catalog commit DID land — byte-restore it best-effort so disk agrees with
+        // memory. Never touch the file again when the state failure was itself a conflict.
+        if (!(err instanceof WorkspaceWriteConflictError)) {
+          try {
+            await this.restoreCatalogBytes(catalogBytesBefore);
+          } catch {
+            // best-effort — the original error is surfaced regardless.
+          }
+        }
+        throw err;
+      }
 
       // Owned-directory deletion is strictly validated: only the item's own clip dir plus
       // its link-only companion dirs — path validation is fail-closed, so a corrupt
@@ -1884,6 +2164,32 @@ export class FsWorkspaceBackend implements BackendPort {
       // Persist per-item companion changes first, then the state mirror wholesale.
       const prevNotes = notes;
       const itemIds = new Set(patch.items.map((c) => c.itemId));
+      // ALL rollback snapshots capture here — before ANY write. The companion writes below
+      // mutate the shared cache objects in place (`persistNoteFile` sets `cache.note`), so
+      // snapshots taken afterwards would hold post-patch values and rollback would restore
+      // exactly what it was meant to undo.
+      const priorItems = this.items;
+      const priorCollectionIds = new Map(this.itemCollectionIds);
+      const priorCache = new Map<string, ItemContentCache>();
+      for (const [id, cache] of this.contentCache) {
+        const copy: ItemContentCache = { ...cache };
+        if (cache.markers) copy.markers = [...cache.markers];
+        else delete copy.markers;
+        priorCache.set(id, copy);
+      }
+      const companionRollback = new Map<
+        string,
+        { note: string | null | undefined; quotation: string | null | undefined }
+      >();
+      for (const itemId of itemIds) {
+        const cache = this.contentCache.get(itemId);
+        if (cache) {
+          companionRollback.set(itemId, {
+            note: cache.noteDiskProjection,
+            quotation: cache.quotationDiskProjection,
+          });
+        }
+      }
       for (const itemId of itemIds) {
         const item = this.itemsById.get(itemId);
         if (!item) continue;
@@ -1903,11 +2209,16 @@ export class FsWorkspaceBackend implements BackendPort {
       }
 
       // ADR-09 conflict backups produced by the merge become real files next to the note.
-      // The map key is `<stem>_note.conflict-<ts>.md` — the owner is the item whose
-      // fileStem forms the prefix, never the item id.
+      // Ownership must resolve through the itemId that actually conflicted (recorded in
+      // the merge report) — duplicate fileStems across different clips make any
+      // stem-prefix lookup ambiguous (independent review #2).
+      const conflictOwnerByFile = new Map<string, string>();
+      for (const conflict of merged.report.conflicts) {
+        if (conflict.conflictFile) conflictOwnerByFile.set(conflict.conflictFile, conflict.itemId);
+      }
       for (const [fileName, content] of merged.conflictFiles.entries()) {
-        const stem = fileName.split('_note.conflict-')[0] ?? '';
-        const owner = this.items.find((it) => (it.fileStem || it.id) === stem);
+        const ownerId = conflictOwnerByFile.get(fileName);
+        const owner = ownerId ? this.itemsById.get(ownerId) : undefined;
         const rel = owner
           ? (this.companionWriteRelPath(owner, 'note') ?? '').replace(/[^/]+$/, fileName)
           : '';
@@ -1918,8 +2229,6 @@ export class FsWorkspaceBackend implements BackendPort {
 
       // Item-level state changes ride the state mirror — memory commits last, and any
       // failure restores the pre-patch projections so memory never diverges from disk.
-      const priorItems = this.items;
-      const priorCache = new Map(this.contentCache);
       this.items = [...merged.items];
       this.rebuildItemsById();
       for (const itemId of itemIds) {
@@ -1928,14 +2237,43 @@ export class FsWorkspaceBackend implements BackendPort {
           cache.note = merged.notes.get(itemId) ?? cache.note ?? '';
           cache.markers = [...(merged.markersByItem.get(itemId) ?? cache.markers ?? [])];
         }
+        // Collection changes in the patch re-link the authoritative row id.
+        const patched = this.itemsById.get(itemId);
+        if (patched) {
+          const flat = flattenCollectionNodes(this.collections);
+          const col = flat.find((c) => c.name === patched.collection);
+          if (col) this.itemCollectionIds.set(itemId, col.id);
+        }
       }
       try {
         await this.persistWorkspaceState();
       } catch (err) {
         this.items = priorItems;
         this.rebuildItemsById();
+        this.itemCollectionIds.clear();
+        for (const [k, v] of priorCollectionIds) this.itemCollectionIds.set(k, v);
         this.contentCache.clear();
         for (const [id, cache] of priorCache) this.contentCache.set(id, cache);
+        // Best-effort companion byte restoration: the companion files were written before
+        // the state mirror, so a state failure must not leave disk ahead of memory.
+        for (const [itemId, proj] of companionRollback) {
+          const item = this.itemsById.get(itemId);
+          if (!item) continue;
+          try {
+            const noteRel = this.companionWriteRelPath(item, 'note');
+            if (noteRel && proj.note !== undefined) {
+              if (proj.note === null) await removeWorkspaceEntry(this.root, noteRel);
+              else await writeTextFile(this.root, noteRel, proj.note);
+            }
+            const quoteRel = this.companionWriteRelPath(item, 'quotation');
+            if (quoteRel && proj.quotation !== undefined) {
+              if (proj.quotation === null) await removeWorkspaceEntry(this.root, quoteRel);
+              else await writeTextFile(this.root, quoteRel, proj.quotation);
+            }
+          } catch {
+            // best-effort — the original error is surfaced regardless.
+          }
+        }
         this.invalidateQueryCaches();
         throw err;
       }
@@ -1949,7 +2287,7 @@ export class FsWorkspaceBackend implements BackendPort {
     // honestly. Content must be complete before serializing, so settle the background
     // index first; a partial snapshot would silently drop markers/notes the user has.
     await this.whenIndexed();
-    if (this.disposed) throw readOnlyError();
+    this.assertLive();
     const createdAt = new Date().toISOString();
     const notesObj: Record<string, string> = {};
     const markersFlat: Marker[] = [];
