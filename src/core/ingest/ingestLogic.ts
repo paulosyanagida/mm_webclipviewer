@@ -15,6 +15,15 @@ export const DEFAULT_MAX_IMPORT_BYTES = 100 * 1024 * 1024; // 100 MiB (REQ-INGES
  * - Canonicalizes an empty path to `/` (WHATWG serialization), so presence/absence of
  *   the root slash never splits a duplicate pair — including query-only URLs
  */
+/**
+ * ADR-07 duplicate detection applies to real web URLs only. The synthetic
+ * `file:///local/<name>` key of local imports encodes nothing but the file name, so two
+ * different files sharing a name must never merge (Slice 1F-1, mirrors webclip-core).
+ */
+export function isWebCanonicalUrl(canonicalUrl: string): boolean {
+  return canonicalUrl.startsWith('https://') || canonicalUrl.startsWith('http://');
+}
+
 export function normalizeCanonicalUrl(raw: string): string {
   const trimmed = raw.trim();
   if (!trimmed) return '';

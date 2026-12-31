@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FsWorkspaceBackend } from '../adapters/fs/fsWorkspaceBackend';
 import { createBackend } from '../adapters/runtime';
 import { normalizeCanonicalUrl } from '../core/ingest/ingestLogic';
 import { hashTextDeterministic, parseWebclipPatch } from '../core/patch/patchMerge';
@@ -178,6 +179,7 @@ export interface ViewerState {
   readonly detailErrorMessage: string | null;
   readonly operationError: string | null;
   readonly capabilities: RuntimeCapabilities | null;
+  readonly workspaceFolderName: string | null;
   readonly theme: ThemeMode;
   readonly settings: AppSettings;
   readonly leftStage: LeftStage;
@@ -256,6 +258,8 @@ export interface ViewerActions {
   readonly setSystemFonts: (fonts: readonly string[]) => void;
   /** UI-4: load OS font families through the controller-owned backend (Desktop IPC). */
   readonly loadSystemFonts: () => Promise<readonly string[] | null>;
+  readonly openLocalFolder: () => Promise<boolean>;
+  readonly closeLocalFolder: () => Promise<void>;
   readonly setSettingsOpen: (open: boolean) => void;
   readonly setImportDialogOpen: (open: boolean) => void;
   readonly setNav: (nav: NavFilter) => void;
@@ -447,6 +451,12 @@ export function useViewerController(injectedBackend?: BackendPort): {
   actions: ViewerActions;
 } {
   const [backend, setBackend] = useState<BackendPort | null>(injectedBackend ?? null);
+  // backendRef mirrors the live backend for async switch operations whose closures would
+  // otherwise capture a stale instance; backendSwitchSeqRef invalidates superseded
+  // open/close completions (rapid clicks, close-during-open, unmount mid-switch).
+  const backendRef = useRef<BackendPort | null>(injectedBackend ?? null);
+  const backendSwitchSeqRef = useRef(0);
+  const [workspaceFolderName, setWorkspaceFolderName] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [systemFonts, setSystemFontsState] = useState<readonly string[] | null>(null);
   const [leftStage, setLeftStage] = useState<LeftStage>(2);
@@ -568,7 +578,22 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, [settings]);
 
   useEffect(() => {
+    backendRef.current = backend;
+  }, [backend]);
+
+  // Unmount disposal (REQ-DUAL-03c): a connected workspace backend holds ObjectURLs and
+  // background indexing work — never leak them past the controller's lifetime.
+  useEffect(() => {
+    return () => {
+      const live = backendRef.current;
+      if (live instanceof FsWorkspaceBackend) live.dispose();
+      backendSwitchSeqRef.current += 1;
+    };
+  }, []);
+
+  useEffect(() => {
     if (injectedBackend) {
+      backendRef.current = injectedBackend;
       setBackend(injectedBackend);
       return;
     }
@@ -689,6 +714,143 @@ export function useViewerController(injectedBackend?: BackendPort): {
     const detail = err instanceof Error ? err.message : String(err);
     setOperationError(`${label}に失敗しました: ${detail}`);
   }, []);
+  /**
+   * REQ-DUAL-03c / ADR-16 — Workspace mode connection (Slice 3.2A, read-only).
+   * Resets every piece of session state tied to the previous backend so list paging refs,
+   * selection, undo history and error surfaces can never leak across the workspace boundary.
+   */
+  const resetBackendSessionState = useCallback(() => {
+    // Backend-switch session reset (REQ-DUAL-03c review hardening): EVERY piece of state
+    // derived from the previous backend must be dropped here — list session, detail,
+    // filters, bundle expansion, index-rebuild tracking — and every in-flight request
+    // generation invalidated so stale completions cannot write into the new session.
+    checkSeqRef.current += 1;
+    detailRequestSeqRef.current += 1;
+    requestSeqRef.current += 1;
+    activeListSeqRef.current += 1;
+    rebuildSyncSeqRef.current += 1;
+    rebuildSyncErrorCountRef.current = 0;
+    relativeNavSeqRef.current += 1;
+    setNavState('all');
+    setSearchInputState('');
+    setCommittedSearch('');
+    // --- list filters: the previous workspace's tag/format/color filters are meaningless
+    // against a different corpus and would silently hide the new workspace's items. ---
+    setFilterFormats([]);
+    setFilterTags([]);
+    setFilterColors([]);
+    setSelectedId(null);
+    selectedIdRef.current = null;
+    // --- detail state ---
+    const emptyHash = hashTextDeterministic('');
+    setSelectedItem(null);
+    setSelectedMarkers([]);
+    setSelectedNote('');
+    setSelectedNoteBaseHash(emptyHash);
+    selectedNoteBaseHashRef.current = emptyHash;
+    setExternalNoteConflict(null);
+    setSelectedLinks({ outgoing: [], backlinks: [] });
+    setSelectedOriginalHtml(null);
+    setFocusedMarkerId(null);
+    loadedDetailItemIdRef.current = null;
+    // --- bundle expansion / child selection ---
+    setExpandedBundleIds([]);
+    setBundleChildrenById({});
+    setActiveBundleChild(null);
+    // --- bulk selection ---
+    setCheckedIds([]);
+    lastCheckedIdRef.current = null;
+    checkedRef.current = [];
+    undoStackRef.current = clearUndoStack();
+    setUndoCount(0);
+    // --- paging / list cache ---
+    setEntriesByIndex(new Map());
+    entriesByIndexRef.current = new Map();
+    loadedPagesRef.current = new Set();
+    inFlightPagesRef.current = new Map();
+    totalCountRef.current = 0;
+    setTotalCount(0);
+    lastQueryKeyRef.current = '';
+    pendingRevealRef.current = null;
+    setRevealRow(null);
+    pendingRangeRef.current = null;
+    // --- nav/meta ---
+    setNavCounts(null);
+    setCollections([]);
+    setKnownTags([]);
+    // --- index rebuild tracking (the old backend's rebuild state is irrelevant) ---
+    setIndexRebuildStatus(null);
+    indexRebuildStatusRef.current = null;
+    prevRebuildRef.current = null;
+    setQueryCompleteness('final');
+    setProvisionalReason(null);
+    // --- errors/notices ---
+    setIngestNotice(null);
+    setOperationError(null);
+    setDetailErrorMessage(null);
+    setErrorMessage(null);
+    setStatusAnnouncement('');
+    hasLoadedMetaRef.current = false;
+  }, []);
+
+  const openLocalFolder = useCallback(async (): Promise<boolean> => {
+    if (typeof window === 'undefined' || typeof window.showDirectoryPicker !== 'function') {
+      return false;
+    }
+    const switchSeq = ++backendSwitchSeqRef.current;
+    let dirHandle: import('../adapters/fs/fsTypes').FsDirectoryHandleLite;
+    try {
+      // Receiver-sensitive: the picker is a window method — call it through `window` so
+      // Chromium never raises `TypeError: Illegal invocation`.
+      dirHandle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    } catch (err) {
+      // User cancel (AbortError) is a quiet no-op — Portable mode stays untouched.
+      if (err instanceof DOMException && err.name === 'AbortError') return false;
+      if (err instanceof Error && err.name === 'AbortError') return false;
+      reportOperationError('ローカルフォルダーとの接続', err);
+      return false;
+    }
+    let fsBackend: FsWorkspaceBackend;
+    try {
+      fsBackend = await FsWorkspaceBackend.connect(dirHandle);
+    } catch (err) {
+      reportOperationError('ローカルフォルダーとの接続', err);
+      return false;
+    }
+    if (switchSeq !== backendSwitchSeqRef.current) {
+      // Superseded while connecting (close-during-open, rapid re-open, unmount): this
+      // backend must never reach state — dispose it so its ObjectURLs/indexing die here.
+      fsBackend.dispose();
+      return false;
+    }
+    const previous = backendRef.current;
+    resetBackendSessionState();
+    backendRef.current = fsBackend;
+    setBackend(fsBackend);
+    setWorkspaceFolderName(fsBackend.folderName);
+    if (previous instanceof FsWorkspaceBackend && previous !== fsBackend) previous.dispose();
+    return true;
+  }, [reportOperationError, resetBackendSessionState]);
+
+  const closeLocalFolder = useCallback(async (): Promise<void> => {
+    const switchSeq = ++backendSwitchSeqRef.current;
+    const previous = backendRef.current;
+    resetBackendSessionState();
+    setWorkspaceFolderName(null);
+    // Portable mode resumes from a fresh MemoryBackend built on the embedded snapshot.
+    const portable = await createBackend();
+    if (switchSeq !== backendSwitchSeqRef.current) {
+      // A newer open/close won the race — leave its outcome untouched. The previous
+      // workspace backend is still ours to release. Both branches can reach this in
+      // overlapping close/open races, but dispose() is idempotent by construction
+      // (revoking an already-revoked ObjectURL is a no-op and the maps are empty).
+      if (previous instanceof FsWorkspaceBackend) previous.dispose();
+      return;
+    }
+    backendRef.current = portable;
+    setBackend(portable);
+    if (previous instanceof FsWorkspaceBackend) previous.dispose();
+  }, [resetBackendSessionState]);
 
   const dismissOperationError = useCallback(() => {
     setOperationError(null);
@@ -2464,6 +2626,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       setTheme,
       updateSettings,
       setSystemFonts,
+      openLocalFolder,
+      closeLocalFolder,
       loadSystemFonts,
       setSettingsOpen,
       setImportDialogOpen,
@@ -2665,6 +2829,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       updateMarkerNote,
       updateSettings,
       setSystemFonts,
+      openLocalFolder,
+      closeLocalFolder,
       loadSystemFonts,
     ],
   );
@@ -2677,6 +2843,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       detailErrorMessage,
       operationError,
       capabilities,
+      workspaceFolderName,
       theme,
       settings,
       leftStage,

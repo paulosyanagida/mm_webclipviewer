@@ -53,6 +53,12 @@ export interface SettingsDialogProps {
   readonly systemFonts?: readonly string[] | null;
   /** UI-4: report a queryLocalFonts result back to the controller. */
   readonly onSystemFontsLoaded?: (fonts: readonly string[]) => void;
+  /** REQ-DUAL-03c: connected workspace folder name (Slice 3.2A), null when Portable/Desktop. */
+  readonly workspaceFolderName?: string | null;
+  /** REQ-DUAL-03c: open a local workspace folder via showDirectoryPicker (Chromium only). */
+  readonly onOpenLocalFolder?: () => void;
+  /** REQ-DUAL-03c: disconnect the workspace folder and return to Portable mode. */
+  readonly onCloseLocalFolder?: () => void;
 }
 
 /**
@@ -73,6 +79,9 @@ export function SettingsDialog({
   onClearCache,
   onStartIndexRebuild,
   onOpenImportDialog,
+  workspaceFolderName = null,
+  onOpenLocalFolder,
+  onCloseLocalFolder,
   systemFonts = null,
   onSystemFontsLoaded = () => {},
 }: SettingsDialogProps) {
@@ -712,6 +721,63 @@ export function SettingsDialog({
 
             {category === 'data' && (
               <div className="vw-settings-sec">
+                {capabilities?.canOpenLocalFolder === true && (
+                  <>
+                    <div className="vw-settings-row">
+                      <span className="vw-settings-label">ローカルワークスペース</span>
+                      <div className="vw-settings-inline">
+                        {workspaceFolderName === null ? (
+                          onOpenLocalFolder && (
+                            <button
+                              type="button"
+                              className="vw-btn"
+                              disabled={busyAction !== null}
+                              onClick={() => onOpenLocalFolder()}
+                            >
+                              <span className="vw-control-label">ローカルフォルダを開く…</span>
+                            </button>
+                          )
+                        ) : (
+                          <>
+                            <span
+                              className="vw-settings-workspace-name"
+                              title={workspaceFolderName}
+                            >
+                              {workspaceFolderName}
+                            </span>
+                            {onOpenLocalFolder && (
+                              <button
+                                type="button"
+                                className="vw-btn"
+                                disabled={busyAction !== null}
+                                onClick={() => onOpenLocalFolder()}
+                              >
+                                <span className="vw-control-label">切替…</span>
+                              </button>
+                            )}
+                            {onCloseLocalFolder && (
+                              <button
+                                type="button"
+                                className="vw-btn"
+                                disabled={busyAction !== null}
+                                onClick={() => onCloseLocalFolder()}
+                              >
+                                <span className="vw-control-label">閉じる</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                      {workspaceFolderName !== null && (
+                        <p className="vw-settings-workspace-state" role="status">
+                          読取専用（書込み・取込は 3.2B で有効化）
+                        </p>
+                      )}
+                    </div>
+
+                    <hr className="vw-menu-sep" />
+                  </>
+                )}
                 <div className="vw-settings-row">
                   <span className="vw-settings-label">キャッシュ削除</span>
                   <p className="vw-settings-desc">

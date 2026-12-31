@@ -5,6 +5,12 @@ import { MoonIcon, PanelLeftIcon, SettingsIcon, SunIcon, SyncIcon, TerminalIcon 
 
 export interface TitleBarProps {
   readonly isPortable: boolean;
+  /** REQ-DUAL-03c: connected workspace folder name (`singlehtml-fs`), null in Portable/Desktop. */
+  readonly workspaceFolderName?: string | null;
+  /** REQ-DUAL-03c: whether this environment may open a local folder (Chromium FS Access). */
+  readonly canOpenLocalFolder?: boolean;
+  readonly onOpenLocalFolder?: () => void;
+  readonly onCloseLocalFolder?: () => void;
   readonly leftStage: LeftStage;
   readonly navDrawerOpen: boolean;
   readonly isCompactViewport: boolean;
@@ -24,6 +30,10 @@ export interface TitleBarProps {
  */
 function TitleBarImpl({
   isPortable,
+  workspaceFolderName = null,
+  canOpenLocalFolder = false,
+  onOpenLocalFolder,
+  onCloseLocalFolder,
   leftStage,
   navDrawerOpen,
   isCompactViewport,
@@ -105,20 +115,28 @@ function TitleBarImpl({
         <PanelLeftIcon />
       </button>
 
-      {isPortable && (
+      {(isPortable || workspaceFolderName !== null) && (
         <div className="vw-menu-anchor" ref={chipAnchorRef}>
           <button
             type="button"
             className="vw-portable-chip"
             aria-haspopup="dialog"
             aria-expanded={chipOpen}
-            aria-label="Portable mode の保存範囲"
-            title="Portable mode の保存範囲"
+            aria-label={
+              workspaceFolderName !== null
+                ? `接続中のフォルダー ${workspaceFolderName}`
+                : 'Portable mode の保存範囲'
+            }
+            title={
+              workspaceFolderName !== null
+                ? `接続中のフォルダー ${workspaceFolderName}`
+                : 'Portable mode の保存範囲'
+            }
             onClick={() => setChipOpen((v) => !v)}
           >
-            <span className="vw-control-label">Portable</span>
+            <span className="vw-control-label">{workspaceFolderName ?? 'Portable'}</span>
           </button>
-          {chipOpen && (
+          {chipOpen && workspaceFolderName === null && (
             <div
               className="vw-portable-pop"
               role="dialog"
@@ -132,6 +150,56 @@ function TitleBarImpl({
               <p>
                 新規取り込み・URL/本文編集・構造変更（コレクション作成・バンドル作成・子ページ並べ替え・リンク変更・完全削除）はこのセッション限定で永続化されません。
               </p>
+              {canOpenLocalFolder && onOpenLocalFolder && (
+                <div className="vw-portable-pop-actions">
+                  <button
+                    type="button"
+                    className="vw-btn"
+                    onClick={() => {
+                      setChipOpen(false);
+                      onOpenLocalFolder();
+                    }}
+                  >
+                    <span className="vw-control-label">ローカルフォルダを開く…</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+          {chipOpen && workspaceFolderName !== null && (
+            <div
+              className="vw-portable-pop"
+              role="dialog"
+              aria-label="接続中のワークスペースフォルダー"
+              style={popShift !== 0 ? { transform: `translateX(${popShift}px)` } : undefined}
+            >
+              <p>読取専用（書込み・取込は 3.2B で有効化）</p>
+              <div className="vw-portable-pop-actions">
+                {onOpenLocalFolder && (
+                  <button
+                    type="button"
+                    className="vw-btn"
+                    onClick={() => {
+                      setChipOpen(false);
+                      onOpenLocalFolder();
+                    }}
+                  >
+                    <span className="vw-control-label">別フォルダを開く…</span>
+                  </button>
+                )}
+                {onCloseLocalFolder && (
+                  <button
+                    type="button"
+                    className="vw-btn"
+                    onClick={() => {
+                      setChipOpen(false);
+                      onCloseLocalFolder();
+                    }}
+                  >
+                    <span className="vw-control-label">フォルダを閉じて Portable に戻る</span>
+                  </button>
+                )}
+              </div>
             </div>
           )}
         </div>
