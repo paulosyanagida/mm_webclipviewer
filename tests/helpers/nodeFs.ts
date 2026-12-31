@@ -81,7 +81,11 @@ export function createNodeFsRoot(rootAbsPath: string): FsDirectoryHandleLite {
       async getFile(): Promise<File> {
         try {
           const bytes = await readFile(absPath);
-          return new File([bytes.buffer as ArrayBuffer], name);
+          // Pass the Buffer VIEW, never its backing ArrayBuffer: Node may pool small
+          // allocations (version-dependent), in which case `bytes.buffer` spans memory
+          // beyond the file content and the read-back bytes diverge from what was
+          // written — corrupting every byte-fingerprint comparison downstream.
+          return new File([bytes], name);
         } catch {
           throw notFound('file', name);
         }
