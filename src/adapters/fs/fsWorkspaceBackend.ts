@@ -2051,6 +2051,10 @@ export class FsWorkspaceBackend implements BackendPort {
   async saveNote(itemId: string, markdown: string): Promise<void> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // Preflight BEFORE touching companion bytes: the mirror touch at the end is the
+      // conflict-detection point, and a conflict discovered only after the companion
+      // write would leave shared user data altered by a rejected operation (TD-13).
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return;
       await this.persistNoteFile(item, markdown);
@@ -2065,6 +2069,9 @@ export class FsWorkspaceBackend implements BackendPort {
   ): Promise<ConflictResolutionResult> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) throw new Error('対象アイテムが見つかりません');
       const stem = item.fileStem ?? item.id;
@@ -2108,6 +2115,9 @@ export class FsWorkspaceBackend implements BackendPort {
   async upsertMarker(marker: Marker): Promise<Marker> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(marker.itemId);
       if (!item) throw new Error('対象アイテムが見つかりません');
       await this.ensureItemContent(marker.itemId);
@@ -2126,6 +2136,9 @@ export class FsWorkspaceBackend implements BackendPort {
   async deleteMarker(itemId: string, markerId: string): Promise<void> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return;
       await this.ensureItemContent(itemId);
@@ -2139,6 +2152,9 @@ export class FsWorkspaceBackend implements BackendPort {
   async replaceMarkers(itemId: string, markers: readonly Marker[]): Promise<readonly Marker[]> {
     return this.enqueueMutation(async () => {
       this.assertLive();
+      // TD-13 preflight before any companion byte is written — a conflict found
+      // only at the mirror touch would leave shared data altered by a rejected write.
+      await this.assertSharedFilesUnchanged();
       const item = this.itemsById.get(itemId);
       if (!item) return [];
       await this.ensureItemContent(itemId);

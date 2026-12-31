@@ -547,10 +547,10 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
     #[allow(clippy::type_complexity)]
     pub fn list_companion_sync_rows(
         &self,
-    ) -> CoreResult<Vec<(String, String, String, bool, i64, i64, bool)>> {
+    ) -> CoreResult<Vec<(String, String, String, bool, i64, i64, Option<String>)>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT i.id, i.path, i.file_stem, i.link_only, i.has_note, i.quote_count,
-                    i.note_hash IS NOT NULL
+                    i.note_hash
              FROM items i ORDER BY i.id",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -561,7 +561,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
                 r.get::<_, i64>(3)? != 0,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
-                r.get::<_, i64>(6)? != 0,
+                r.get::<_, Option<String>>(6)?,
             ))
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)

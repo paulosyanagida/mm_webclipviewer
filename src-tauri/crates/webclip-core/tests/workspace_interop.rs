@@ -838,3 +838,57 @@ fn external_workspace_mode_edits_import_losslessly() {
         );
     }
 }
+
+/// Slice 3.2C review fix: replacing one non-empty note with DIFFERENT non-empty content must
+/// reindex the item — `has_note` stays true across the edit, so existence transitions alone
+/// cannot drive the FTS refresh (codex P2: stale hits for old text, misses for new text).
+#[test]
+fn companion_note_content_replacement_reindexes_fts() {
+    let dir = tempdir().expect("tempdir");
+    let id;
+    {
+        let mut ws = LibraryWorkspace::open(dir.path()).expect("open");
+        id = ingest_html(
+            &mut ws,
+            "https://example.test/note-replace",
+            "ノート差替え記事",
+            "ノート差替え本文。",
+            T1,
+        );
+        ws.save_note(&id, "初回メモ内容アルファ")
+            .expect("save note");
+    }
+
+    let (path_rel, stem) = {
+        let ws = LibraryWorkspace::open(dir.path()).expect("reopen");
+        let item = ws.get_item(&id).expect("get").expect("exists");
+        (
+            item.path.clone(),
+            item.file_stem.clone().unwrap_or_else(|| id.clone()),
+        )
+    };
+
+    // Workspace-mode style edit: REPLACE the existing non-empty note with different
+    // non-empty content, then bump the mirror exactly like the TS companion touch does.
+    let note_disk = format_note_for_disk("ノート差替え記事", "置換後メモ内容オメガ");
+    fs::write(
+        dir.path().join(format!("{path_rel}{stem}_note.md")),
+        &note_disk,
+    )
+    .expect("external note rewrite");
+    let mut mirror = read_mirror(dir.path());
+    mirror["updated_at"] = serde_json::Value::String("2026-12-15T09:30:00.000Z".into());
+    write_mirror(dir.path(), &mirror);
+
+    {
+        let ws = LibraryWorkspace::open(dir.path()).expect("sync open");
+        assert!(
+            query_ids(&ws, "all", "置換後メモ内容オメガ").contains(&id),
+            "replaced note text must hit FTS immediately after Desktop open"
+        );
+        assert!(
+            !query_ids(&ws, "all", "初回メモ内容アルファ").contains(&id),
+            "pre-replacement note text must not linger in FTS"
+        );
+    }
+}

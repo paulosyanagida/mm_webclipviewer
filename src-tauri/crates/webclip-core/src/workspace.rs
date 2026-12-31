@@ -706,7 +706,9 @@ impl LibraryWorkspace {
     fn sync_companions_from_disk(&mut self, reindex_items: bool) -> CoreResult<usize> {
         let rows = self.state.list_companion_sync_rows()?;
         let mut changed_items = 0usize;
-        for (id, path, file_stem, link_only, has_note_db, _quote_count_db, has_meta) in rows {
+        for (id, path, file_stem, link_only, has_note_db, _quote_count_db, stored_note_hash) in rows
+        {
+            let has_meta = stored_note_hash.is_some();
             let stem = if file_stem.is_empty() {
                 id.clone()
             } else {
@@ -810,15 +812,23 @@ impl LibraryWorkspace {
                 self.state.set_item_has_note(&id, actual_has_note)?;
                 item_changed = true;
             }
-            // Keep the external-edit detection triple consistent with post-sync disk truth —
-            // but ONLY for notes Desktop already manages. For unmanaged notes the absent triple
-            // is itself the conflict-safe patch-export signal (patch_lazy_baseline): fabricating
-            // one here would silently convert every externally written note into a trusted
-            // baseline and break conflict-safe export.
+            // Content-only edits must reindex too: replacing one non-empty note with another
+            // leaves `has_note` true, so existence transitions alone can never drive the FTS
+            // refresh — the stale note text would keep hitting search and the new text never
+            // would. Managed notes carry a hash triple, so compare before overwriting it.
+            // Unmanaged (externally written) notes have no baseline BY DESIGN — the absent
+            // triple is the conflict-safe patch-export signal — so content replacement is
+            // undetectable there and the note is conservatively treated as changed. The cost
+            // is bounded: this scan only runs after an external catalog/mirror change.
             if has_meta {
                 let note_hash = hash_text_deterministic(&note_text);
+                if stored_note_hash.as_deref() != Some(note_hash.as_str()) {
+                    item_changed = true;
+                }
                 self.state
                     .set_item_note_meta(&id, &note_hash, note_size, note_mtime_ns)?;
+            } else if actual_has_note && has_note_db != 0 {
+                item_changed = true;
             }
 
             if item_changed {

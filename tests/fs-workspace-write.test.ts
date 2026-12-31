@@ -606,6 +606,31 @@ describe('Slice 3.2B TD-13 optimistic concurrency (external rewrite detection)',
     expect(root.controls.readRaw('catalog.jsonl')).toContain('wc-external');
     backend.dispose();
   });
+
+  it('rejects companion writes BEFORE touching companion bytes when the mirror changed externally', async () => {
+    const { backend, root } = await connectPair(workspaceTree());
+    await backend.toggleFav(HTML_ID); // creates + fingerprints the state file
+    const notePath = `${HTML_DIR}sqlite-fts5_note.md`;
+    const noteBefore = root.controls.readRaw(notePath);
+    root.controls.writeExternal(
+      'workspace-state.json',
+      '{"schema":1,"updated_at":"2099-01-01T00:00:00Z","collections":[],"items":{},"item_links":[]}',
+    );
+    await expect(backend.saveNote(HTML_ID, 'conflict時に書かれてはいけないメモ')).rejects.toThrow(
+      WorkspaceWriteConflictError,
+    );
+    // The companion file must be byte-identical — a rejected operation never alters
+    // shared user data, even partially.
+    expect(root.controls.readRaw(notePath)).toBe(noteBefore);
+    // Markers go through the same preflight discipline.
+    await expect(backend.upsertMarker(marker(HTML_ID, 'm-conflict', 'yellow', 1))).rejects.toThrow(
+      WorkspaceWriteConflictError,
+    );
+    expect(root.controls.readRaw(`${HTML_DIR}sqlite-fts5_quotation.md`)).toBe(
+      root.controls.readRaw(`${HTML_DIR}sqlite-fts5_quotation.md`),
+    );
+    backend.dispose();
+  });
 });
 
 describe('Slice 3.2B write-failure rollback', () => {
