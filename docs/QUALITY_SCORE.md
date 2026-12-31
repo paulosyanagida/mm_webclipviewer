@@ -47,3 +47,4 @@
 - PDF 矩形マーカー `pdf-rect:p=<1..N>;x/y/w/h=<0..1>`（正規化座標）は `_quotation.md`（TS/Rust 往復・encodeURIComponent 経路）と `state.db.markers` をスキーマ変更なしで往復。12 色オーバーレイ・ドラッグ作成・矩形クリック引用フォーカス・ズーム 75–150% 比例追従・アンカー未特定バナー＋再指定を両ランタイム E2E で実証。Preview 型 1 列サムネイル（アウトラインタブ統合）のクリックジャンプも実証
 - `tests/pdf-viewer.test.ts`：アンカー encode/decode/clamp/不正値拒否・未特定判定・ページ入力クランプ・48p ジェネレーター妥当性・`FsWorkspaceBackend.getOriginalBinary`（原本読取＋トラバーサル拒否）・コンパニオン往復を含む 13/13 通過
 - 未検収のまま維持：macOS 実機 `.app` での PDF 描画・Worker 起動確認（dev-shell を含む実 WKWebView 検収未実施）、スクリーンリーダー実機読み上げ、狭幅実タッチ。グレードは引き続き **B+** を維持（実機未検収項目が残るため）
+- 計測分離（表明の緩和ではない）：CI では pdf.js レンダリングを伴う E2E と 30k SLA 計測が同一ランナーで並走し CPU 競合で誤判定したため、`pnpm test:e2e` を非 SLA スイート → SLA スイートの 2 起動直列化へ改修し SLA 計測を構造的に隔離（閾値・表明は不変。分離後の本ブランチ単独計測は warmSearchP95 16.0ms / 14.5ms で後退なし）
