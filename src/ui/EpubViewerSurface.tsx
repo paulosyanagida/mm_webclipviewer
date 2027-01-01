@@ -191,7 +191,7 @@ export function EpubViewerSurface({
     if (!article) return;
     if (pending.focusMarkerId) {
       const el = article.querySelector(`[data-marker-id="${pending.focusMarkerId}"]`);
-      if (el) {
+      if (el && typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ block: 'center' });
         pendingScrollRef.current = {};
         return;
@@ -201,16 +201,17 @@ export function EpubViewerSurface({
       const escaped =
         typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(pending.fragment) : pending.fragment;
       const el = article.querySelector(`#${escaped}`);
-      if (el) {
+      if (el && typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ block: 'start' });
         pendingScrollRef.current = {};
         return;
       }
     }
     if (pending.fragment !== undefined || pending.focusMarkerId !== undefined) {
-      // Chapter switch without a resolvable target — top of the chapter, per contract.
-      if (pending.fragment || pending.focusMarkerId) {
-        scrollRef.current?.scrollTo({ top: 0 });
+      // Every dispatched jump lands at the top of the chapter unless a fragment or
+      // focused marker claimed the scroll position above (REQ-DOC-04 contract).
+      if (typeof scrollRef.current?.scrollTo === 'function') {
+        scrollRef.current.scrollTo({ top: 0 });
       }
       pendingScrollRef.current = {};
     }
@@ -231,7 +232,9 @@ export function EpubViewerSurface({
       setChapterHtml(null); // loading gate — never flash the previous chapter
     } else {
       // Same chapter: no re-render will occur, so the scroll pass must run directly.
-      scrollRef.current?.scrollTo({ top: 0 });
+      if (typeof scrollRef.current?.scrollTo === 'function') {
+        scrollRef.current.scrollTo({ top: 0 });
+      }
       requestAnimationFrame(() => performPendingScroll());
     }
   }, [jumpTarget, loadState, chapters.length, currentChapter, performPendingScroll, scrollRef]);
@@ -298,20 +301,6 @@ export function EpubViewerSurface({
 
     performPendingScroll();
   }, [chapterHtml, markers, currentChapter, loadState, performPendingScroll]);
-
-  // Click delegation for highlight → quotes-tab focus.
-  useEffect(() => {
-    const article = articleRef.current;
-    if (!article) return;
-    const handler = (ev: Event) => {
-      const target = (ev.target as Element | null)?.closest?.('.vw-epub-hl');
-      if (!target) return;
-      const markerId = (target as HTMLElement).dataset.markerId;
-      if (markerId) onFocusMarker(markerId);
-    };
-    article.addEventListener('click', handler);
-    return () => article.removeEventListener('click', handler);
-  }, [onFocusMarker]);
 
   // ---- Selection → CFI toolbar ---------------------------------------------------
   const inspectSelection = useCallback(() => {
@@ -475,6 +464,13 @@ export function EpubViewerSurface({
           // biome-ignore lint/a11y/noNoninteractiveTabindex: REQ-DOC-03d — the reading surface must be keyboard-focusable so scroll keys and screen-reader navigation can land on the chapter itself.
           tabIndex={0}
           onMouseUp={handleArticleMouseUp}
+          onClick={(e) => {
+            // Highlight clicks focus the quotes-tab entry. React synthetic events bubble
+            // out of the sanitized innerHTML content — no manual listener lifecycle.
+            const hl = (e.target as Element | null)?.closest?.('.vw-epub-hl') as HTMLElement | null;
+            const markerId = hl?.dataset?.markerId;
+            if (markerId) onFocusMarker(markerId);
+          }}
           // biome-ignore lint/security/noDangerouslySetInnerHtml: the EPUB core layer sanitizes upstream — DOMPurify active-content stripping plus a deterministic zero-network pass (REQ-INGEST-03/REQ-DUAL-02) — before anything reaches this sink.
           dangerouslySetInnerHTML={{ __html: chapterHtml }}
         />
