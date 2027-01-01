@@ -200,6 +200,15 @@ export interface ViewerState {
   readonly pdfCurrentPage: number;
   /** Ephemeral jump request: the PDF surface scrolls whenever `seq` increments. */
   readonly pdfJumpTarget: { readonly page: number; readonly seq: number } | null;
+  /** 1-based current EPUB chapter reported by the surface (Slice 4B, REQ-DOC-04). */
+  readonly epubCurrentChapter: number;
+  /** Ephemeral EPUB jump request — seq increments monotonically per dispatch. */
+  readonly epubJumpTarget: {
+    readonly chapter: number;
+    readonly seq: number;
+    readonly fragment?: string | null;
+    readonly focusMarkerId?: string | null;
+  } | null;
   readonly filterFormats: readonly ClipFormat[];
   readonly filterTags: readonly string[];
   readonly filterColors: readonly MarkerColor[];
@@ -351,6 +360,11 @@ export interface ViewerActions {
   readonly getOriginalBinary: (itemId: string) => Promise<Uint8Array | null>;
   readonly setPdfCurrentPage: (page: number) => void;
   readonly jumpToPdfPage: (page: number) => void;
+  readonly setEpubCurrentChapter: (chapter: number) => void;
+  readonly jumpToEpubChapter: (
+    chapter: number,
+    opts?: { fragment?: string | null; focusMarkerId?: string | null },
+  ) => void;
   readonly deleteMarker: (itemId: string, markerId: string) => Promise<boolean>;
   readonly deleteAllMarkers: (itemId: string) => Promise<boolean>;
   readonly saveNote: (
@@ -491,6 +505,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   // Monotonic jump sequence: resetting the target on document switch must never restart
   // the numbering — a reused seq would be discarded by the surface's jump guard.
   const pdfJumpSeqRef = useRef(0);
+  const [epubCurrentChapter, setEpubCurrentChapterState] = useState(1);
+  const [epubJumpTarget, setEpubJumpTarget] = useState<{
+    chapter: number;
+    seq: number;
+    fragment?: string | null;
+    focusMarkerId?: string | null;
+  } | null>(null);
+  const epubJumpSeqRef = useRef(0);
   const [filterFormats, setFilterFormats] = useState<readonly ClipFormat[]>([]);
   const [filterTags, setFilterTags] = useState<readonly string[]>([]);
   const [filterColors, setFilterColors] = useState<readonly MarkerColor[]>([]);
@@ -812,6 +834,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
     // PDF viewer session state belongs to the previous backend session (Slice 4A).
     setPdfCurrentPageState(1);
     setPdfJumpTarget(null);
+    setEpubCurrentChapterState(1);
+    setEpubJumpTarget(null);
     hasLoadedMetaRef.current = false;
   }, []);
 
@@ -1638,15 +1662,34 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setPdfJumpTarget({ page, seq: pdfJumpSeqRef.current });
   }, []);
 
+  const setEpubCurrentChapter = useCallback((chapter: number) => {
+    setEpubCurrentChapterState((prev) => (prev === chapter ? prev : chapter));
+  }, []);
+
+  const jumpToEpubChapter = useCallback(
+    (chapter: number, opts?: { fragment?: string | null; focusMarkerId?: string | null }) => {
+      epubJumpSeqRef.current += 1;
+      setEpubJumpTarget({
+        chapter,
+        seq: epubJumpSeqRef.current,
+        fragment: opts?.fragment ?? null,
+        focusMarkerId: opts?.focusMarkerId ?? null,
+      });
+    },
+    [],
+  );
+
   // Every selection change — list auto-selection, reveal, keyboard navigation, manual
   // clicks alike — funnels through this render-time adjustment (the React-endorsed
   // pattern for derived state): page cursor and pending jump belong to the previously
   // open document and can never leak into the next one, not even for one render.
-  const [prevPdfSelectedId, setPrevPdfSelectedId] = useState<string | null>(null);
-  if (prevPdfSelectedId !== selectedId) {
-    setPrevPdfSelectedId(selectedId);
+  const [prevDocSelectedId, setPrevDocSelectedId] = useState<string | null>(null);
+  if (prevDocSelectedId !== selectedId) {
+    setPrevDocSelectedId(selectedId);
     setPdfCurrentPageState(1);
     setPdfJumpTarget(null);
+    setEpubCurrentChapterState(1);
+    setEpubJumpTarget(null);
   }
 
   const getOriginalBinary = useCallback(
@@ -2801,6 +2844,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       getOriginalBinary,
       setPdfCurrentPage,
       jumpToPdfPage,
+      setEpubCurrentChapter,
+      jumpToEpubChapter,
       updateMarkerNote: guardVoidAction('引用メモ保存', updateMarkerNote, reportOperationError),
       deleteMarker: guardVoidAction('引用削除', deleteMarker, reportOperationError),
       deleteAllMarkers: guardVoidAction('引用の一括削除', deleteAllMarkers, reportOperationError),
@@ -2838,6 +2883,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       adjustImageZoom,
       getOriginalBinary,
       jumpToPdfPage,
+      setEpubCurrentChapter,
+      jumpToEpubChapter,
       setPdfCurrentPage,
       updateMarkerAnchor,
       announce,
@@ -2954,6 +3001,8 @@ export function useViewerController(injectedBackend?: BackendPort): {
       imageZoom,
       pdfCurrentPage,
       pdfJumpTarget,
+      epubCurrentChapter,
+      epubJumpTarget,
       filterFormats,
       filterTags,
       filterColors,

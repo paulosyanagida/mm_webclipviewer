@@ -84,8 +84,7 @@ export async function prepareChapterHtml(
   xhtml: string,
   deps: PrepareChapterDeps = {},
 ): Promise<PreparedChapter> {
-  const createObjectUrl =
-    deps.createObjectUrl ?? ((blob: Blob) => URL.createObjectURL(blob));
+  const createObjectUrl = deps.createObjectUrl ?? ((blob: Blob) => URL.createObjectURL(blob));
   const imagePaths = collectChapterImagePaths(xhtml, baseDir);
   const objectUrlByPath = new Map<string, string>();
   const objectUrls: string[] = [];
@@ -103,6 +102,10 @@ export async function prepareChapterHtml(
     }),
   );
 
-  const html = sanitizeChapterHtml(xhtml, baseDir, (archivePath) => objectUrlByPath.get(archivePath) ?? null);
+  const html = sanitizeChapterHtml(
+    xhtml,
+    baseDir,
+    (archivePath) => objectUrlByPath.get(archivePath) ?? null,
+  );
   return { html, objectUrls };
 }

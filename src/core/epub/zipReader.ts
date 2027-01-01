@@ -64,7 +64,10 @@ function singleChunkStream(data: Uint8Array): ReadableStream<Uint8Array> {
 }
 
 async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
-  const ds = new DecompressionStream('deflate-raw') as unknown as ReadableWritablePair<Uint8Array, Uint8Array>;
+  const ds = new DecompressionStream('deflate-raw') as unknown as ReadableWritablePair<
+    Uint8Array,
+    Uint8Array
+  >;
   const stream = singleChunkStream(data).pipeThrough(ds);
   const buf = await new Response(stream).arrayBuffer();
   return new Uint8Array(buf);
@@ -110,9 +113,7 @@ export async function openZipArchive(bytes: Uint8Array): Promise<ZipOpenResult> 
       const commentLength = readU16(view, cursor + 32);
       const localHeaderOffset = readU32(view, cursor + 42);
       if (cursor + 46 + nameLength > bytes.length) return fail('entry name truncated');
-      const name = new TextDecoder().decode(
-        bytes.subarray(cursor + 46, cursor + 46 + nameLength),
-      );
+      const name = new TextDecoder().decode(bytes.subarray(cursor + 46, cursor + 46 + nameLength));
       if (!isSafeEntryName(name)) return fail(`unsafe entry path: ${name}`);
       if (method !== 0 && method !== 8) return fail(`unsupported method ${method}`);
       if (uncompressedSize > MAX_ENTRY_UNCOMPRESSED) {

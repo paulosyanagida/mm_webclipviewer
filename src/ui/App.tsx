@@ -1,4 +1,5 @@
 import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
+import { parseEpubCfi } from '../core/epub/epubCfi';
 import type { BackendPort } from '../core/ports/backend';
 import type { BundleChild, MarkerColor } from '../core/types/clip';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
@@ -469,6 +470,18 @@ export function App({ backend }: AppProps) {
     },
     [actions, activeItemId],
   );
+
+  // Quote-click anchor jumps (REQ-DOC-03d): EPUB CFI anchors hop across chapters —
+  // the surface scrolls the freshly painted highlight into view after the switch.
+  const handleQuoteAnchorJump = useCallback(
+    (marker: { anchor: string; id: string }) => {
+      const parsed = parseEpubCfi(marker.anchor);
+      if (parsed) {
+        actions.jumpToEpubChapter(parsed.chapterIndex + 1, { focusMarkerId: marker.id });
+      }
+    },
+    [actions],
+  );
   const handleUndo = useCallback(() => void actions.undo(), [actions]);
   const handleCopyUrl = useCallback((url: string) => copyText(url, 'URL'), [copyText]);
   const handleRevealInFinder = useCallback(
@@ -511,6 +524,9 @@ export function App({ backend }: AppProps) {
           getOriginalBinary: actions.getOriginalBinary,
           pdfCurrentPage: state.pdfCurrentPage,
           onJumpToPdfPage: actions.jumpToPdfPage,
+          epubCurrentChapter: state.epubCurrentChapter,
+          onJumpToEpubChapter: actions.jumpToEpubChapter,
+          onQuoteAnchorJump: handleQuoteAnchorJump,
           onCheckExternalNoteChange: actions.checkExternalNoteChange,
           onResolveExternalConflict: actions.resolveExternalConflict,
           onOpenExternalEditor: actions.openExternalEditor,
@@ -699,6 +715,10 @@ export function App({ backend }: AppProps) {
               pdfJumpTarget={state.pdfJumpTarget}
               onPdfCurrentPageChange={actions.setPdfCurrentPage}
               onJumpToPdfPage={actions.jumpToPdfPage}
+              epubCurrentChapter={state.epubCurrentChapter}
+              epubJumpTarget={state.epubJumpTarget}
+              onEpubCurrentChapterChange={actions.setEpubCurrentChapter}
+              onJumpToEpubChapter={actions.jumpToEpubChapter}
               onUndo={handleUndo}
               onCopyUrl={handleCopyUrl}
               onRevealInFinder={handleRevealInFinder}

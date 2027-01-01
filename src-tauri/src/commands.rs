@@ -954,6 +954,72 @@ mod tests {
             other => panic!("expected raw binary response, got {other:?}"),
         }
 
+        // 1b. EPUB originals round-trip byte-exactly through the same pipeline
+        // (REQ-DOC-03d, Slice 4B) — a second item ingested as ClipFormat::Epub stores
+        // its payload as `original.epub` and reads back identically.
+        let epub_bytes: Vec<u8> = (0..2048u32).map(|i| (i % 149) as u8).collect();
+        let epub_token: String = get_ipc_response(
+            &webview,
+            ipc_request(
+                "begin_ingest_asset",
+                InvokeBody::Json(serde_json::json!({ "sizeBytes": epub_bytes.len() })),
+            ),
+        )
+        .expect("begin epub staged asset")
+        .deserialize()
+        .expect("epub token response");
+        let epub_token_bytes = epub_token.as_bytes();
+        let mut epub_frame = Vec::with_capacity(1 + epub_token_bytes.len() + epub_bytes.len());
+        epub_frame.push(epub_token_bytes.len() as u8);
+        epub_frame.extend_from_slice(epub_token_bytes);
+        epub_frame.extend_from_slice(&epub_bytes);
+        get_ipc_response(
+            &webview,
+            ipc_request("append_ingest_asset_chunk", InvokeBody::Raw(epub_frame)),
+        )
+        .expect("append epub raw chunk");
+        let epub_input = IngestClipInput {
+            title: "Binary readback EPUB".into(),
+            url: "file:///local/readback.epub".into(),
+            format: ClipFormat::Epub,
+            collection: None,
+            tags: None,
+            body: Some("EPUB の抽出本文".into()),
+            original_html: None,
+            excerpt: Some("EPUB".into()),
+            size_bytes: Some(epub_bytes.len() as u64),
+            file_name: Some("readback.epub".into()),
+            asset_token: Some(epub_token),
+            link_only: None,
+            failure_reason: None,
+            duplicate_policy: DuplicatePolicy::CreateNew,
+        };
+        let epub_result: IngestClipResult = get_ipc_response(
+            &webview,
+            ipc_request(
+                "ingest_clip",
+                InvokeBody::Json(serde_json::json!({ "input": epub_input })),
+            ),
+        )
+        .expect("ingest epub with staged token")
+        .deserialize()
+        .expect("epub ingest response");
+        assert_eq!(epub_result.status, "created");
+        let epub_response = get_ipc_response(
+            &webview,
+            ipc_request(
+                "read_clip_binary",
+                InvokeBody::Json(
+                    serde_json::json!({ "itemId": epub_result.item.id, "relPath": "original.epub" }),
+                ),
+            ),
+        )
+        .expect("read_clip_binary epub ok response");
+        match epub_response {
+            tauri::ipc::InvokeResponseBody::Raw(bytes) => assert_eq!(bytes, epub_bytes),
+            other => panic!("expected raw binary response for epub, got {other:?}"),
+        }
+
         // 2. Missing asset surfaces the distinguishable not-found error.
         let missing = get_ipc_response(
             &webview,

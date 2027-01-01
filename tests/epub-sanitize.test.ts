@@ -25,7 +25,17 @@ describe('sanitizeChapterHtml — active-content removal (REQ-INGEST-03)', () =>
         `<meta http-equiv="refresh" content="0"/><svg><foreignObject><p>nested</p></foreignObject></svg>`,
     );
     expect(out).toContain('keep');
-    for (const tag of ['script', 'iframe', 'object', 'embed', 'form', 'link', 'base', 'meta', 'foreignObject']) {
+    for (const tag of [
+      'script',
+      'iframe',
+      'object',
+      'embed',
+      'form',
+      'link',
+      'base',
+      'meta',
+      'foreignObject',
+    ]) {
       expect(out.toLowerCase()).not.toContain(`<${tag.toLowerCase()}`);
     }
     // The style element from the document head must never reach the output either.
@@ -50,7 +60,20 @@ describe('sanitizeChapterHtml — active-content removal (REQ-INGEST-03)', () =>
       `<h1 id="top">Heading</h1><p>para <em>em</em> <strong>strong</strong> <ruby>漢<rt>かん</rt></ruby></p>` +
         `<ul><li>item</li></ul><blockquote>quote</blockquote><pre>pre</pre><table><tr><td>cell</td></tr></table>`,
     );
-    for (const tag of ['h1', 'p', 'em', 'strong', 'ruby', 'rt', 'ul', 'li', 'blockquote', 'pre', 'table', 'td']) {
+    for (const tag of [
+      'h1',
+      'p',
+      'em',
+      'strong',
+      'ruby',
+      'rt',
+      'ul',
+      'li',
+      'blockquote',
+      'pre',
+      'table',
+      'td',
+    ]) {
       expect(out).toContain(`<${tag}`);
     }
     expect(out).toContain('id="top"');

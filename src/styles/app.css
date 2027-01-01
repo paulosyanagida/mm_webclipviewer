@@ -3149,6 +3149,226 @@ button {
   }
 }
 
+/* ---------------------------------------------------------------------------
+ * EPUB reading surface (REQ-DOC-03d / REQ-DOC-04 / REQ-INSP-02, Slice 4B)
+ * Chapter-at-a-time reading in the shared reading/* typography — same tokens,
+ * same reading-font integration as .vw-doc-article, never any raw values.
+ * ------------------------------------------------------------------------- */
+
+.vw-epub-scroll {
+  position: relative;
+  overflow-y: auto;
+  overflow-x: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+.vw-epub-page {
+  max-inline-size: min(
+    100%,
+    calc(var(--reading-size, var(--typescale-reading-body-size, 17px)) * 40)
+  );
+  margin-inline: auto;
+  padding: 28px 24px 64px;
+  font-size: var(--reading-size, var(--typescale-reading-body-size, 17px));
+  line-height: 1.8;
+  line-break: strict;
+  text-wrap: pretty;
+  color: var(--text-secondary);
+  overflow-wrap: break-word;
+}
+
+/* UI-4 reading-font integration (ADR-13/14/15): identical to .vw-doc-article —
+   the family swap reaches the reading body only, never the UI chrome. */
+[data-reading-font="serif"] .vw-epub-page {
+  font-family: var(--font-serif);
+}
+
+[data-reading-font="custom"] .vw-epub-page {
+  font-family: var(--reading-font-custom, var(--font-ui)), var(--font-ui);
+}
+
+.vw-epub-page h1,
+.vw-epub-page h2,
+.vw-epub-page h3,
+.vw-epub-page h4 {
+  color: var(--text-primary);
+  line-height: 1.4;
+  margin-block: 1.4em 0.6em;
+}
+
+.vw-epub-page p {
+  margin-block: 0 1em;
+}
+
+.vw-epub-page img {
+  max-inline-size: 100%;
+  block-size: auto;
+}
+
+.vw-epub-page ul,
+.vw-epub-page ol {
+  padding-inline-start: 1.6em;
+  margin-block: 0 1em;
+}
+
+.vw-epub-page blockquote {
+  margin-inline: 0;
+  padding-inline-start: 1em;
+  border-inline-start: 3px solid var(--border-control);
+  color: var(--text-tertiary, var(--text-secondary));
+}
+
+.vw-epub-page pre,
+.vw-epub-page code {
+  font-family: var(--font-mono);
+}
+
+.vw-epub-page pre {
+  overflow-x: auto;
+  padding: 12px;
+  background: var(--surface-sunken);
+  border-radius: var(--radius-control, 6px);
+}
+
+/* Inline CFI highlights — identical color semantics to .vw-mark in markdown bodies. */
+.vw-epub-hl {
+  color: inherit;
+  border-radius: var(--radius-small, 2px);
+  padding: 0 1px;
+  cursor: pointer;
+}
+
+.vw-epub-hl.c-yellow {
+  background: var(--highlight-amber);
+}
+.vw-epub-hl.c-orange {
+  background: color-mix(in srgb, var(--marker-orange) 24%, transparent);
+}
+.vw-epub-hl.c-red {
+  background: var(--state-bg-error);
+}
+.vw-epub-hl.c-pink {
+  background: var(--highlight-pink);
+}
+.vw-epub-hl.c-purple {
+  background: var(--highlight-violet);
+}
+.vw-epub-hl.c-indigo {
+  background: color-mix(in srgb, var(--marker-indigo) 24%, transparent);
+}
+.vw-epub-hl.c-blue {
+  background: color-mix(in srgb, var(--marker-blue) 24%, transparent);
+}
+.vw-epub-hl.c-cyan {
+  background: color-mix(in srgb, var(--marker-cyan) 24%, transparent);
+}
+.vw-epub-hl.c-teal {
+  background: color-mix(in srgb, var(--marker-teal) 24%, transparent);
+}
+.vw-epub-hl.c-green {
+  background: color-mix(in srgb, var(--marker-green) 24%, transparent);
+}
+.vw-epub-hl.c-brown {
+  background: color-mix(in srgb, var(--marker-brown) 24%, transparent);
+}
+.vw-epub-hl.c-gray {
+  background: color-mix(in srgb, var(--marker-gray) 24%, transparent);
+}
+
+/* Selection-time 12-color creation toolbar — anchored inside the scroll container,
+   flipped right-aligned near the edge so it never clips (mirror of the PDF contract). */
+.vw-epub-create-toolbar {
+  position: absolute;
+  z-index: var(--layer-popover, 40);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: var(--radius-overlay, 12px);
+  border: 1px solid var(--border-control);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-4);
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+/* Unresolved-anchor banner — sticky so it stays visible anywhere in the chapter. */
+.vw-epub-anchor-banner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: var(--layer-popover, 40);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--surface-elevated);
+  border-bottom: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-small-size, 12px);
+}
+
+.vw-epub-anchor-banner.is-armed {
+  color: var(--text-primary);
+}
+
+.vw-epub-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40vh;
+  color: var(--text-tertiary, var(--text-secondary));
+  font-size: var(--typescale-ui-small-size, 12px);
+}
+
+.vw-epub-fallback {
+  padding: 12px 24px;
+  background: var(--surface-sunken);
+  border-bottom: 1px solid var(--border-control);
+  color: var(--text-secondary);
+  font-size: var(--typescale-ui-small-size, 12px);
+}
+
+.vw-epub-fallback-note {
+  margin: 0;
+}
+
+/* Quote-card anchor jump: the quote text is a button now — inherit the reading
+   typography instead of the UA button chrome, keep the boxless quote look. */
+.vw-qquote-jump {
+  display: block;
+  inline-size: 100%;
+  text-align: start;
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: none;
+  padding: 0;
+  cursor: pointer;
+  white-space: pre-wrap;
+}
+
+/* Narrow widths: the reading measure already caps the line — shrink padding only. */
+@media (max-width: 480px) {
+  .vw-epub-page {
+    padding: 20px 16px 56px;
+  }
+}
+
+@media (pointer: coarse) {
+  .vw-epub-create-toolbar .vw-swatch-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  .vw-epub-anchor-banner .vw-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
 /* Native <dialog role="alertdialog"> Permanent Delete Confirmation (REQ-MGMT-02) */
 dialog.vw-alert-dialog {
   margin: auto;

@@ -27,11 +27,19 @@ describe('epubCfi — encode/parse round-trip', () => {
   });
 
   it('rejects invalid input at encode time with null', () => {
-    expect(encodeEpubCfi({ chapterIndex: -1, path: [2, 1], startOffset: 0, endOffset: 1 })).toBeNull();
+    expect(
+      encodeEpubCfi({ chapterIndex: -1, path: [2, 1], startOffset: 0, endOffset: 1 }),
+    ).toBeNull();
     expect(encodeEpubCfi({ chapterIndex: 0, path: [], startOffset: 0, endOffset: 1 })).toBeNull();
-    expect(encodeEpubCfi({ chapterIndex: 0, path: [2, 2], startOffset: 0, endOffset: 1 })).toBeNull(); // final step must be odd (text)
-    expect(encodeEpubCfi({ chapterIndex: 0, path: [2, 1], startOffset: -1, endOffset: 1 })).toBeNull();
-    expect(encodeEpubCfi({ chapterIndex: 0, path: [2, 1], startOffset: 5, endOffset: 4 })).toBeNull();
+    expect(
+      encodeEpubCfi({ chapterIndex: 0, path: [2, 2], startOffset: 0, endOffset: 1 }),
+    ).toBeNull(); // final step must be odd (text)
+    expect(
+      encodeEpubCfi({ chapterIndex: 0, path: [2, 1], startOffset: -1, endOffset: 1 }),
+    ).toBeNull();
+    expect(
+      encodeEpubCfi({ chapterIndex: 0, path: [2, 1], startOffset: 5, endOffset: 4 }),
+    ).toBeNull();
   });
 
   it('rejects malformed cfi strings at parse time with null', () => {
@@ -77,10 +85,7 @@ describe('epubCfi — _quotation.md byte-exact round-trip (zero schema change)',
 
 describe('epubCfi — DOM integration', () => {
   function chapterDom(body: string): Element {
-    const doc = new DOMParser().parseFromString(
-      `<html><body>${body}</body></html>`,
-      'text/html',
-    );
+    const doc = new DOMParser().parseFromString(`<html><body>${body}</body></html>`, 'text/html');
     return doc.body;
   }
 

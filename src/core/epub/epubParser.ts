@@ -85,7 +85,8 @@ function findTocNavElement(doc: Document): Element | null {
   // attribute shows up as `epub:type` in XML parsing — match leniently because some
   // real-world books misplace it.
   for (const nav of Array.from(doc.getElementsByTagName('nav'))) {
-    const type = nav.getAttribute('epub:type') ?? nav.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type');
+    const type =
+      nav.getAttribute('epub:type') ?? nav.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type');
     if (type && type.split(/\s+/).includes('toc')) return nav;
   }
   // Single-nav documents are the toc by construction.
@@ -93,7 +94,7 @@ function findTocNavElement(doc: Document): Element | null {
   return navs.length === 1 ? (navs.item(0) ?? null) : null;
 }
 
-function textOf(el: Element | null): string {
+function textOf(el: Element | null | undefined): string {
   return (el?.textContent ?? '').replace(/\s+/g, ' ').trim();
 }
 
@@ -122,12 +123,7 @@ function walkNavList(
       const childOl = Array.from(li.children).find((c) => c.tagName.toLowerCase() === 'ol');
       const children =
         level < 3 && childOl
-          ? walkNavList(
-              childOl as Element,
-              (level + 1) as 1 | 2 | 3,
-              baseDir,
-              chapterIndexByPath,
-            )
+          ? walkNavList(childOl as Element, (level + 1) as 1 | 2 | 3, baseDir, chapterIndexByPath)
           : [];
       nodes.push({ label, chapterIndex, fragment, level, children });
     }
