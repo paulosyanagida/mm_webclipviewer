@@ -49,7 +49,6 @@
 - 未検収のまま維持：macOS 実機 `.app` での PDF 描画・Worker 起動確認（dev-shell を含む実 WKWebView 検収未実施）、スクリーンリーダー実機読み上げ、狭幅実タッチ。グレードは引き続き **B+** を維持（実機未検収項目が残るため）
 - 計測分離（表明の緩和ではない）：CI では pdf.js レンダリングを伴う E2E と 30k SLA 計測が同一ランナーで並走し CPU 競合で誤判定したため、`pnpm test:e2e` を非 SLA スイート → SLA スイートの 2 起動直列化へ改修し SLA 計測を構造的に隔離（閾値・表明は不変。分離後の本ブランチ単独計測は warmSearchP95 16.0ms / 14.5ms で後退なし）
 
-
 ### Slice 4A 最終修正ラウンド（Codex Review 全 7 スレッド＋独立監査バグ）実測エビデンス
 
 - Desktop CSP に `worker-src 'self' blob:` を追加（`script-src 'self'` 維持・外部オリジン/`unsafe-eval` 非開放）— Blob URL 起動の pdf.js モジュール Worker がデスクトップランタイムでブロックされる経路を遮断。CSP 構文解析単体テストで Red(13/14)→Green(14/14) を実測
