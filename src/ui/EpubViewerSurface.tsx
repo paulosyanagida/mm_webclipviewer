@@ -457,6 +457,7 @@ export function EpubViewerSurface({
           章を読み込んでいます…
         </div>
       ) : (
+        // biome-ignore lint/a11y/useKeyWithClickEvents: click targets are highlight spans inside sanitized generated content, not the article itself — keyboard users reach the same quotes through the fully keyboard-operable quotes tab.
         <article
           ref={articleRef}
           className="vw-epub-page"
