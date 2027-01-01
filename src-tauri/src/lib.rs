@@ -70,6 +70,7 @@ pub fn run() {
             commands::search_link_candidates,
             commands::get_item,
             commands::get_original_html,
+            commands::read_clip_binary,
             commands::get_markers,
             commands::get_note,
             commands::get_bundle_children,

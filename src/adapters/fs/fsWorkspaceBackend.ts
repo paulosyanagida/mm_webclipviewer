@@ -1028,6 +1028,27 @@ export class FsWorkspaceBackend implements BackendPort {
     return url;
   }
 
+  /**
+   * Original binary payload for the PDF/EPUB advanced viewers (REQ-DOC-03d, Slice 4A).
+   * Reads `<clipDir>/original.pdf|original.epub` through the same traversal-validated
+   * `readBinaryFile` path as every other workspace file — never IndexedDB.
+   */
+  async getOriginalBinary(itemId: string): Promise<Uint8Array | null> {
+    const item = this.itemsById.get(itemId);
+    if (!item?.path || !splitSafeRelativePath(item.path)) return null;
+    // item.path canonically ends with '/' but nothing enforces it — normalize so a
+    // trailing-slash-less path never produces 'clips/abcoriginal.pdf' lookups.
+    const baseDir = item.path.replace(/\/+$/, '');
+    for (const name of ['original.pdf', 'original.epub']) {
+      const file = await readBinaryFile(this.root, `${baseDir}/${name}`);
+      if (file) {
+        // Defensive copy semantics come free here: arrayBuffer() always allocates fresh.
+        return new Uint8Array(await file.arrayBuffer());
+      }
+    }
+    return null;
+  }
+
   async getOriginalHtml(itemId: string): Promise<string | null> {
     const item = this.itemsById.get(itemId);
     if (!item) return null;

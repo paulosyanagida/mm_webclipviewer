@@ -93,6 +93,7 @@ export interface TauriIpcBindings {
   searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
+  getOriginalBinary(itemId: string): Promise<Uint8Array | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
   getItemLinks(itemId: string): Promise<ItemLinksData>;
@@ -447,6 +448,30 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       const res = await invoker<unknown>('get_original_html', { itemId });
       if (res === null || res === undefined) return null;
       return assertString(res, 'get_original_html');
+    },
+    async getOriginalBinary(itemId: string) {
+      // Raw IPC binary response (REQ-DOC-03d, Slice 4A): the Rust side answers with
+      // `tauri::ipc::Response` bytes, which the Tauri runtime delivers as an ArrayBuffer —
+      // no JSON number-array inflation. Missing payloads surface as the distinguishable
+      // `clip asset not found` error and resolve null so the viewer can fall back to the
+      // extracted-text placeholder; hard failures (traversal, IO) always propagate.
+      for (const relPath of ['original.pdf', 'original.epub']) {
+        try {
+          const res = await invoker<unknown>('read_clip_binary', { itemId, relPath });
+          if (res instanceof ArrayBuffer) return new Uint8Array(res);
+          if (ArrayBuffer.isView(res)) {
+            return new Uint8Array(
+              res.buffer.slice(res.byteOffset, res.byteOffset + res.byteLength),
+            );
+          }
+          return null;
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (message.includes('clip asset not found')) continue;
+          throw err;
+        }
+      }
+      return null;
     },
     async getMarkers(itemId: string) {
       return normalizeMarkers(await invoker<unknown>('get_markers', { itemId }), 'get_markers');

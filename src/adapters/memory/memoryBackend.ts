@@ -142,6 +142,11 @@ export class MemoryBackend implements BackendPort {
   private readonly itemsById: Map<string, ClipItem> = new Map();
   private itemsByIdDirty = true;
   private settings: AppSettings;
+  // Session-only original binary payloads (Phase 4 Slice 4A): staged ingest spool plus
+  // per-item bytes. Never persisted anywhere (ADR-05) — a reload drops them and the
+  // viewer falls back to extracted text + placeholder.
+  private readonly stagedAssetBytes: Map<string, Uint8Array> = new Map();
+  private readonly originalBinaries: Map<string, Uint8Array> = new Map();
 
   constructor(snapshot?: PortableSnapshot) {
     this.collections = cloneCollections(snapshot?.collections ?? FIXTURE_COLLECTIONS);
@@ -550,6 +555,7 @@ export class MemoryBackend implements BackendPort {
       this.markersByItem.delete(id);
       this.notes.delete(id);
       this.bundleChildren.delete(id);
+      this.originalBinaries.delete(id);
     }
     this.invalidateCaches();
   }
@@ -739,13 +745,35 @@ export class MemoryBackend implements BackendPort {
     );
   }
 
-  async stageClipAsset(_data: Blob): Promise<string | null> {
-    // Memory runtime never persists original binaries; staging is a no-op (Slice 1B).
-    return null;
+  async stageClipAsset(data: Blob): Promise<string | null> {
+    // Session-memory staging (Slice 4A): bytes live exactly until ingest commit or
+    // discardClipAsset — never written to disk or IndexedDB (ADR-05).
+    const bytes = new Uint8Array(await data.arrayBuffer());
+    const token = `mem-stage-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+    this.stagedAssetBytes.set(token, bytes);
+    return token;
   }
 
-  async discardClipAsset(_token: string): Promise<void> {
-    // No-op: memory runtime does not stage assets.
+  async discardClipAsset(token: string): Promise<void> {
+    this.stagedAssetBytes.delete(token);
+  }
+
+  /** Moves staged bytes into the item-owned payload slot, consuming the token exactly once. */
+  private consumeStagedAsset(itemId: string, assetToken: string | undefined): void {
+    if (!assetToken) return;
+    const bytes = this.stagedAssetBytes.get(assetToken);
+    // Always consume — a missing/expired token must not linger for a later ingest.
+    this.stagedAssetBytes.delete(assetToken);
+    if (bytes && bytes.byteLength > 0) {
+      this.originalBinaries.set(itemId, bytes);
+    }
+  }
+
+  async getOriginalBinary(itemId: string): Promise<Uint8Array | null> {
+    const bytes = this.originalBinaries.get(itemId);
+    // Defensive copy: callers (pdf.js) transfer/detach buffers, which must never
+    // corrupt the stored payload.
+    return bytes ? bytes.slice() : null;
   }
 
   async ingestClip(input: IngestClipInput): Promise<IngestClipResult> {
@@ -804,6 +832,7 @@ export class MemoryBackend implements BackendPort {
               linkOnly: nextLinkOnly,
             };
             this.items[existingIdx] = updated;
+            if (acceptsPayload) this.consumeStagedAsset(existing.id, input.assetToken);
             this.contentItemIdsSinceBaseline.add(existing.id);
             this.invalidateCaches(existing.id);
             return {
@@ -848,6 +877,7 @@ export class MemoryBackend implements BackendPort {
     };
 
     this.items = [item, ...this.items];
+    if (!linkOnly) this.consumeStagedAsset(item.id, input.assetToken);
     this.invalidateCaches(item.id);
     return {
       status: 'created',

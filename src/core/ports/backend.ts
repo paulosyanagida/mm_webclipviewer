@@ -43,6 +43,13 @@ export interface BackendPort {
   searchLinkCandidates(sourceId: string, text: string): Promise<readonly ItemLinkRef[]>;
   getItem(id: string): Promise<ClipItem | null>;
   getOriginalHtml(itemId: string): Promise<string | null>;
+  /**
+   * Raw bytes of the ingested original binary (`original.pdf` / `original.epub`) for the
+   * PDF/EPUB advanced viewers (REQ-DOC-03d, Phase 4). Optional — runtimes without the
+   * original payload resolve `null` and the viewer falls back to extracted text plus an
+   * explicit placeholder instead of crashing.
+   */
+  getOriginalBinary?(itemId: string): Promise<Uint8Array | null>;
   getMarkers(itemId: string): Promise<readonly Marker[]>;
   getNote(itemId: string): Promise<string>;
   getItemLinks(itemId: string): Promise<ItemLinksData>;

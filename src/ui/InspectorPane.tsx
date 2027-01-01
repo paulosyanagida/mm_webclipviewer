@@ -37,6 +37,7 @@ import {
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { NoteEditor } from './NoteEditor';
+import { PdfThumbnailRail } from './PdfThumbnailRail';
 import { PortableNote } from './PortableNote';
 
 const PRIMARY_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
@@ -111,6 +112,10 @@ export interface InspectorPaneProps {
   readonly onRemoveLink: (sourceId: string, targetId: string) => Promise<boolean>;
   readonly onSelectItem: (itemId: string) => void;
   readonly onSelectBundleChild: (childId: string) => void;
+  /** PDF thumbnail rail wiring (REQ-DOC-03d outline-tab integration, Slice 4A). */
+  readonly getOriginalBinary?: (itemId: string) => Promise<Uint8Array | null>;
+  readonly pdfCurrentPage?: number;
+  readonly onJumpToPdfPage?: (page: number) => void;
   readonly onCheckExternalNoteChange: (
     itemId: string,
     viewerDraft: string,
@@ -419,6 +424,9 @@ export function InspectorPane({
   onRemoveLink,
   onSelectItem,
   onSelectBundleChild,
+  getOriginalBinary,
+  pdfCurrentPage,
+  onJumpToPdfPage,
   onCheckExternalNoteChange,
   onResolveExternalConflict,
   onOpenExternalEditor,
@@ -1256,9 +1264,19 @@ export function InspectorPane({
       {/* Outline Tab (REQ-INSP-02): Common recursive tree with 0.5px indent guides & independent chevrons */}
       {tab === 'outline' && (
         <div className="vw-scroll vw-insp-outline">
-          <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン">
-            {renderOutlineNodes(outlineTree)}
-          </div>
+          {item.format === 'pdf' && getOriginalBinary && onJumpToPdfPage ? (
+            <PdfThumbnailRail
+              key={item.id}
+              itemId={item.id}
+              currentPage={pdfCurrentPage ?? 1}
+              getOriginalBinary={getOriginalBinary}
+              onJumpToPage={onJumpToPdfPage}
+            />
+          ) : (
+            <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン">
+              {renderOutlineNodes(outlineTree)}
+            </div>
+          )}
         </div>
       )}
 

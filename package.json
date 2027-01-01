@@ -19,7 +19,7 @@
     "check:fast": "pnpm lint && pnpm typecheck && pnpm check:arch",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:e2e": "playwright test",
+    "test:e2e": "playwright test --grep-invert \"30k SLA\" && playwright test --grep \"30k SLA\"",
     "test:e2e:ui": "playwright test --config=playwright.ui.config.ts",
     "test:e2e:editor-end": "playwright test --config=playwright.editor-end.config.ts",
     "check": "pnpm check:fast && pnpm test && pnpm build && pnpm build:singlehtml && pnpm check:singlehtml && pnpm check:rust",
@@ -34,6 +34,7 @@
     "@tanstack/react-virtual": "^3.14.34",
     "@tauri-apps/api": "^2.13.0",
     "dompurify": "^3.5.1",
+    "pdfjs-dist": "6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

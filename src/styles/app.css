@@ -2927,6 +2927,228 @@ button {
   color: var(--text-muted);
 }
 
+/* PDF Advanced Viewer (REQ-DOC-03d, Phase 4 Slice 4A) */
+.vw-pdf-scroll {
+  overflow-y: auto;
+  overflow-x: auto;
+  display: flex;
+  flex-direction: column;
+  /* flex-start is load-bearing: with align-items:center an overflowing child would
+     clip its left edge into unreachable negative space even when scrollable. The
+     pages column re-centers itself with margin-inline:auto instead. */
+  align-items: flex-start;
+  padding: 16px 24px 64px;
+  outline: none;
+  touch-action: pan-x pan-y;
+}
+
+.vw-pdf-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  /* No max-width clamp: at 125/150% zoom the column is deliberately wider than the
+     scroller, and both ends stay reachable through horizontal scrolling. At 100% or
+     narrower, margin-inline:auto keeps the column centered exactly as before. */
+  margin-inline: auto;
+}
+
+.vw-pdf-page {
+  position: relative;
+  flex: none;
+  background: var(--artwork-paper);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-small, 2px);
+  box-shadow: var(--elevation-1);
+  overflow: hidden;
+  cursor: crosshair;
+  user-select: none;
+}
+
+.vw-pdf-canvas {
+  position: absolute;
+  inset: 0;
+  display: block;
+}
+
+.vw-pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+}
+
+.vw-pdf-text-layer span {
+  position: absolute;
+  color: transparent;
+  font-size: 8px;
+  white-space: pre;
+  cursor: text;
+  user-select: text;
+  overflow: hidden;
+}
+
+.vw-pdf-text-layer span::selection {
+  background: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: transparent;
+}
+
+.vw-pdf-marker-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.vw-pdf-rect-marker {
+  position: absolute;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+  pointer-events: auto;
+  opacity: 0.42;
+  border-radius: 1px;
+}
+
+.vw-pdf-rect-marker:hover,
+.vw-pdf-rect-marker:focus-visible {
+  opacity: 0.6;
+  outline: 1.5px solid var(--border-focus);
+  outline-offset: 0;
+}
+
+.vw-pdf-rect-marker.swm-yellow {
+  background: var(--marker-yellow);
+}
+.vw-pdf-rect-marker.swm-orange {
+  background: var(--marker-orange);
+}
+.vw-pdf-rect-marker.swm-red {
+  background: var(--marker-red);
+}
+.vw-pdf-rect-marker.swm-pink {
+  background: var(--marker-pink);
+}
+.vw-pdf-rect-marker.swm-purple {
+  background: var(--marker-purple);
+}
+.vw-pdf-rect-marker.swm-indigo {
+  background: var(--marker-indigo);
+}
+.vw-pdf-rect-marker.swm-blue {
+  background: var(--marker-blue);
+}
+.vw-pdf-rect-marker.swm-cyan {
+  background: var(--marker-cyan);
+}
+.vw-pdf-rect-marker.swm-teal {
+  background: var(--marker-teal);
+}
+.vw-pdf-rect-marker.swm-green {
+  background: var(--marker-green);
+}
+.vw-pdf-rect-marker.swm-brown {
+  background: var(--marker-brown);
+}
+.vw-pdf-rect-marker.swm-gray {
+  background: var(--marker-gray);
+}
+
+.vw-pdf-drag-rect {
+  position: absolute;
+  border: 1.5px dashed var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  pointer-events: none;
+}
+
+.vw-pdf-create-toolbar {
+  position: absolute;
+  z-index: var(--layer-popover, 40);
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 6px;
+  border-radius: var(--radius-overlay, 12px);
+  border: 1px solid var(--border-control);
+  background: var(--surface-elevated);
+  box-shadow: var(--elevation-4);
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+
+.vw-pdf-anchor-banner {
+  position: sticky;
+  top: 0;
+  left: 0;
+  z-index: var(--layer-overlay, 20);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  align-self: stretch;
+  margin: -4px 0 10px;
+  padding: 6px 12px;
+  border-radius: var(--radius-medium, 6px);
+  border: 1px solid var(--border-subtle);
+  background: var(--state-bg-warning);
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.5;
+}
+
+.vw-pdf-anchor-banner .vw-btn {
+  min-height: 28px;
+  padding: 2px 10px;
+}
+
+.vw-pdf-loading {
+  padding: 48px 0;
+  text-align: center;
+  color: var(--text-muted);
+  font-size: var(--typescale-ui-body-size, 13px);
+}
+
+.vw-pdf-fallback {
+  align-self: stretch;
+  margin: 8px 24px 0;
+  padding: 8px 12px;
+  border-radius: var(--radius-medium, 6px);
+  border: 1px solid var(--border-subtle);
+  background: var(--state-bg-info);
+}
+
+.vw-pdf-fallback-note {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-dense-size, 12px);
+  line-height: 1.5;
+}
+
+.vw-pdf-fallback-body {
+  padding: 16px 24px 64px;
+}
+
+/* Coarse pointer: the swatch buttons inside the creation toolbar keep the 44px
+   touch target contract (REQ-DOC-03d zoom controls inherit the shared .vw-ib sizing). */
+@media (pointer: coarse) {
+  .vw-pdf-create-toolbar .vw-swatch-btn {
+    width: 44px;
+    height: 44px;
+  }
+
+  /* REQ-DOC-03d: zoom controls (PDF + image share .vw-zoom-group) keep the 44×44px
+     coarse-pointer touch target contract. */
+  .vw-zoom-group .vw-ib,
+  .vw-zoom-group .vw-zoom-val {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  .vw-pdf-anchor-banner .vw-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
 /* Native <dialog role="alertdialog"> Permanent Delete Confirmation (REQ-MGMT-02) */
 dialog.vw-alert-dialog {
   margin: auto;
@@ -3977,4 +4199,63 @@ dialog.vw-alert-dialog::backdrop {
     transition-duration: 0.01ms;
     scroll-behavior: auto;
   }
+}
+
+/* PDF thumbnail rail — Preview-style single column (REQ-DOC-03d outline tab) */
+.vw-pdf-thumbs {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  padding: 12px;
+}
+
+.vw-pdf-thumb-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-medium, 6px);
+  background: transparent;
+  cursor: pointer;
+}
+
+.vw-pdf-thumb-row:hover {
+  background: var(--state-hover-on-raised);
+}
+
+.vw-pdf-thumb-row.is-current {
+  border-color: var(--border-focus);
+  background: var(--state-selected);
+}
+
+.vw-pdf-thumb-frame {
+  display: block;
+  width: 132px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-small, 2px);
+  background: var(--artwork-paper);
+  overflow: hidden;
+  position: relative;
+}
+
+.vw-pdf-thumb-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+.vw-pdf-thumb-num {
+  font: 500 var(--typescale-code-dense-size, 11px) / 1.4 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.vw-pdf-thumb-row.is-current .vw-pdf-thumb-num {
+  color: var(--text-primary);
+  font-weight: 700;
 }

@@ -450,6 +450,25 @@ export function App({ backend }: AppProps) {
     },
     [actions, activeItemId],
   );
+  const handleCreatePdfRectMarker = useCallback(
+    (input: { quote: string; color: MarkerColor; anchor: string }) => {
+      if (!activeItemId) return;
+      void actions.createMarker({
+        itemId: activeItemId,
+        quote: input.quote,
+        color: input.color,
+        anchor: input.anchor,
+      });
+    },
+    [actions, activeItemId],
+  );
+  const handleReassignPdfAnchor = useCallback(
+    (markerId: string, anchor: string) => {
+      if (!activeItemId) return;
+      void actions.updateMarkerAnchor(activeItemId, markerId, anchor);
+    },
+    [actions, activeItemId],
+  );
   const handleUndo = useCallback(() => void actions.undo(), [actions]);
   const handleCopyUrl = useCallback((url: string) => copyText(url, 'URL'), [copyText]);
   const handleRevealInFinder = useCallback(
@@ -489,6 +508,9 @@ export function App({ backend }: AppProps) {
           onSelectItem: (id: string) => actions.selectItem(id, isNarrow),
           onSelectBundleChild: (childId: string) =>
             actions.selectBundleChild(activeItem.id, childId),
+          getOriginalBinary: actions.getOriginalBinary,
+          pdfCurrentPage: state.pdfCurrentPage,
+          onJumpToPdfPage: actions.jumpToPdfPage,
           onCheckExternalNoteChange: actions.checkExternalNoteChange,
           onResolveExternalConflict: actions.resolveExternalConflict,
           onOpenExternalEditor: actions.openExternalEditor,
@@ -670,6 +692,13 @@ export function App({ backend }: AppProps) {
               onToggleFullscreenDoc={handleToggleFullscreenDoc}
               onFocusMarker={actions.focusMarker}
               onCreateMarkerFromSelection={handleCreateMarkerFromSelection}
+              onCreatePdfRectMarker={handleCreatePdfRectMarker}
+              onReassignPdfAnchor={handleReassignPdfAnchor}
+              getOriginalBinary={actions.getOriginalBinary}
+              pdfCurrentPage={state.pdfCurrentPage}
+              pdfJumpTarget={state.pdfJumpTarget}
+              onPdfCurrentPageChange={actions.setPdfCurrentPage}
+              onJumpToPdfPage={actions.jumpToPdfPage}
               onUndo={handleUndo}
               onCopyUrl={handleCopyUrl}
               onRevealInFinder={handleRevealInFinder}
