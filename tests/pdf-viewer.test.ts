@@ -213,3 +213,146 @@ describe('pdf-rect anchor rides _quotation.md with zero schema change (REQ-DOC-0
     expect(serializeQuotationMarkdown('PDF paper', parsed)).toBe(serialized);
   });
 });
+
+describe('Desktop CSP permits the blob-backed pdf.js worker without opening external origins (REQ-DUAL-01)', () => {
+  it('worker-src allows self+blob while script-src stays self-only', async () => {
+    const { readFileSync } = await import('node:fs');
+    const config = JSON.parse(readFileSync('src-tauri/tauri.conf.json', 'utf8')) as {
+      app?: { security?: { csp?: string } };
+    };
+    const csp = config.app?.security?.csp ?? '';
+    expect(csp).not.toBe('');
+    const directives = Object.fromEntries(
+      csp
+        .split(';')
+        .map((part) => part.trim())
+        .filter(Boolean)
+        .map((part) => {
+          const [name, ...values] = part.split(/\s+/);
+          return [name, values];
+        }),
+    ) as Record<string, string[]>;
+
+    // pdf.js starts its parser/renderer workers from blob: URLs built out of the
+    // inlined sources — the desktop CSP must not fall back to script-src and block them.
+    const workerValues = directives['worker-src'] ?? [];
+    expect(
+      workerValues,
+      'worker-src must be present (script-src fallback would block blob:)',
+    ).toContain('blob:');
+    expect(workerValues).toContain("'self'");
+    expect(workerValues).not.toContain('https:');
+    expect(workerValues).not.toContain('http:');
+    expect(workerValues).not.toContain('*');
+
+    // script-src must remain self-only — no unsafe-eval, no external origins.
+    const scriptValues = directives['script-src'] ?? [];
+    expect(scriptValues).toEqual(["'self'"]);
+  });
+});
+
+describe('pdf.js engine lease accounting (REQ-DOC-03d resource lifecycle)', () => {
+  // Deterministic mock harness: the test-injected document loader resolves controllable
+  // loadingTask objects whose destroy() is spied, so waiter/cancellation accounting is
+  // observed exactly — no real pdf.js worker involved.
+  async function harness() {
+    const engine = await import('../src/core/pdf/pdfjsEngine');
+    engine.resetPdfEngineForTests();
+    const destroyed: string[] = [];
+    const makeTask = (pages: number) => {
+      let resolveDoc!: (doc: unknown) => void;
+      const promise = new Promise((res) => {
+        resolveDoc = res;
+      });
+      return {
+        promise,
+        resolveDoc: () => resolveDoc({ numPages: pages }),
+        destroy: vi.fn(() => {
+          destroyed.push('destroy');
+          return Promise.resolve();
+        }),
+      };
+    };
+    return { engine, destroyed, makeTask };
+  }
+
+  it('(a) keeps the pending load alive for a concurrent waiter when the initiator cancels', async () => {
+    const { engine, destroyed, makeTask } = await harness();
+    const task = makeTask(3);
+    engine.__setPdfDocumentLoaderForTests(() => ({
+      loadingTask: task as never,
+    }));
+    const bytes = new Uint8Array([1, 2, 3]);
+    const load = () => Promise.resolve(bytes);
+
+    const first = engine.acquirePdfDocument('item-a', load);
+    const second = engine.acquirePdfDocument('item-a', load);
+    // Initiator cancels mid-parse — the second waiter must still receive a live document.
+    first.cancel();
+    task.resolveDoc();
+    const lease = await second.promise;
+    expect(lease).not.toBeNull();
+    expect(lease?.numPages).toBe(3);
+    expect(destroyed, 'destroy must not run while a waiter remains').toHaveLength(0);
+    lease?.release();
+    expect(destroyed, 'destroy runs exactly once after the last lease releases').toHaveLength(1);
+    engine.__setPdfDocumentLoaderForTests(null);
+  });
+
+  it('(b) idempotent lease release never double-frees a shared cached document', async () => {
+    const { engine, destroyed, makeTask } = await harness();
+    const task = makeTask(5);
+    engine.__setPdfDocumentLoaderForTests(() => ({
+      loadingTask: task as never,
+    }));
+    const load = () => Promise.resolve(new Uint8Array([1]));
+
+    const first = engine.acquirePdfDocument('item-b', load);
+    task.resolveDoc();
+    const leaseA = await first.promise;
+    expect(leaseA).not.toBeNull();
+    // Cache hit: the second consumer shares the settled document.
+    const leaseB = await engine.acquirePdfDocument('item-b', load).promise;
+    expect(leaseB).not.toBeNull();
+
+    leaseA?.release();
+    leaseA?.release(); // second release must be a no-op — the other consumer stays alive
+    expect(destroyed).toHaveLength(0);
+    expect(leaseB?.doc.numPages).toBe(5);
+    leaseB?.release();
+    expect(destroyed).toHaveLength(1);
+    engine.__setPdfDocumentLoaderForTests(null);
+  });
+
+  it('(c) destroys the loading task exactly once when every waiter cancels mid-parse', async () => {
+    const { engine, destroyed, makeTask } = await harness();
+    const task = makeTask(2);
+    engine.__setPdfDocumentLoaderForTests(() => ({
+      loadingTask: task as never,
+    }));
+    const load = () => Promise.resolve(new Uint8Array([1]));
+
+    const first = engine.acquirePdfDocument('item-c', load);
+    const second = engine.acquirePdfDocument('item-c', load);
+    first.cancel();
+    second.cancel();
+    // Both waiters gone before completion — the task is collected exactly once.
+    task.resolveDoc();
+    const leaseA = await first.promise;
+    const leaseB = await second.promise;
+    expect(leaseA).toBeNull();
+    expect(leaseB).toBeNull();
+    expect(destroyed).toHaveLength(1);
+    // And the entry is fully evicted: a fresh acquire re-parses rather than reusing the corpse.
+    const task2 = makeTask(2);
+    engine.__setPdfDocumentLoaderForTests(() => ({
+      loadingTask: task2 as never,
+    }));
+    const third = engine.acquirePdfDocument('item-c', load);
+    task2.resolveDoc();
+    const leaseC = await third.promise;
+    expect(leaseC).not.toBeNull();
+    leaseC?.release();
+    engine.__setPdfDocumentLoaderForTests(null);
+  });
+});

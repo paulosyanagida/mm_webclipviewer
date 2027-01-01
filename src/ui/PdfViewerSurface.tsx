@@ -16,6 +16,8 @@
  * - Every resource is released on unmount: render tasks are cancelled, canvases freed,
  *   and the shared pdf.js document is released back to the refcounted engine cache.
  */
+
+import type { RenderTask } from 'pdfjs-dist';
 import {
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -34,8 +36,7 @@ import {
 import {
   acquirePdfDocument,
   isPdfEngineSupported,
-  type PdfEngineDocument,
-  releasePdfDocument,
+  type PdfDocumentLease,
 } from '../core/pdf/pdfjsEngine';
 import type { ClipItem, Marker, MarkerColor } from '../core/types/clip';
 import { MARKER_COLORS } from '../core/types/clip';
@@ -139,7 +140,7 @@ export function PdfViewerSurface({
   onFocusMarker,
   onReassignAnchor,
 }: PdfViewerSurfaceProps) {
-  const [engineDoc, setEngineDoc] = useState<PdfEngineDocument | null>(null);
+  const [engineDoc, setEngineDoc] = useState<PdfDocumentLease | null>(null);
   const [engineFailed, setEngineFailed] = useState(false);
   const [pageModels, setPageModels] = useState<readonly PageModel[]>([]);
   const [columnWidth, setColumnWidth] = useState(0);
@@ -162,6 +163,10 @@ export function PdfViewerSurface({
   // while one is active makes pdf.js throw, and a zoom change mid-render must re-queue
   // the page once the stale raster finishes rather than leaving the slot blank.
   const inFlightRendersRef = useRef(new Set<number>());
+  // Live RenderTasks keyed by page with their width key — cancelled when the page
+  // leaves the render window, when the width key changes (zoom/column), or on unmount,
+  // so stale raster work never writes into a canvas about to be reused.
+  const renderTasksRef = useRef(new Map<number, { task: RenderTask; widthKey: string }>());
   // Render attempts per page+width — a persistently failing page (corrupt content) must
   // not turn the completion nudge into an infinite retry loop.
   const renderAttemptsRef = useRef(new Map<string, number>());
@@ -186,33 +191,52 @@ export function PdfViewerSurface({
       setEngineFailed(true);
       return;
     }
+    const handle = acquirePdfDocument(item.id, () => getOriginalBinary(item.id));
+    let lease: PdfDocumentLease | null = null;
     void (async () => {
-      const loaded = await acquirePdfDocument(item.id, () => getOriginalBinary(item.id));
+      const loaded = await handle.promise;
       if (cancelled) {
-        if (loaded) releasePdfDocument(item.id);
+        loaded?.release();
         return;
       }
       if (!loaded) {
         setEngineFailed(true);
         return;
       }
+      lease = loaded;
       // Capture scale-1 dimensions for every page up-front: layout heights must exist
       // even for pages that never render, so the scroll column reflects the full document.
-      const models: PageModel[] = [];
-      for (let p = 1; p <= loaded.numPages; p += 1) {
-        const page = await loaded.doc.getPage(p);
-        const vp = page.getViewport({ scale: 1 });
-        models.push({ width: vp.width, height: vp.height });
+      // A damaged page entry (getPage rejects after a successful parse) must drop the
+      // lease and fall back to extracted text — never stick on the loading message.
+      try {
+        const models: PageModel[] = [];
+        for (let p = 1; p <= loaded.numPages; p += 1) {
+          const page = await loaded.doc.getPage(p);
+          const vp = page.getViewport({ scale: 1 });
+          models.push({ width: vp.width, height: vp.height });
+          if (cancelled) return;
+        }
+        setEngineDoc(loaded);
+        setPageModels(models);
+      } catch {
         if (cancelled) return;
+        lease?.release();
+        lease = null;
+        setEngineFailed(true);
       }
-      setEngineDoc(loaded);
-      setPageModels(models);
     })();
     return () => {
       cancelled = true;
-      releasePdfDocument(item.id);
+      handle.cancel();
+      lease?.release();
     };
   }, [item.id, getOriginalBinary]);
+
+  // The scroll element is shared across surfaces — a freshly mounted document always
+  // starts at its top rather than inheriting the previous document's scroll depth.
+  useEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = 0;
+  }, [scrollRef]);
 
   // --- Column width measurement ----------------------------------------------
   useEffect(() => {
@@ -289,6 +313,8 @@ export function PdfViewerSurface({
   useEffect(() => {
     return () => {
       if (rafRef.current !== null) window.cancelAnimationFrame(rafRef.current);
+      for (const [, entry] of renderTasksRef.current) entry.task.cancel();
+      renderTasksRef.current.clear();
     };
   }, []);
 
@@ -328,9 +354,25 @@ export function PdfViewerSurface({
     });
     for (const [p, canvas] of canvasRefs.current) {
       if (p < first || p > last) {
+        // Release the bitmap but NEVER drop the refs entry — the canvas element stays
+        // mounted, and deleting the entry would permanently orphan the page slot.
+        // `renderedFor` must be cleared or the width-keyed repaint guard would skip
+        // the repaint forever when the user scrolls back.
+        renderTasksRef.current.get(p)?.task.cancel();
+        renderTasksRef.current.delete(p);
         canvas.width = 0;
         canvas.height = 0;
-        canvasRefs.current.delete(p);
+        delete canvas.dataset.renderedFor;
+      }
+    }
+    // Cancel in-flight renders that are now stale: outside the new window or painted
+    // for a previous width key (zoom/column change). Surviving in-window same-width
+    // tasks keep running — scroll shifts never restart healthy raster work.
+    for (const [p, entry] of renderTasksRef.current) {
+      const currentKey = `w${pageCssWidth(p - 1)}`;
+      if (p < first || p > last || entry.widthKey !== currentKey) {
+        entry.task.cancel();
+        renderTasksRef.current.delete(p);
       }
     }
 
@@ -361,7 +403,9 @@ export function PdfViewerSurface({
           canvas.width = Math.max(1, Math.floor(viewport.width));
           canvas.height = Math.max(1, Math.floor(viewport.height));
           const task = page.render({ canvas, viewport });
+          renderTasksRef.current.set(p, { task, widthKey: `w${cssWidth}` });
           await task.promise;
+          renderTasksRef.current.delete(p);
           if (cancelled) return;
           canvas.dataset.renderedFor = `w${cssWidth}`;
           renderAttemptsRef.current.delete(attemptKey);
@@ -393,13 +437,17 @@ export function PdfViewerSurface({
             next.set(p, items);
             return next;
           });
-        } catch {
-          // A cancelled or failed render leaves the page slot empty — the layout height
-          // is already correct, and the next window pass retries the paint.
-          renderAttemptsRef.current.set(
-            attemptKey,
-            (renderAttemptsRef.current.get(attemptKey) ?? 0) + 1,
-          );
+        } catch (err) {
+          // RenderingCancelledException is the normal outcome of window/zoom-driven
+          // cancellation — not a failure — so it never consumes retry budget.
+          const isCancellation = err instanceof Error && err.name === 'RenderingCancelledException';
+          if (!isCancellation) {
+            renderAttemptsRef.current.set(
+              attemptKey,
+              (renderAttemptsRef.current.get(attemptKey) ?? 0) + 1,
+            );
+          }
+          renderTasksRef.current.delete(p);
         } finally {
           inFlightRendersRef.current.delete(p);
           // Nudge the window pass: a render skipped because this page was in-flight
@@ -453,31 +501,22 @@ export function PdfViewerSurface({
     };
   };
 
-  const handlePagePointerDown = (page: number) => (e: ReactPointerEvent<HTMLElement>) => {
-    if (e.button !== 0) return;
-    const pageEl = pageElsRef.current.get(page);
-    if (!pageEl) return;
-    const pt = normalizedPoint(pageEl, e.clientX, e.clientY);
-    setPendingCreation(null);
-    setDrag({ page, startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y });
-  };
+  const dragRef = useRef<DragState | null>(null);
+  dragRef.current = drag;
 
-  const handlePagePointerMove = (page: number) => (e: ReactPointerEvent<HTMLElement>) => {
-    if (!drag || drag.page !== page) return;
-    const pageEl = pageElsRef.current.get(page);
-    if (!pageEl) return;
-    const pt = normalizedPoint(pageEl, e.clientX, e.clientY);
-    setDrag({ ...drag, curX: pt.x, curY: pt.y });
-  };
-
-  const finishDrag = (page: number) => (e: ReactPointerEvent<HTMLElement>) => {
-    if (!drag || drag.page !== page) return;
-    const pageEl = pageElsRef.current.get(page);
-    const finalDrag = drag;
+  // Drag completion reads all mutable inputs through refs/state at fire time, so the
+  // window-level listeners below can bind once per drag session. Completing outside
+  // the originating page is legitimate: normalized coordinates beyond [0, 1] are
+  // clamped inside normalizeRect (REQ-DOC-03d creation contract).
+  const completeDragRef = useRef<(endX: number, endY: number) => void>(() => {});
+  completeDragRef.current = (endX: number, endY: number) => {
+    const finalDrag = dragRef.current;
+    if (!finalDrag) return;
     setDrag(null);
+    const page = finalDrag.page;
+    const pageEl = pageElsRef.current.get(page);
     if (!pageEl) return;
-    const pt = normalizedPoint(pageEl, e.clientX, e.clientY);
-    const rect = normalizeRect(page, finalDrag.startX, finalDrag.startY, pt.x, pt.y);
+    const rect = normalizeRect(page, finalDrag.startX, finalDrag.startY, endX, endY);
     if (!rect) return; // treated as a click, not a selection
 
     // Reassign mode: the drag becomes the new anchor for the banner-targeted marker
@@ -507,6 +546,63 @@ export function PdfViewerSurface({
     }
     selection?.removeAllRanges();
     setPendingCreation({ rect, quote });
+  };
+
+  // While a drag is active, completion/cancellation is tracked at the window level:
+  // releasing the pointer outside the page still completes (clamped), and a lost or
+  // cancelled pointer never leaves the draft rectangle stuck on screen.
+  const dragActive = drag !== null;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: listeners intentionally bind once per drag session — mutable state is read through dragRef/completeDragRef at fire time
+  useEffect(() => {
+    if (!dragActive) return;
+    const onMove = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur) return;
+      const pageEl = pageElsRef.current.get(cur.page);
+      if (!pageEl) return;
+      const pt = normalizedPoint(pageEl, e.clientX, e.clientY);
+      setDrag((prev) => (prev ? { ...prev, curX: pt.x, curY: pt.y } : prev));
+    };
+    const onUp = (e: PointerEvent) => {
+      const cur = dragRef.current;
+      if (!cur) return;
+      const pageEl = pageElsRef.current.get(cur.page);
+      const pt = pageEl
+        ? normalizedPoint(pageEl, e.clientX, e.clientY)
+        : { x: cur.curX, y: cur.curY };
+      completeDragRef.current(pt.x, pt.y);
+    };
+    const onCancel = () => setDrag(null);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+    };
+  }, [dragActive]);
+
+  // Escape dismisses the pending creation toolbar without committing.
+  useEffect(() => {
+    if (!pendingCreation) return;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setPendingCreation(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingCreation]);
+
+  const handlePagePointerDown = (page: number) => (e: ReactPointerEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    const pageEl = pageElsRef.current.get(page);
+    if (!pageEl) return;
+    const pt = normalizedPoint(pageEl, e.clientX, e.clientY);
+    setPendingCreation(null);
+    setDrag({ page, startX: pt.x, startY: pt.y, curX: pt.x, curY: pt.y });
   };
 
   const commitCreation = (color: MarkerColor) => {
@@ -595,8 +691,6 @@ export function PdfViewerSurface({
               className="vw-pdf-page"
               style={{ width, height }}
               onPointerDown={handlePagePointerDown(page)}
-              onPointerMove={handlePagePointerMove(page)}
-              onPointerUp={finishDrag(page)}
             >
               <canvas
                 ref={(el) => {
@@ -664,10 +758,17 @@ export function PdfViewerSurface({
                   className="vw-pdf-create-toolbar"
                   role="toolbar"
                   aria-label="矩形マーカーの色を選択"
-                  style={{
-                    left: `${pendingCreation.rect.x * 100}%`,
-                    top: `${Math.max(0, pendingCreation.rect.y - 0.06) * 100}%`,
-                  }}
+                  style={
+                    pendingCreation.rect.x > 0.5
+                      ? {
+                          right: `${(1 - Math.min(1, pendingCreation.rect.x + pendingCreation.rect.w)) * 100}%`,
+                          top: `${Math.max(0, pendingCreation.rect.y - 0.06) * 100}%`,
+                        }
+                      : {
+                          left: `${pendingCreation.rect.x * 100}%`,
+                          top: `${Math.max(0, pendingCreation.rect.y - 0.06) * 100}%`,
+                        }
+                  }
                   onPointerDown={(e) => e.stopPropagation()}
                   onPointerUp={(e) => e.stopPropagation()}
                 >

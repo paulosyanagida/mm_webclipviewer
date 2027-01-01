@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   acquirePdfDocument,
   isPdfEngineSupported,
-  releasePdfDocument,
+  type PdfDocumentLease,
 } from '../core/pdf/pdfjsEngine';
 
 export interface PdfThumbnailRailProps {
@@ -45,27 +45,40 @@ export function PdfThumbnailRail({
     canvasRefs.current.clear();
     docRef.current = null;
     if (!isPdfEngineSupported()) return;
+    const handle = acquirePdfDocument(itemId, () => getOriginalBinary(itemId));
+    let lease: PdfDocumentLease | null = null;
     void (async () => {
-      const loaded = await acquirePdfDocument(itemId, () => getOriginalBinary(itemId));
+      const loaded = await handle.promise;
       if (cancelled) {
-        if (loaded) releasePdfDocument(itemId);
+        loaded?.release();
         return;
       }
       if (!loaded) return;
+      lease = loaded;
       docRef.current = loaded;
-      const ratios: number[] = [];
-      for (let p = 1; p <= loaded.numPages; p += 1) {
-        const page = await loaded.doc.getPage(p);
-        const vp = page.getViewport({ scale: 1 });
-        ratios.push(vp.height / vp.width);
+      // A damaged page entry must degrade to an empty rail without an unhandled
+      // rejection — the surface shows the extracted-text fallback in parallel.
+      try {
+        const ratios: number[] = [];
+        for (let p = 1; p <= loaded.numPages; p += 1) {
+          const page = await loaded.doc.getPage(p);
+          const vp = page.getViewport({ scale: 1 });
+          ratios.push(vp.height / vp.width);
+          if (cancelled) return;
+        }
+        setNumPages(loaded.numPages);
+        setAspects(ratios);
+      } catch {
         if (cancelled) return;
+        docRef.current = null;
+        lease?.release();
+        lease = null;
       }
-      setNumPages(loaded.numPages);
-      setAspects(ratios);
     })();
     return () => {
       cancelled = true;
-      releasePdfDocument(itemId);
+      handle.cancel();
+      lease?.release();
     };
   }, [itemId, getOriginalBinary]);
 

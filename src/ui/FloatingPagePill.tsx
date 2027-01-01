@@ -82,7 +82,9 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
 
     const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
       // IME composition must never be mistaken for a commit (REQ-DOC-04 contract).
-      if (e.nativeEvent.isComposing) return;
+      // keyCode 229 is the legacy in-composition marker some browsers still emit with
+      // isComposing left false — both guards are required.
+      if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
       if (e.key === 'Enter') {
         e.preventDefault();
         skipBlurCommitRef.current = true;
@@ -93,6 +95,8 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
+        // The pill owns this Escape — the App-level global handler must not race it.
+        e.stopPropagation();
         skipBlurCommitRef.current = true;
         setPageDraft(null);
         scrollFocusRef.current?.focus({ preventScroll: true });
@@ -120,6 +124,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
           className="vw-ib"
           disabled={currentPage <= 1}
           aria-label="前のページ"
+          title="前のページ"
           onClick={() => onJump(clampPageNumber(currentPage - 1, totalPages), false)}
         >
           <ChevronLeftIcon size={12} />
@@ -152,6 +157,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
           className="vw-ib"
           disabled={currentPage >= totalPages}
           aria-label="次のページ"
+          title="次のページ"
           onClick={() => onJump(clampPageNumber(currentPage + 1, totalPages), false)}
         >
           <ChevronRightIcon size={12} />

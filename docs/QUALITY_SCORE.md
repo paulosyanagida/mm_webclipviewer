@@ -41,10 +41,23 @@
 ## 2026-12-31 Phase 4 Slice 4A（PDF 高度ビューア）検証エビデンス
 
 - `BackendPort.getOriginalBinary` を Desktop（Rust `read_clip_binary` IPC・`InvokeResponseBody::Raw` でバイナリ直接転送）・Workspace mode（FS Access `readBinaryFile`）・Portable mode（`MemoryBackend` のセッション原本バイト、未保持時 `null` で抽出テキスト＋明示プレースホルダーへフォールバック）の 3 アダプタに実装。Rust IPC 試験は PDF バイト往復一致・not-found 区別・`../`／symlink 拒否を検証
-- `pdfjs-dist` 6.5.438 を `?raw` インライン Worker（パース Worker＋レンダラー Worker の双方を `Blob` URL・`type: "module"`）で組み込み。Single-HTML `file://` で **外部ネットワーク通信 0 件** を維持したまま 48 ページ PDF の実描画・連続スクロール遅延描画（可視 ±3 ページ・範囲外ビットマップ解放）・テキスト層抽出を Playwright で実証。jsdom 等 Worker 不可環境では安全フォールバック
+- `pdfjs-dist` 6.5.438 を `?raw` インライン Worker（パース Worker＋レンダラー Worker の双方を `Blob` URL・`type: "module"`）で組み込み。Single-HTML `file://` で **外部ネットワーク通信 0 件** を維持したまま 48 ページ PDF の実描画・連続スクロール遅延描画（可視 ±1 ページ・範囲外ビットマップ解放）・テキスト層抽出を Playwright で実証。jsdom 等 Worker 不可環境では安全フォールバック
 - Single-HTML バンドル実測 **2951.6 KiB**（gzip 換算 924 KiB。内訳の主要因はインライン化した `pdf.worker.min.mjs` 実測 1,271,915 バイトと `pdf.min.mjs` 474,284 バイト）— 現行 5 MiB 予算内で `verify-singlehtml.mjs` 変更なし・外部資産 0
 - 共有ページ送りピル（`FloatingPagePill`）をバンドル／PDF 共通契約へ統一：双方向同期・直接入力クランプ（`0→1`・`999→48`）・フォーカス復帰・2.5 秒自動フェードを両ランタイム E2E で実証
 - PDF 矩形マーカー `pdf-rect:p=<1..N>;x/y/w/h=<0..1>`（正規化座標）は `_quotation.md`（TS/Rust 往復・encodeURIComponent 経路）と `state.db.markers` をスキーマ変更なしで往復。12 色オーバーレイ・ドラッグ作成・矩形クリック引用フォーカス・ズーム 75–150% 比例追従・アンカー未特定バナー＋再指定を両ランタイム E2E で実証。Preview 型 1 列サムネイル（アウトラインタブ統合）のクリックジャンプも実証
 - `tests/pdf-viewer.test.ts`：アンカー encode/decode/clamp/不正値拒否・未特定判定・ページ入力クランプ・48p ジェネレーター妥当性・`FsWorkspaceBackend.getOriginalBinary`（原本読取＋トラバーサル拒否）・コンパニオン往復を含む 13/13 通過
 - 未検収のまま維持：macOS 実機 `.app` での PDF 描画・Worker 起動確認（dev-shell を含む実 WKWebView 検収未実施）、スクリーンリーダー実機読み上げ、狭幅実タッチ。グレードは引き続き **B+** を維持（実機未検収項目が残るため）
 - 計測分離（表明の緩和ではない）：CI では pdf.js レンダリングを伴う E2E と 30k SLA 計測が同一ランナーで並走し CPU 競合で誤判定したため、`pnpm test:e2e` を非 SLA スイート → SLA スイートの 2 起動直列化へ改修し SLA 計測を構造的に隔離（閾値・表明は不変。分離後の本ブランチ単独計測は warmSearchP95 16.0ms / 14.5ms で後退なし）
+
+
+### Slice 4A 最終修正ラウンド（Codex Review 全 7 スレッド＋独立監査バグ）実測エビデンス
+
+- Desktop CSP に `worker-src 'self' blob:` を追加（`script-src 'self'` 維持・外部オリジン/`unsafe-eval` 非開放）— Blob URL 起動の pdf.js モジュール Worker がデスクトップランタイムでブロックされる経路を遮断。CSP 構文解析単体テストで Red(13/14)→Green(14/14) を実測
+- 退避ページ永久白紙化バグ修正：範囲外解放で `canvasRefs` エントリを削除せず `renderedFor` を必ず消去し、進行中 `RenderTask` を `cancel()`（`RenderingCancelledException` は失敗試行に非計上）。E2E 4a-1 に「ページ 1 描画→48 ジャンプ（1 解放）→1 復帰（再描画）」を追加し Red（両ランタイム失敗実測）→Green
+- `acquirePdfDocument` を冪等リース方式へ改修：同期的な予約カウントで同時待機者を保護し、全待機者キャンセル時は `loadingTask.destroy()` がちょうど 1 回。決定論的単体試験 3 件で Red→Green
+- ドラッグ完了を window レベル pointermove/pointerup/pointercancel で捕捉 — ページ外リリースでも `[0,1]` クランプ完了・draft 非固着・作成ツールバーは右半分で右基準反転。E2E 4a-4 拡張で Red→Green
+- ズーム横スクロール到達性：`.vw-pdf-scroll` を `overflow-x: auto; align-items: flex-start; touch-action: pan-x pan-y` へ変更し `.vw-pdf-pages` の max-width を撤去（`margin-inline: auto` で 100% 時の中央揃えを維持）。E2E 4a-2 で computed overflowX・両端到達・document 横 overflow 0 を表明し Red→Green
+- 切替ジャンプガード：`pdfJumpSeqRef` 単調増加化＋Surface/Rail の `key={item.id}` remount 分離＋マウント時 scrollTop=0＋全 selectedId 変更を render-time adjustment で捕捉し PDF 状態をリセット。E2E 4a-7 で Red（ページ位置漏洩 `2` 表示を実測）→Green
+- `getPage` メタデータ失敗のフォールバック遷移：Surface/Rail 双方のループを try/catch で保護しリース解放→抽出テキスト表示。モック単体テストで Red→Green
+- ピル前/次ボタン `title`・IME keyCode 229・Escape stopPropagation・coarse 44px バナーボタン・`.vw-qblock.is-focused` 厳密表明・FS Access パス末尾スラッシュ正規化を実施
+- 修正後ゲート実測：Vitest **398/398**・E2E **135/135**（PDF スペック 14/14 両ランタイム）・Single-HTML **2953.9 KiB/外部資産 0**・Rust 両マニフェスト fmt/clippy/test 緑・30k SLA（coldSearch 65.3/50.8ms・warm p95 15ms 台）すべて終了コード 0

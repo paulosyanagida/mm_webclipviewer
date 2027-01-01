@@ -656,6 +656,7 @@ function DocViewerPaneImpl({
     if (item.format === 'pdf') {
       return (
         <PdfViewerSurface
+          key={item.id}
           item={item}
           markers={markers}
           zoom={pdfZoom}
@@ -752,6 +753,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-ib"
               aria-label="縮小"
+              title="縮小"
               disabled={pdfZoom <= 75}
               onClick={() => setPdfZoom((z) => Math.max(75, z - 25))}
             >
@@ -761,6 +763,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-zoom-val"
               aria-label="ズームを100%に戻す"
+              title="ズームを100%に戻す"
               onClick={() => setPdfZoom(100)}
             >
               <span className="vw-control-label">{pdfZoom}%</span>
@@ -769,6 +772,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-ib"
               aria-label="拡大"
+              title="拡大"
               disabled={pdfZoom >= 150}
               onClick={() => setPdfZoom((z) => Math.min(150, z + 25))}
             >
@@ -783,6 +787,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-ib"
               aria-label="縮小"
+              title="縮小"
               disabled={imageZoom <= 50}
               onClick={() => onAdjustImageZoom(-25)}
             >
@@ -792,6 +797,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-zoom-val"
               aria-label="ズームを100%に戻す"
+              title="ズームを100%に戻す"
               onClick={onResetImageZoom}
             >
               <span className="vw-control-label">{imageZoom}%</span>
@@ -800,6 +806,7 @@ function DocViewerPaneImpl({
               type="button"
               className="vw-ib"
               aria-label="拡大"
+              title="拡大"
               disabled={imageZoom >= 200}
               onClick={() => onAdjustImageZoom(25)}
             >

@@ -150,6 +150,46 @@ for (const target of TARGETS) {
         )
         .toBeGreaterThan(0);
 
+      // Evicted-page repaint regression: page 1 was rendered at the start, then evicted
+      // (bitmap released) by the jump to 48 — returning must repaint it, never leave it blank.
+      const page1Evicted = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>(
+          '.vw-pdf-page[data-page="1"] canvas',
+        );
+        return canvas ? canvas.width : -1;
+      });
+      expect(page1Evicted, 'page 1 bitmap is released while far outside the window').toBe(0);
+      await input.click();
+      await input.fill('1');
+      await page.keyboard.press('Enter');
+      await expect
+        .poll(async () =>
+          page.evaluate(() => {
+            const canvas = document.querySelector<HTMLCanvasElement>(
+              '.vw-pdf-page[data-page="1"] canvas',
+            );
+            return canvas ? canvas.width : 0;
+          }),
+        )
+        .toBeGreaterThan(0);
+      const page1Visibility = await page.evaluate(() => {
+        const canvas = document.querySelector<HTMLCanvasElement>(
+          '.vw-pdf-page[data-page="1"] canvas',
+        );
+        return canvas ? getComputedStyle(canvas).visibility : 'missing';
+      });
+      expect(page1Visibility, 'page 1 canvas is visible again after repainting').not.toBe('hidden');
+
+      // Round-trip again for the return direction: page 48 evicts now, and jumping back
+      // repaints it as well.
+      await input.click();
+      await input.fill('48');
+      await page.keyboard.press('Enter');
+      await input.click();
+      await input.fill('3');
+      await page.keyboard.press('Enter');
+      await expect.poll(async () => input.inputValue()).toBe('3');
+
       // Scroll → pill sync: back to the top, the pill input follows the visible page.
       await scrollPdfTo(page, '.vw-pdf-page[data-page="3"]');
       await expect.poll(async () => input.inputValue(), { timeout: 5000 }).toBe('3');
@@ -208,6 +248,57 @@ for (const target of TARGETS) {
       await expect(zoomGroup).toContainText('150%');
       // + disabled at ceiling.
       await expect(zoomGroup.getByRole('button', { name: '拡大' })).toBeDisabled();
+
+      // Horizontal reachability at 150%: the zoomed page is wider than the scroller —
+      // both ends must stay reachable by horizontal scrolling inside .vw-pdf-scroll,
+      // while the document itself never overflows horizontally.
+      const reach = await page.evaluate(() => {
+        const scroller = document.querySelector('.vw-pdf-scroll');
+        const pageEl = document.querySelector('.vw-pdf-page[data-page="1"]');
+        if (!scroller || !pageEl) return null;
+        const docOverflow =
+          document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const wider = scroller.scrollWidth > scroller.clientWidth;
+        const overflowX = getComputedStyle(scroller).overflowX;
+        const touchAction = getComputedStyle(scroller).touchAction;
+        scroller.scrollLeft = 0;
+        const leftRect = pageEl.getBoundingClientRect();
+        const scrollerRect = scroller.getBoundingClientRect();
+        const leftVisible =
+          leftRect.left <= scrollerRect.right && leftRect.right > scrollerRect.left;
+        const leftEdgeVisible = leftRect.left >= scrollerRect.left - 80;
+        scroller.scrollLeft = scroller.scrollWidth - scroller.clientWidth;
+        const rightRect = pageEl.getBoundingClientRect();
+        const maxScroll = scroller.scrollLeft;
+        const rightEdgeVisible = rightRect.right <= scrollerRect.right + 80 && maxScroll > 0;
+        return {
+          wider,
+          overflowX,
+          touchAction,
+          leftVisible,
+          leftEdgeVisible,
+          rightEdgeVisible,
+          maxScroll,
+          docOverflow,
+        };
+      });
+      expect(reach, 'scroller geometry readable').not.toBeNull();
+      expect(reach?.wider, 'page overflows the scroller horizontally at 150%').toBe(true);
+      // overflow-x:hidden still scrolls programmatically — user reachability is only
+      // guaranteed when the scroller itself exposes horizontal scrolling + panning.
+      expect(reach?.overflowX, 'scroller must expose horizontal scrolling for zoomed pages').toBe(
+        'auto',
+      );
+      expect(reach?.touchAction, 'touch panning works in both axes').toContain('pan-x');
+      expect(
+        reach?.leftVisible && reach?.leftEdgeVisible,
+        'page left edge reachable at scrollLeft=0',
+      ).toBe(true);
+      expect(reach?.rightEdgeVisible, 'page right edge reachable at max scrollLeft').toBe(true);
+      expect(
+        reach?.docOverflow ?? 1,
+        'document itself never overflows horizontally',
+      ).toBeLessThanOrEqual(0);
 
       await zoomGroup.getByRole('button', { name: 'ズームを100%に戻す' }).click();
       await expect(zoomGroup).toContainText('100%');
@@ -327,13 +418,47 @@ for (const target of TARGETS) {
       const quotesPane = page.getByRole('complementary', { name: /インスペクター/ });
       await expect(quotesPane).toContainText('Page 1 Marker');
 
-      // Clicking the overlay focuses the quotes tab entry.
+      // Clicking the overlay focuses the quotes tab entry — the focus class is part of
+      // the documented quote-block contract and must be strictly visible.
       await overlay.click();
-      await expect(quotesPane.locator('.vw-quote-item.is-focused, [data-focused="true"]').first())
-        .toBeVisible({ timeout: 3000 })
-        .catch(() => {
-          // focus visual style is implementation detail — the quotes tab must at least be active
-        });
+      await expect(quotesPane.locator('.vw-qblock.is-focused').first()).toBeVisible({
+        timeout: 3000,
+      });
+
+      // ---- Drag completing outside the page boundary ----
+      // Start inside page 1, drag beyond its right/bottom edges and release there:
+      // the draft rect must never stick, the toolbar must open inside the page.
+      await page.keyboard.press('Escape'); // close any leftover creation toolbar
+      const outsideBox = await pageOne.boundingBox();
+      if (!outsideBox) throw new Error('page 1 not laid out');
+      await page.mouse.move(
+        outsideBox.x + outsideBox.width * 0.6,
+        outsideBox.y + outsideBox.height * 0.4,
+      );
+      await page.mouse.down();
+      await page.mouse.move(
+        outsideBox.x + outsideBox.width + 40,
+        outsideBox.y + outsideBox.height + 30,
+        { steps: 5 },
+      );
+      await page.mouse.up();
+      await expect(page.locator('.vw-pdf-drag-rect')).toHaveCount(0);
+      const outsideToolbar = page.getByRole('toolbar', { name: '矩形マーカーの色を選択' });
+      await expect(outsideToolbar).toBeVisible({ timeout: 3000 });
+      const toolbarGeometry = await page.evaluate(() => {
+        const tb = document.querySelector('.vw-pdf-create-toolbar');
+        const pg = document.querySelector('.vw-pdf-page[data-page="1"]');
+        if (!tb || !pg) return null;
+        const t = tb.getBoundingClientRect();
+        const p = pg.getBoundingClientRect();
+        return { withinRight: t.right <= p.right + 1, withinLeft: t.left >= p.left - 1 };
+      });
+      expect(toolbarGeometry?.withinRight, 'toolbar is not clipped off the page right edge').toBe(
+        true,
+      );
+      expect(toolbarGeometry?.withinLeft, 'toolbar stays inside the page horizontally').toBe(true);
+      await page.keyboard.press('Escape');
+      await expect(outsideToolbar).toBeHidden();
 
       // ---- Unresolved-anchor banner + reassign flow ----
       // Manual markers created in the quotes tab carry no pdf-rect anchor → banner appears.
@@ -443,6 +568,45 @@ for (const target of TARGETS) {
         expect(b.h, 'zoom control height ≥ 44px on coarse').toBeGreaterThanOrEqual(44);
       }
       await context.close();
+    });
+
+    test('4a-7: first page jump after switching PDFs is never swallowed by the jump guard', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.getByRole('heading', { level: 1 })).toBeVisible();
+      await ingestPdf(page, PDF3, 'E2ES 切替A', 'switch-a.pdf');
+      await ingestPdf(page, PDF3, 'E2ES 切替B', 'switch-b.pdf');
+
+      // PDF A: consume jump sequence 1.
+      await openPdfItem(page, 'E2ES 切替A');
+      const inputA = page.locator('.vw-page-input');
+      await inputA.click();
+      await inputA.fill('2');
+      await page.keyboard.press('Enter');
+      await expect.poll(async () => inputA.inputValue()).toBe('2');
+
+      // Switch to PDF B: the pill resets to page 1, and the FIRST jump in B (which
+      // would reuse the pre-fix sequence number) must still execute.
+      await openPdfItem(page, 'E2ES 切替B');
+      const inputB = page.locator('.vw-page-input');
+      await expect.poll(async () => inputB.inputValue()).toBe('1');
+      await inputB.click();
+      await inputB.fill('2');
+      await page.keyboard.press('Enter');
+      await expect.poll(async () => inputB.inputValue(), { timeout: 5000 }).toBe('2');
+      const inView = await page.evaluate(() => {
+        const scroller = document.querySelector('.vw-pdf-scroll');
+        const pageEl = document.querySelector('.vw-pdf-page[data-page="2"]');
+        if (!scroller || !pageEl) return false;
+        const s = scroller.getBoundingClientRect();
+        const p = pageEl.getBoundingClientRect();
+        return p.top < s.bottom && p.bottom > s.top;
+      });
+      expect(inView, 'page 2 of PDF B scrolled into view on the first jump after switching').toBe(
+        true,
+      );
     });
   });
 }

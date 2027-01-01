@@ -1266,6 +1266,7 @@ export function InspectorPane({
         <div className="vw-scroll vw-insp-outline">
           {item.format === 'pdf' && getOriginalBinary && onJumpToPdfPage ? (
             <PdfThumbnailRail
+              key={item.id}
               itemId={item.id}
               currentPage={pdfCurrentPage ?? 1}
               getOriginalBinary={getOriginalBinary}

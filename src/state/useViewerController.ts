@@ -488,6 +488,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const [imageZoom, setImageZoom] = useState(100);
   const [pdfCurrentPage, setPdfCurrentPageState] = useState(1);
   const [pdfJumpTarget, setPdfJumpTarget] = useState<{ page: number; seq: number } | null>(null);
+  // Monotonic jump sequence: resetting the target on document switch must never restart
+  // the numbering — a reused seq would be discarded by the surface's jump guard.
+  const pdfJumpSeqRef = useRef(0);
   const [filterFormats, setFilterFormats] = useState<readonly ClipFormat[]>([]);
   const [filterTags, setFilterTags] = useState<readonly string[]>([]);
   const [filterColors, setFilterColors] = useState<readonly MarkerColor[]>([]);
@@ -806,6 +809,9 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setDetailErrorMessage(null);
     setErrorMessage(null);
     setStatusAnnouncement('');
+    // PDF viewer session state belongs to the previous backend session (Slice 4A).
+    setPdfCurrentPageState(1);
+    setPdfJumpTarget(null);
     hasLoadedMetaRef.current = false;
   }, []);
 
@@ -1628,8 +1634,20 @@ export function useViewerController(injectedBackend?: BackendPort): {
   }, []);
 
   const jumpToPdfPage = useCallback((page: number) => {
-    setPdfJumpTarget((prev) => ({ page, seq: (prev?.seq ?? 0) + 1 }));
+    pdfJumpSeqRef.current += 1;
+    setPdfJumpTarget({ page, seq: pdfJumpSeqRef.current });
   }, []);
+
+  // Every selection change — list auto-selection, reveal, keyboard navigation, manual
+  // clicks alike — funnels through this render-time adjustment (the React-endorsed
+  // pattern for derived state): page cursor and pending jump belong to the previously
+  // open document and can never leak into the next one, not even for one render.
+  const [prevPdfSelectedId, setPrevPdfSelectedId] = useState<string | null>(null);
+  if (prevPdfSelectedId !== selectedId) {
+    setPrevPdfSelectedId(selectedId);
+    setPdfCurrentPageState(1);
+    setPdfJumpTarget(null);
+  }
 
   const getOriginalBinary = useCallback(
     async (itemId: string): Promise<Uint8Array | null> => {
@@ -1673,9 +1691,6 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const selectItem = useCallback((id: string, openMobileDoc = false) => {
     relativeNavSeqRef.current += 1;
     setSelectedId(id);
-    // PDF page state belongs to the previously open document (Slice 4A).
-    setPdfCurrentPageState(1);
-    setPdfJumpTarget(null);
     if (openMobileDoc) setMobilePane('doc');
   }, []);
 

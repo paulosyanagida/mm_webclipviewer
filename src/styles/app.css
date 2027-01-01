@@ -2930,13 +2930,16 @@ button {
 /* PDF Advanced Viewer (REQ-DOC-03d, Phase 4 Slice 4A) */
 .vw-pdf-scroll {
   overflow-y: auto;
-  overflow-x: hidden;
+  overflow-x: auto;
   display: flex;
   flex-direction: column;
-  align-items: center;
+  /* flex-start is load-bearing: with align-items:center an overflowing child would
+     clip its left edge into unreachable negative space even when scrollable. The
+     pages column re-centers itself with margin-inline:auto instead. */
+  align-items: flex-start;
   padding: 16px 24px 64px;
   outline: none;
-  touch-action: pan-y;
+  touch-action: pan-x pan-y;
 }
 
 .vw-pdf-pages {
@@ -2944,7 +2947,10 @@ button {
   flex-direction: column;
   align-items: stretch;
   gap: 12px;
-  max-width: 100%;
+  /* No max-width clamp: at 125/150% zoom the column is deliberately wider than the
+     scroller, and both ends stay reachable through horizontal scrolling. At 100% or
+     narrower, margin-inline:auto keeps the column centered exactly as before. */
+  margin-inline: auto;
 }
 
 .vw-pdf-page {
@@ -3072,6 +3078,7 @@ button {
 .vw-pdf-anchor-banner {
   position: sticky;
   top: 0;
+  left: 0;
   z-index: var(--layer-overlay, 20);
   display: flex;
   align-items: center;
@@ -3132,6 +3139,11 @@ button {
      coarse-pointer touch target contract. */
   .vw-zoom-group .vw-ib,
   .vw-zoom-group .vw-zoom-val {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+
+  .vw-pdf-anchor-banner .vw-btn {
     min-inline-size: 44px;
     min-block-size: 44px;
   }

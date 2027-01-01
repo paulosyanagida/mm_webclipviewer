@@ -1,5 +1,5 @@
 /**
- * pdf.js engine bootstrap + per-item document cache (REQ-DOC-03d, REQ-DUAL-02).
+ * pdf.js engine bootstrap + per-item document leases (REQ-DOC-03d, REQ-DUAL-02).
  *
  * Single-HTML `file://` constraints drive every decision here:
  * - The pdf.js worker AND renderer worker sources are inlined as raw strings by Vite
@@ -11,26 +11,45 @@
  * - Environments without `Worker`/`URL.createObjectURL` (jsdom unit tests) degrade to
  *   `null` documents — callers render the extracted-text placeholder instead.
  *
- * Documents are cached per clip id with reference counting because two independent
- * component trees (the scrolling surface and the inspector thumbnail rail) share one
- * parsed document; `releasePdfDocument` destroys the loading task — which terminates
- * the worker — exactly when the last consumer detaches.
+ * Documents are shared per clip id through an idempotent lease protocol because two
+ * independent component trees (the scrolling surface and the inspector thumbnail
+ * rail) share one parsed document, and React StrictMode replays effect mount/cleanup:
+ * - `acquirePdfDocument` synchronously registers one reservation per consumer and
+ *   returns a handle `{ promise, cancel() }`; consumers cancel the reservation on
+ *   unmount while the parse is still pending.
+ * - When the parse succeeds, the promise resolves to a lease `{ doc, numPages,
+ *   release() }`; `release()` is idempotent and exactly one drop ever happens per
+ *   consumer across `cancel()` + `release()` — double release is impossible.
+ * - The worker is destroyed exactly when the LAST consumer drops. If every waiter
+ *   cancels mid-parse, the loading task is destroyed immediately (or as soon as it
+ *   exists) — a half-parsed document never leaks a worker, and a live parse is never
+ *   shot down while other waiters still need it.
  */
 import type { PDFDocumentLoadingTask, PDFDocumentProxy } from 'pdfjs-dist';
 
-export interface PdfEngineDocument {
+export interface PdfDocumentLease {
   readonly doc: PDFDocumentProxy;
   readonly numPages: number;
+  /** Idempotent — every call after the first is a no-op. */
+  readonly release: () => void;
 }
 
-interface CacheEntry {
-  readonly doc: PDFDocumentProxy;
-  readonly loadingTask: PDFDocumentLoadingTask;
+export interface PdfAcquireHandle {
+  /** Resolves to the shared document lease, or null when unavailable/failed/cancelled-out. */
+  readonly promise: Promise<PdfDocumentLease | null>;
+  /** Drops this consumer's reservation. Idempotent and mutually exclusive with lease release. */
+  readonly cancel: () => void;
+}
+
+interface EngineEntry {
   refCount: number;
+  doc: PDFDocumentProxy | null;
+  loadingTask: PDFDocumentLoadingTask | null;
+  taskDestroyed: boolean;
+  promise: Promise<PDFDocumentProxy | null>;
 }
 
-const documentCache = new Map<string, CacheEntry>();
-const pendingLoads = new Map<string, Promise<PdfEngineDocument | null>>();
+const entries = new Map<string, EngineEntry>();
 
 let configured = false;
 let workerObjectUrl: string | null = null;
@@ -76,76 +95,133 @@ export function isPdfEngineSupported(): boolean {
   );
 }
 
-/**
- * Acquires the parsed document for `itemId`, loading it through `loadBytes` on first
- * use. Concurrent acquires share one in-flight parse. Returns null when the engine is
- * unavailable, the bytes are missing, or parsing fails — callers must fall back.
- */
-export async function acquirePdfDocument(
-  itemId: string,
-  loadBytes: () => Promise<Uint8Array | null>,
-): Promise<PdfEngineDocument | null> {
-  if (!isPdfEngineSupported()) return null;
-  const cached = documentCache.get(itemId);
-  if (cached) {
-    cached.refCount += 1;
-    return { doc: cached.doc, numPages: cached.doc.numPages };
-  }
-  const pending = pendingLoads.get(itemId);
-  if (pending) {
-    const shared = await pending;
-    if (!shared) return null;
-    // The pending load already accounts one reference; register this consumer too.
-    const entry = documentCache.get(itemId);
-    if (entry) entry.refCount += 1;
-    return shared;
-  }
-  const loadPromise = (async (): Promise<PdfEngineDocument | null> => {
-    try {
-      const bytes = await loadBytes();
-      if (!bytes || bytes.byteLength === 0) return null;
-      const pdfjs = await loadPdfjsModule();
-      const loadingTask = pdfjs.getDocument({
-        data: bytes,
-        // v6 never uses eval(); no cMapUrl/standardFontDataUrl is configured on purpose:
-        // the inline worker carries packed CMaps, so parsing never issues a network
-        // request (REQ-DUAL-02). System fonts cover non-embedded font fallbacks.
-        useSystemFonts: true,
-      });
-      const doc = await loadingTask.promise;
-      documentCache.set(itemId, { doc, loadingTask, refCount: 1 });
-      return { doc, numPages: doc.numPages };
-    } catch {
-      return null;
-    } finally {
-      pendingLoads.delete(itemId);
-    }
-  })();
-  pendingLoads.set(itemId, loadPromise);
-  return loadPromise;
-}
+type InjectedDocumentLoader = () => { readonly loadingTask: PDFDocumentLoadingTask } | null;
+
+let documentLoaderOverride: InjectedDocumentLoader | null = null;
 
 /**
- * Detaches one consumer. When the last consumer detaches, the loading task is
- * destroyed — terminating the worker — and the entry is dropped so a later acquire
- * re-parses cleanly (e.g. after the underlying file was externally replaced).
+ * Test-only injection point: replaces the pdf.js `getDocument` call with a
+ * deterministic factory so lease accounting can be unit-tested without workers.
  */
-export function releasePdfDocument(itemId: string): void {
-  const entry = documentCache.get(itemId);
-  if (!entry) return;
-  entry.refCount -= 1;
-  if (entry.refCount > 0) return;
-  documentCache.delete(itemId);
+export function __setPdfDocumentLoaderForTests(loader: InjectedDocumentLoader | null): void {
+  documentLoaderOverride = loader;
+}
+
+function destroyTaskOnce(entry: EngineEntry): void {
+  if (!entry.loadingTask || entry.taskDestroyed) return;
+  entry.taskDestroyed = true;
   void entry.loadingTask.destroy().catch(() => {
     // best-effort worker teardown — a failed destroy must never surface to the UI
   });
 }
 
+function evictEntry(itemId: string, entry: EngineEntry): void {
+  if (entries.get(itemId) === entry) entries.delete(itemId);
+}
+
+function startLoad(itemId: string, loadBytes: () => Promise<Uint8Array | null>): EngineEntry {
+  const entry: EngineEntry = {
+    refCount: 0,
+    doc: null,
+    loadingTask: null,
+    taskDestroyed: false,
+    promise: Promise.resolve(null),
+  };
+  entry.promise = (async () => {
+    try {
+      const bytes = await loadBytes();
+      if (!bytes || bytes.byteLength === 0) return null;
+      if (documentLoaderOverride) {
+        const injected = documentLoaderOverride();
+        if (!injected) return null;
+        entry.loadingTask = injected.loadingTask;
+      } else {
+        const pdfjs = await loadPdfjsModule();
+        entry.loadingTask = pdfjs.getDocument({
+          data: bytes,
+          // v6 never uses eval(); no cMapUrl/standardFontDataUrl is configured on purpose:
+          // the inline worker carries packed CMaps, so parsing never issues a network
+          // request (REQ-DUAL-02). System fonts cover non-embedded font fallbacks.
+          useSystemFonts: true,
+        });
+      }
+      const doc = await entry.loadingTask.promise;
+      if (entry.refCount <= 0) {
+        // Every waiter cancelled mid-parse: recycle the worker rather than caching a
+        // document nobody is waiting for. Waiters resolve null via the shared promise.
+        destroyTaskOnce(entry);
+        return null;
+      }
+      entry.doc = doc;
+      return doc;
+    } catch {
+      // Parse/loader failure: reclaim the worker and evict so a later open retries fresh.
+      destroyTaskOnce(entry);
+      return null;
+    } finally {
+      // A null settlement means no consumer will ever hold a lease on this entry —
+      // drop it from the cache immediately so retries are not pinned to the corpse.
+      if (!entry.doc) evictEntry(itemId, entry);
+    }
+  })();
+  return entry;
+}
+
+/**
+ * Acquires one reservation on the shared document for `itemId`, loading it through
+ * `loadBytes` on first use. The reservation is counted synchronously, so concurrent
+ * consumers (surface + thumbnail rail, StrictMode remounts) always share one parse.
+ * Consumers MUST call `handle.cancel()` on unmount while pending, and `lease.release()`
+ * once the lease is handed out — the two paths are mutually exclusive and idempotent.
+ */
+export function acquirePdfDocument(
+  itemId: string,
+  loadBytes: () => Promise<Uint8Array | null>,
+): PdfAcquireHandle {
+  if (!documentLoaderOverride && !isPdfEngineSupported()) {
+    return { promise: Promise.resolve(null), cancel: () => {} };
+  }
+  let entry = entries.get(itemId);
+  if (!entry || (!entry.doc && entry.refCount <= 0)) {
+    entry = startLoad(itemId, loadBytes);
+    entries.set(itemId, entry);
+  }
+  const shared = entry;
+  shared.refCount += 1;
+
+  let dropped = false;
+  const dropOnce = () => {
+    if (dropped) return;
+    dropped = true;
+    shared.refCount -= 1;
+    if (shared.refCount <= 0) {
+      evictEntry(itemId, shared);
+      destroyTaskOnce(shared);
+    }
+  };
+
+  const promise = shared.promise.then((doc) => {
+    if (!doc) {
+      // Failed/cancelled-out parse — the reservation evaporates with it.
+      dropOnce();
+      return null;
+    }
+    const lease: PdfDocumentLease = {
+      doc,
+      numPages: doc.numPages,
+      release: () => dropOnce(),
+    };
+    return lease;
+  });
+
+  return { promise, cancel: dropOnce };
+}
+
 /** Test-only hook: drops every cached document (workers included). */
 export function resetPdfEngineForTests(): void {
-  for (const [id] of documentCache) {
-    releasePdfDocument(id);
+  for (const [id, entry] of entries) {
+    destroyTaskOnce(entry);
+    entries.delete(id);
   }
-  documentCache.clear();
-  pendingLoads.clear();
+  entries.clear();
 }
