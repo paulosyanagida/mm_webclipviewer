@@ -1,5 +1,6 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isEpubCfiAnchor } from '../core/epub/epubCfi';
 import { loadEpubDocument } from '../core/epub/epubDocumentCache';
 import type { EpubTocNode } from '../core/epub/epubParser';
 import {
@@ -1100,7 +1101,9 @@ export function InspectorPane({
               onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
               onDelete={() => void onDeleteMarker(item.id, marker.id)}
               onJumpToAnchor={
-                onQuoteAnchorJump && marker.anchor ? () => onQuoteAnchorJump(marker) : undefined
+                onQuoteAnchorJump && isEpubCfiAnchor(marker.anchor)
+                  ? () => onQuoteAnchorJump(marker)
+                  : undefined
               }
             />
           ))}
