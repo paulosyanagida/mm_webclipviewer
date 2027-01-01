@@ -60,3 +60,18 @@
 - `getPage` メタデータ失敗のフォールバック遷移：Surface/Rail 双方のループを try/catch で保護しリース解放→抽出テキスト表示。モック単体テストで Red→Green
 - ピル前/次ボタン `title`・IME keyCode 229・Escape stopPropagation・coarse 44px バナーボタン・`.vw-qblock.is-focused` 厳密表明・FS Access パス末尾スラッシュ正規化を実施
 - 修正後ゲート実測：Vitest **398/398**・E2E **135/135**（PDF スペック 14/14 両ランタイム）・Single-HTML **2953.9 KiB/外部資産 0**・Rust 両マニフェスト fmt/clippy/test 緑・30k SLA（coldSearch 65.3/50.8ms・warm p95 15ms 台）すべて終了コード 0
+
+## 2026-01-02 Phase 4 Slice 4B（EPUB 高度ビューア）検証エビデンス
+
+- ゼロ依存 ZIP リーダー（Web 標準 `DecompressionStream('deflate-raw')`＋Store(0)）を `src/core/epub/zipReader.ts` に実装 — パストラバーサル（`..`・先頭 `/`・バックスラッシュ・NUL）拒否・ZIP 爆弾上限（2048 エントリ・総 96 MiB・1 エントリ 24 MiB）を例外なし fail-closed 結果型で返却し、破損 ZIP は抽出テキストフォールバックへ安全退避（`REQ-INGEST-03`）。単体 6/6
+- EPUB パッケージ解析（`epubParser.ts`）：`container.xml`→OPF→spine 順章リスト。TOC は EPUB 3 nav（`epub:type="toc"`）優先→EPUB 2 `toc.ncx`→spine タイトルフォールバックで最大 3 階層へ正規化し `chapterIndex`＋任意 `#fragment` を保持。単体 5/5
+- 厳格サニタイズ（`epubSanitize.ts`・DOMPurify）：`<script>`/`<iframe>`/`<object>`/`<embed>`/`<form>`/`<style>`/`<link>`/`<base>`/`<meta>`/`foreignObject`・全 `on*` 属性・`javascript:`/`data:text/html` を除去し、`http(s)`・プロトコル相対の外部参照は画像を含めて完全遮断（`REQ-DUAL-02`）。EPUB 内相対画像は PNG/JPEG/WebP/GIF 限定で検証済みアーカイブ内パスから一時 Blob ObjectURL へ解決し、世代番号ガードつきで章切替・アイテム切替・アンマウント時に漏れなく revoke（リーク 0 を単体で実証）。単体 8/8＋章コンテンツ 4/4
+- EPUB CFI コーデック（`epubCfi.ts`）：`epubcfi(/6/<spineStep>!/...)` 形式をスキーマ変更なしで `Marker.anchor` 文字列へ encode/decode — 不正値・負数・範囲外はすべて `null` 拒否、未特定判定、`_quotation.md`（TS/Rust `percent_encode` 互換）byte-exact 往復冪等を単体 9/9 で実証
+- `EpubViewerSurface.tsx`：`article.vw-epub-page` の 40 文字組版（`max-inline-size: min(100%, calc(var(--reading-size) * 40))`・`line-height: 1.8`・`line-break: strict`・`text-wrap: pretty`）と UI-4 読書フォント連動（sans/serif/custom、クローム非波及）を両ランタイム E2E で実証。`aria-label`（章見出し＋章位置）・キーボードフォーカス可能。共有 `FloatingPagePill` を任意ラベル props 化して「前の章/次の章」対応（バンドル・PDF の既存文言・挙動不変）
+- アウトラインタブ EPUB TOC 統合（`REQ-INSP-02`）：共通再帰 `.vw-toc-tree`＋0.5px ガイド＋シェブロン独立開閉で最大 3 階層を描画し、クリックで章＋`#fragment` 移動、現在章へ `aria-current="location"` 追従
+- CFI マーカー：章内テキスト選択→12 色ツールバー（`role="toolbar"`・Escape 閉鎖・ビューポート収まり・coarse 44×44・`aria-label`＋`title`）→`createMarker` 永続化→`--marker-<color>` インラインハイライト→クリックで `.vw-qblock.is-focused` 厳密フォーカス→別章引用クリックで自動章ジャンプ＋視認位置スクロール。未特定アンカーバナー（`role="status"`・再指定ボタン）→章内選択で `updateMarkerAnchor`（Undo 対応）により解消 — すべて両ランタイム E2E で実証
+- 状態ライフサイクル：`epubCurrentChapter`/ジャンプ単調 seq・`<EpubViewerSurface key={item.id}>` remount・`resetBackendSessionState()`/render-time adjustment で確実リセット。EPUB A→B 切替で章 1 復帰＋初回ジャンプ非飲込を E2E 4b-5 で実証。破損 EPUB・原本不在は抽出テキスト＋明示プレースホルダー（`role="note"`）へクラッシュせずフォールバック
+- Red→Green 実測の主な修正：ハイライトクリック未到達（手動 DOM 委譲のライフサイクル競合 → React 合成イベントへ置換・4b-3 Red→Green）、plain ジャンプのスクロールトップリセット欠落、legacy 自由文アンカー引用の blockquote 契約回帰（ui-3b Red 検出 → epubcfi 解釈可能時のみジャンプボタン化へ修正・16/16 復旧）
+- Rust：`read_clip_binary` 回帰テストに EPUB バイト往復一致を追加（`begin_ingest_asset`+raw chunk 経路、`ClipFormat::Epub`→`original.epub`）。両マニフェストで `cargo fmt --check`・`cargo clippy --all-targets -- -D warnings`・`cargo test` 終了コード 0（core は変更なしで既存 221/221・tauri shell 5/5）
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **436/436**・E2E **145/145**（EPUB スペック 10/10 両ランタイム含む）・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**。Single-HTML バンドル実測 **2978.6 KiB**・外部資産 0（5 MiB 予算内、`verify-singlehtml.mjs` 無変更）
+- 未検収のまま維持：macOS 実機 `.app` での EPUB 描画・スクリーンリーダー実機読み上げ・狭幅実タッチ。グレードは **B+** 維持
