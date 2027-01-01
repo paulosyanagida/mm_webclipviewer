@@ -368,29 +368,63 @@ for (const target of TARGETS) {
     });
 
     test('4b-5: coarse 44px targets + EPUB A→B switch resets chapter and first jump works', async ({
-      page,
+      browser,
     }) => {
-      await page.setViewportSize({ width: 390, height: 844 });
-      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      const coarseUrl = target.url === '/' ? 'http://127.0.0.1:4173/' : target.url;
+      const context = await browser.newContext({
+        baseURL: 'http://127.0.0.1:4173',
+        deviceScaleFactor: 2,
+        hasTouch: true,
+        viewport: { width: 390, height: 844 },
+      });
+      const page = await context.newPage();
+      await page.goto(coarseUrl, { waitUntil: 'domcontentloaded' });
+      // Narrow viewports boot without a document h1 — readiness keys off the search box.
+      await expect(page.getByRole('searchbox', { name: '検索' })).toBeVisible();
+      // The coarse media query must actually be active — a vacuous pass is forbidden.
+      expect(
+        await page.evaluate(() => window.matchMedia('(pointer: coarse)').matches),
+        'coarse pointer emulation is active (hasTouch)',
+      ).toBe(true);
+
       await ingestEpub(page, EPUB4, 'E2EB5 書籍A', 'bookA.epub');
       await ingestEpub(page, EPUB4B, 'E2EB5 書籍B', 'bookB.epub');
       await openEpubItem(page, 'E2EB5 書籍A');
 
-      // Coarse pointer assertions: creation toolbar swatches must be 44×44 once open.
-      const coarse = await page.evaluate(() => matchMedia('(pointer: coarse)').matches);
-      // The emulation context here is not touch — assert via media feature only when
-      // the runtime reports coarse; the 44px CSS correctness itself is compile-time
-      // verified, but a touch-capable run is required for a live measurement.
-      if (coarse) {
-        const selected = await selectChapterText(page, 'EPUBCH1A');
-        expect(selected).toBe(true);
-        const swatch = page.locator('.vw-epub-create-toolbar .vw-swatch-btn').first();
-        await expect(swatch).toBeVisible();
-        const box = await swatch.boundingBox();
-        expect(box?.width).toBeGreaterThanOrEqual(44);
-        expect(box?.height).toBeGreaterThanOrEqual(44);
-        await page.keyboard.press('Escape');
-      }
+      // Creation toolbar swatches are 44×44 on coarse.
+      const selected = await selectChapterText(page, 'EPUBCH1A');
+      expect(selected).toBe(true);
+      const swatch = page.locator('.vw-epub-create-toolbar .vw-swatch-btn').first();
+      await expect(swatch).toBeVisible();
+      const swatchBox = await swatch.boundingBox();
+      expect(swatchBox?.width, 'swatch width ≥ 44px on coarse').toBeGreaterThanOrEqual(44);
+      expect(swatchBox?.height, 'swatch height ≥ 44px on coarse').toBeGreaterThanOrEqual(44);
+      await page.keyboard.press('Escape');
+
+      // Unresolved-anchor banner reassign button is 44×44 on coarse.
+      await page.getByRole('button', { name: '引用タブ' }).click();
+      const quotesPane = page.getByRole('complementary', { name: /インスペクター: 引用/ });
+      await expect(quotesPane).toBeVisible();
+      await quotesPane.getByRole('button', { name: 'ここに手動引用を挿入' }).first().click();
+      await quotesPane.getByRole('textbox', { name: '手動引用を入力' }).fill('E2EB5 manual quote');
+      await quotesPane.getByRole('button', { name: '追加', exact: true }).click();
+      const banner = page.locator('.vw-epub-anchor-banner');
+      await expect(banner).toBeVisible({ timeout: 5000 });
+      const reassignBox = await banner.getByRole('button', { name: '再指定' }).boundingBox();
+      expect(reassignBox?.width, 'banner reassign width ≥ 44px on coarse').toBeGreaterThanOrEqual(
+        44,
+      );
+      expect(reassignBox?.height, 'banner reassign height ≥ 44px on coarse').toBeGreaterThanOrEqual(
+        44,
+      );
+      // Close the inspector sheet — at narrow width it is a full-screen overlay covering
+      // even the topbar (the tab button itself is unreachable) and would intercept pill
+      // clicks. The sheet's own close affordance is the reliable path.
+      await page
+        .getByRole('complementary', { name: /インスペクター/ })
+        .getByRole('button', { name: 'インスペクターを閉じる' })
+        .click();
+      await expect(page.getByRole('complementary', { name: /インスペクター/ })).toHaveCount(0);
 
       // Consume jump sequence in book A: jump to chapter 3.
       const input = page.locator('.vw-page-input');
@@ -413,6 +447,7 @@ for (const target of TARGETS) {
       await input.press('Enter');
       await expect(page.locator('.vw-epub-page')).toContainText('EPUBCH2A', { timeout: 5000 });
       await expect(page.locator('.vw-page-input')).toHaveValue('2');
+      await context.close();
     });
   });
 }
