@@ -161,12 +161,22 @@ export interface EpubFixtureOptions {
 }
 
 function chapterXhtml(index: number, extra = ''): string {
+  // Chapter 2 carries filler before its section anchor so the `#ch2-sec` fragment
+  // target starts below the fold — fragment-jump assertions stay non-vacuous.
+  const filler =
+    index === 2
+      ? Array.from(
+          { length: 40 },
+          (_, i) => `<p>Chapter 2 filler paragraph ${i + 1} padding the scroll measure.</p>`,
+        ).join('\n')
+      : '';
   return `<?xml version="1.0" encoding="UTF-8"?>
 <html xmlns="http://www.w3.org/1999/xhtml">
 <head><title>Chapter ${index}</title></head>
 <body>
 <h1 id="ch${index}-top">Chapter ${index} Heading</h1>
 <p>Chapter ${index} opening paragraph with deterministic marker text EPUBCH${index}A.</p>
+${filler}
 <h2 id="ch${index}-sec">Section ${index}.1</h2>
 <p>Second block of chapter ${index} with marker EPUBCH${index}B for selection tests.</p>
 ${extra}

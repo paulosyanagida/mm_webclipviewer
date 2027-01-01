@@ -227,6 +227,20 @@ for (const target of TARGETS) {
       await tree.locator('.vw-toc-item.is-l3').first().click();
       await expect(page.locator('.vw-epub-page')).toContainText('EPUBCH2A');
       await expect(page.locator('.vw-page-input')).toHaveValue('2');
+      // Fragment move is non-vacuous: the fixture pads chapter 2 so `#ch2-sec` starts
+      // far below the fold — after the jump it must sit inside the scroll viewport.
+      await expect
+        .poll(async () =>
+          page.evaluate(() => {
+            const el = document.querySelector('#ch2-sec');
+            const scroll = document.querySelector('.vw-doc-scroll');
+            if (!el || !scroll) return null;
+            const er = el.getBoundingClientRect();
+            const sr = scroll.getBoundingClientRect();
+            return er.top >= sr.top - 1 && er.top < sr.bottom;
+          }),
+        )
+        .toBe(true);
       // aria-current follows the jump.
       await expect(tree.locator('[aria-current="location"]')).toHaveCount(1);
     });
