@@ -377,6 +377,9 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
           externalEditorCommand: 'mm_editor',
           watchDebounceMs: 300,
           maxImportSizeMb: 100,
+          autoMarkRead: false,
+          autoMarkReadDelaySec: 3,
+          autoMarkReadOnScrollEnd: true,
         })
       ).readingFontFamily,
     ).toBe('serif');

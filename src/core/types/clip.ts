@@ -304,6 +304,14 @@ export interface AppSettings {
   readonly externalEditorCommand: string;
   readonly watchDebounceMs: number;
   readonly maxImportSizeMb: number;
+  /**
+   * ADR-06 automatic read marking — the DEFAULT IS ALWAYS OFF (manual-only is the
+   * product default). `autoMarkReadOnScrollEnd` is inert while the master switch
+   * is off; the delay is clamped to integer `1..=60` at every boundary.
+   */
+  readonly autoMarkRead: boolean;
+  readonly autoMarkReadDelaySec: number;
+  readonly autoMarkReadOnScrollEnd: boolean;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -314,6 +322,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   externalEditorCommand: '',
   watchDebounceMs: 300,
   maxImportSizeMb: 100,
+  autoMarkRead: false,
+  autoMarkReadDelaySec: 3,
+  autoMarkReadOnScrollEnd: true,
 };
 
 export type DuplicatePolicy = 'detect' | 'update' | 'create_new';

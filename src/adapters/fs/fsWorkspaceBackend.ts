@@ -23,6 +23,7 @@ import {
   sanitizeSlug,
   sanitizeSvgContent,
 } from '../../core/ingest/ingestLogic';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   formatNoteForDisk,
   parseQuotationMarkdown,
@@ -1160,8 +1161,12 @@ export class FsWorkspaceBackend implements BackendPort {
   }
 
   async saveAppSettings(settings: AppSettings): Promise<AppSettings> {
-    this.settings = settings;
-    persistStoredSettings(settings);
+    // ADR-06 boundary normalization — the same clamp/coercion contract as every
+    // other adapter, so a corrupt or hand-edited payload can never persist
+    // out-of-range values regardless of which runtime wrote them.
+    const next: AppSettings = { ...settings, ...normalizeAutoReadSettings(settings) };
+    this.settings = next;
+    persistStoredSettings(next);
     return this.settings;
   }
 

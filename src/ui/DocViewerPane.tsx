@@ -58,6 +58,7 @@ import {
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { PdfViewerSurface } from './PdfViewerSurface';
+import { isScrolledToEnd } from '../core/reading/autoRead';
 import { useDocStageInteractions } from './useDocStageInteractions';
 
 const PRIMARY_PICKER_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
@@ -75,6 +76,13 @@ export interface DocViewerPaneProps {
   readonly capabilities: RuntimeCapabilities | null;
   readonly isWide: boolean;
   readonly isNarrow: boolean;
+  /**
+   * ADR-06: scroll-end automatic read marking. Presence of the callback means the
+   * trigger is enabled (`autoMarkRead && autoMarkReadOnScrollEnd`); the callback
+   * itself re-validates every fire-time gate inside the controller, so this prop
+   * is purely the scroll-end SENSOR.
+   */
+  readonly onAutoReadScrollEnd?: ((itemId: string) => void) | undefined;
   readonly isFullscreenDoc: boolean;
   readonly undoCount: number;
   readonly onBackToList: () => void;
@@ -289,6 +297,7 @@ function DocViewerPaneImpl({
   capabilities,
   isWide,
   isNarrow,
+  onAutoReadScrollEnd,
   isFullscreenDoc,
   undoCount,
   onBackToList,
@@ -427,7 +436,14 @@ function DocViewerPaneImpl({
 
   const pokePill = () => pillRef.current?.poke();
 
+  // ADR-06 scroll-end sensor — viewport/chapter positions are reported upward by
+  // the PDF/EPUB surfaces; `{ total: 0 }` means "not yet reported" and must never
+  // count as final, otherwise the first page of a long document could fire early.
+  const pdfViewportInfoRef = useRef({ current: 0, total: 0 });
+  const epubChapterInfoRef = useRef({ current: 0, total: 0 });
+
   const handleEpubChapterInfo = (currentChapter: number, totalChapters: number) => {
+    epubChapterInfoRef.current = { current: currentChapter, total: totalChapters };
     setEpubNumChapters((prev) => (prev === totalChapters ? prev : totalChapters));
     onEpubCurrentChapterChange(currentChapter);
     // Chapter interaction keeps the pill alive for coarse-pointer users (REQ-DOC-04).
@@ -435,6 +451,7 @@ function DocViewerPaneImpl({
   };
 
   const handlePdfViewportInfo = (currentPage: number, totalPages: number) => {
+    pdfViewportInfoRef.current = { current: currentPage, total: totalPages };
     setPdfNumPages((prev) => (prev === totalPages ? prev : totalPages));
     onPdfCurrentPageChange(currentPage);
     // Scroll interaction counts as pill activity — touch/coarse-pointer users never
@@ -868,6 +885,50 @@ function DocViewerPaneImpl({
     scrollRef: docScrollRef,
     enabled: Boolean(item),
   });
+
+  // ADR-06 scroll-end sensor. The listener attaches to the STABLE stage wrapper in
+  // the capture phase — scroll events do not bubble, but they do propagate downward
+  // during capture, so surface swaps (markdown ↔ html ↔ pdf ↔ epub ↔ image) never
+  // orphan the listener. The final-page gate confines multi-page formats to their
+  // last page/chapter; short non-scrollable documents can never misfire because
+  // `isScrolledToEnd` demands genuine scroll slack.
+  useEffect(() => {
+    if (!onAutoReadScrollEnd || !item) return;
+    const stage = stageRef.current;
+    if (!stage) return;
+    const itemId = item.id;
+    const itemFormat = item.format;
+    const onScrollCapture = (event: Event) => {
+      const el = event.target;
+      if (!(el instanceof HTMLElement)) return;
+      if (!isScrolledToEnd({
+        scrollTop: el.scrollTop,
+        clientHeight: el.clientHeight,
+        scrollHeight: el.scrollHeight,
+        thresholdPx: 24,
+      })) return;
+      if (isBundle) {
+        const last = bundleChildren[bundleChildren.length - 1];
+        if (last && activeBundleChild?.id !== last.id) return;
+      } else if (itemFormat === 'pdf') {
+        const v = pdfViewportInfoRef.current;
+        if (!(v.total >= 1 && v.current >= v.total)) return;
+      } else if (itemFormat === 'epub') {
+        const v = epubChapterInfoRef.current;
+        if (!(v.total >= 1 && v.current >= v.total)) return;
+      }
+      onAutoReadScrollEnd(itemId);
+    };
+    stage.addEventListener('scroll', onScrollCapture, { capture: true, passive: true });
+    return () => stage.removeEventListener('scroll', onScrollCapture, { capture: true });
+  }, [onAutoReadScrollEnd, item, isBundle, bundleChildren, activeBundleChild, stageRef]);
+
+  // Reset multi-page position knowledge on article switch — a stale "last page"
+  // report from the previous article must never satisfy the gate for the next one.
+  useEffect(() => {
+    pdfViewportInfoRef.current = { current: 0, total: 0 };
+    epubChapterInfoRef.current = { current: 0, total: 0 };
+  }, [item?.id]);
 
   // Edge arrows render in single-document contexts only (REQ-DOC-05):
   // wide fullscreen reader or narrow single-column detail.

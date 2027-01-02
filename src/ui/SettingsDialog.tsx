@@ -9,6 +9,7 @@ import type {
   RuntimeCapabilities,
   ThemeMode,
 } from '../core/types/clip';
+import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import { sanitizeReadingFontCustom } from '../core/types/clip';
 import { isReadingFontInstalled } from '../state/readingFont';
 import { CloseIcon, DownloadIcon } from './icons';
@@ -89,6 +90,16 @@ export function SettingsDialog({
   const [editorCmd, setEditorCmd] = useState(settings.externalEditorCommand);
   const [debounceMs, setDebounceMs] = useState(String(settings.watchDebounceMs));
   const [maxSizeMb, setMaxSizeMb] = useState(String(settings.maxImportSizeMb));
+  // ADR-06 auto-read drafting: the delay input is a controlled draft (IME-safe),
+  // while the two toggles persist immediately on change.
+  const [autoReadDelayDraft, setAutoReadDelayDraft] = useState(
+    String(settings.autoMarkReadDelaySec),
+  );
+  const autoReadDelayCompositionRef = useRef(false);
+  // Synchronous mirror of the delay draft — controlled-input state flushes one
+  // macrotask behind fast scripted input (fill → Enter in the same tick), and the
+  // commit path must never clamp a stale draft back over what the user typed.
+  const autoReadDelayDraftRef = useRef(String(settings.autoMarkReadDelaySec));
   const [busyAction, setBusyAction] = useState<'backup' | 'cache' | 'rebuild' | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
   const closeBtnRef = useRef<HTMLButtonElement>(null);
@@ -139,6 +150,9 @@ export function SettingsDialog({
     setDebounceMs(String(settings.watchDebounceMs));
     setMaxSizeMb(String(settings.maxImportSizeMb));
     setCustomFontDraft(settings.readingFontCustom);
+    const autoDelay = String(settings.autoMarkReadDelaySec);
+    autoReadDelayDraftRef.current = autoDelay;
+    setAutoReadDelayDraft(autoDelay);
   }, [settings]);
 
   useEffect(() => {
@@ -282,6 +296,39 @@ export function SettingsDialog({
       const maxScrollLeft = input.scrollWidth - input.clientWidth;
       if (input.scrollLeft !== maxScrollLeft) input.scrollLeft = maxScrollLeft;
     });
+  };
+
+  // ADR-06 — the master switch and scroll-end toggle persist immediately; the
+  // delay input follows the same IME-respecting blur/Enter-commit contract as the
+  // external editor command field, clamped to integer `1..=60` on save.
+  const handleToggleAutoMarkRead = async (enabled: boolean) => {
+    await finishSettingsSave(
+      () => onUpdateSettings({ autoMarkRead: enabled }),
+      enabled ? '自動既読を有効にしました' : '自動既読を無効にしました',
+    );
+  };
+
+  const handleToggleAutoReadScrollEnd = async (enabled: boolean) => {
+    await finishSettingsSave(
+      () => onUpdateSettings({ autoMarkReadOnScrollEnd: enabled }),
+      enabled
+        ? '末尾スクロールでの自動既読を有効にしました'
+        : '末尾スクロールでの自動既読を無効にしました',
+    );
+  };
+
+  const handleSaveAutoReadDelay = async () => {
+    if (autoReadDelayCompositionRef.current) return;
+    const parsed = Number.parseInt(autoReadDelayDraftRef.current, 10);
+    const clamped = clampAutoMarkReadDelaySec(parsed);
+    autoReadDelayDraftRef.current = String(clamped);
+    setAutoReadDelayDraft(String(clamped));
+    if (clamped !== settings.autoMarkReadDelaySec) {
+      await finishSettingsSave(
+        () => onUpdateSettings({ autoMarkReadDelaySec: clamped }),
+        `自動既読までの滞在時間を ${clamped} 秒に保存しました`,
+      );
+    }
   };
 
   const handleSaveMaxSize = async () => {
@@ -465,6 +512,78 @@ export function SettingsDialog({
                       <span className="vw-control-label">保存</span>
                     </button>
                   </div>
+                </div>
+
+                <div className="vw-settings-row">
+                  <span className="vw-settings-label" id="vw-set-autoread-label">
+                    自動既読（ADR-06）
+                  </span>
+                  <label className="vw-settings-check" htmlFor="vw-set-autoread">
+                    <input
+                      id="vw-set-autoread"
+                      type="checkbox"
+                      checked={settings.autoMarkRead}
+                      onChange={(e) => void handleToggleAutoMarkRead(e.target.checked)}
+                      aria-labelledby="vw-set-autoread-label vw-set-autoread-text"
+                    />
+                    <span id="vw-set-autoread-text">自動で既読にする</span>
+                  </label>
+                  <div className="vw-settings-inline">
+                    <label className="vw-settings-label" htmlFor="vw-set-autoread-delay">
+                      滞在時間（秒）
+                    </label>
+                    <input
+                      id="vw-set-autoread-delay"
+                      type="number"
+                      min={1}
+                      max={60}
+                      className="vw-inline-input vw-input-num"
+                      value={autoReadDelayDraft}
+                      disabled={!settings.autoMarkRead}
+                      onChange={(e) => {
+                        autoReadDelayDraftRef.current = e.target.value;
+                        setAutoReadDelayDraft(e.target.value);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.nativeEvent.isComposing || autoReadDelayCompositionRef.current)
+                          return;
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveAutoReadDelay();
+                        }
+                      }}
+                      onCompositionStart={() => {
+                        autoReadDelayCompositionRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        autoReadDelayCompositionRef.current = false;
+                      }}
+                      onBlur={() => {
+                        autoReadDelayCompositionRef.current = false;
+                        void handleSaveAutoReadDelay();
+                      }}
+                    />
+                    <button
+                      type="button"
+                      className="vw-btn"
+                      disabled={!settings.autoMarkRead}
+                      onClick={() => void handleSaveAutoReadDelay()}
+                    >
+                      <span className="vw-control-label">保存</span>
+                    </button>
+                  </div>
+                  <label className="vw-settings-check" htmlFor="vw-set-autoread-scrollend">
+                    <input
+                      id="vw-set-autoread-scrollend"
+                      type="checkbox"
+                      checked={settings.autoMarkReadOnScrollEnd}
+                      disabled={!settings.autoMarkRead}
+                      onChange={(e) => void handleToggleAutoReadScrollEnd(e.target.checked)}
+                    />
+                    <span id="vw-set-autoread-scrollend-text">
+                      末尾までスクロールしたら既読にする
+                    </span>
+                  </label>
                 </div>
 
                 <div className="vw-settings-row">

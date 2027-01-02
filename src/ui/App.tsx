@@ -748,6 +748,11 @@ export function App({ backend }: AppProps) {
               isWide={isWide}
               isNarrow={isNarrow}
               isFullscreenDoc={state.leftStage === 0}
+              onAutoReadScrollEnd={
+                state.settings.autoMarkRead && state.settings.autoMarkReadOnScrollEnd
+                  ? actions.requestAutoMarkRead
+                  : undefined
+              }
               undoCount={state.undoCount}
               onBackToList={handleBackToList}
               onSetDocViewMode={actions.setDocViewMode}

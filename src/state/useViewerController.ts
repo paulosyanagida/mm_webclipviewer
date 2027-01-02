@@ -42,6 +42,7 @@ import {
   type ThemeMode,
   type WebclipPatch,
 } from '../core/types/clip';
+import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import {
   clearUndoStack,
   createUndoStack,
@@ -343,6 +344,13 @@ export interface ViewerActions {
   readonly importPatchJson: (rawJson: string) => Promise<PatchApplyReport>;
   readonly toggleFav: (id: string) => Promise<boolean>;
   readonly toggleRead: (id: string) => Promise<boolean>;
+  /**
+   * ADR-06: request automatic read marking for an item. Every gate is re-evaluated
+   * at fire time (master switch, manual-unread suppression, modal layers, hidden
+   * tabs, narrow list-only view) and the transition is strictly one-way — it can
+   * never flip an item back to unread, and is a complete no-op when already read.
+   */
+  readonly requestAutoMarkRead: (itemId: string) => void;
   readonly createMarker: (input: CreateMarkerInput) => Promise<Marker | null>;
   readonly updateMarkerColor: (
     itemId: string,
@@ -602,6 +610,11 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const loadedDetailItemIdRef = useRef<string | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const lastCheckedIdRef = useRef<string | null>(null);
+  // ADR-06: when the user manually re-marks the viewed item unread, automatic
+  // marking must stay silent for the rest of that viewing session. Cleared on
+  // selection change (navigating away through another article re-arms it).
+  const autoReadSuppressedIdRef = useRef<string | null>(null);
+  const mobilePaneRef = useRef<'list' | 'doc'>(mobilePane);
 
   const entries = useMemo<readonly ListEntry[]>(() => {
     if (entriesByIndex.size === 0) return [];
@@ -612,11 +625,16 @@ export function useViewerController(injectedBackend?: BackendPort): {
 
   useEffect(() => {
     selectedIdRef.current = selectedId;
+    autoReadSuppressedIdRef.current = null;
   }, [selectedId]);
 
   useEffect(() => {
     settingsRef.current = settings;
   }, [settings]);
+
+  useEffect(() => {
+    mobilePaneRef.current = mobilePane;
+  }, [mobilePane]);
 
   useEffect(() => {
     backendRef.current = backend;
@@ -1817,7 +1835,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   const toggleRead = useCallback(
     async (id: string) => {
       if (!backend) return;
+      // ADR-06: capture the direction of this MANUAL transition — if it moves the
+      // currently viewed item from read back to unread, automatic marking must not
+      // re-fire for the rest of this viewing session.
+      const before = await backend.getItem(id);
       await backend.toggleRead(id);
+      if (before && !before.unread && id === selectedIdRef.current) {
+        autoReadSuppressedIdRef.current = id;
+      }
       pushUndo({
         label: '既読／未読切替',
         undo: async () => {
@@ -1829,6 +1854,71 @@ export function useViewerController(injectedBackend?: BackendPort): {
     },
     [backend, pushUndo, refreshList],
   );
+
+  // ADR-06 — idempotent automatic read marking. Unlike `toggleRead` this is
+  // strictly one-way: it acts only when the item is STILL unread and untrashed at
+  // fire time (validated against the backend, never a stale snapshot), so timer /
+  // scroll-end races can never flip an item back to unread. Fires no undo entry —
+  // automatic transitions must not spam the undo stack.
+  const markReadAuto = useCallback(
+    async (itemId: string) => {
+      if (!backend) return;
+      const item = await backend.getItem(itemId);
+      if (!item || !item.unread || item.trashedAt) return;
+      await backend.setItemsRead([itemId], false);
+      await refreshList();
+    },
+    [backend, refreshList],
+  );
+
+  // ADR-06 — the single fire-time gate shared by both triggers (dwell timer and
+  // scroll-end). Every condition is re-evaluated at fire time, never at schedule
+  // time: master switch, manual-unread suppression, modal layers (settings /
+  // palette / action sheets — anything with an aria-modal dialog), background
+  // tabs, and the narrow list-only view. Trash state and the unread precondition
+  // are re-validated inside `markReadAuto` itself.
+  const requestAutoMarkRead = useCallback(
+    (itemId: string) => {
+      const s = settingsRef.current;
+      if (!s.autoMarkRead) return;
+      if (autoReadSuppressedIdRef.current === itemId) return;
+      if (typeof document !== 'undefined') {
+        if (document.visibilityState === 'hidden') return;
+        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
+      }
+      // The narrow tier is `window.innerWidth < 900` (App.tsx getViewportTier) — the
+      // controller has no viewport prop, so measure at fire time instead of trusting
+      // a potentially stale closure. List-only view means the article is not open.
+      if (
+        typeof window !== 'undefined' &&
+        window.innerWidth < 900 &&
+        mobilePaneRef.current === 'list'
+      )
+        return;
+      void markReadAuto(itemId);
+    },
+    [markReadAuto],
+  );
+
+  // ADR-06 dwell trigger — selecting an item arms the timer; switching articles,
+  // unmounting, or flipping the master switch off cancels it through the effect
+  // cleanup, so a pending timer can never land on a previously closed article.
+  // Fire-time gating inside `requestAutoMarkRead` re-validates every抑止条件.
+  useEffect(() => {
+    if (!backend || !selectedId || !settings.autoMarkRead) return;
+    const delayMs = clampAutoMarkReadDelaySec(settings.autoMarkReadDelaySec) * 1000;
+    const targetId = selectedId;
+    const timer = setTimeout(() => {
+      requestAutoMarkRead(targetId);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [
+    backend,
+    selectedId,
+    settings.autoMarkRead,
+    settings.autoMarkReadDelaySec,
+    requestAutoMarkRead,
+  ]);
 
   const createMarker = useCallback(
     async (input: CreateMarkerInput): Promise<Marker | null> => {
@@ -2834,6 +2924,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       importPatchJson,
       toggleFav: guardVoidAction('お気に入り切替', toggleFav, reportOperationError),
       toggleRead: guardVoidAction('既読切替', toggleRead, reportOperationError),
+      requestAutoMarkRead,
       createMarker: guardResultAction('マーカー作成', createMarker, reportOperationError, null),
       updateMarkerColor: guardVoidAction('引用色変更', updateMarkerColor, reportOperationError),
       updateMarkerAnchor: guardVoidAction(
@@ -2959,6 +3050,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       toggleInspectorTab,
       toggleNavDrawer,
       toggleRead,
+      requestAutoMarkRead,
       toggleTagFilter,
       toggleTheme,
       trashItems,

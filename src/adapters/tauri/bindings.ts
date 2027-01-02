@@ -24,6 +24,7 @@ import {
   type PatchApplyReport,
   type WebclipPatch,
 } from '../../core/types/clip';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 
 /**
  * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + 2A + 2B + 3).
@@ -308,7 +309,10 @@ function assertAppSettings(val: unknown): AppSettings {
   if (typeof obj.theme !== 'string' || typeof obj.readingFontSize !== 'number') {
     throw new Error('[IPC-CONTRACT] Malformed AppSettings payload');
   }
-  return val as AppSettings;
+  // ADR-06 boundary normalization: a pre-4D desktop shell (or a hand-edited
+  // state.db) may answer with the three auto-read keys missing entirely — the
+  // normalizer restores safe defaults instead of leaking undefined downstream.
+  return { ...(val as AppSettings), ...normalizeAutoReadSettings(obj) };
 }
 
 function assertIngestResult(val: unknown): IngestClipResult {

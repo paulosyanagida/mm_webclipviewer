@@ -7,6 +7,7 @@ import {
   normalizeCanonicalUrl,
   sanitizeSvgContent,
 } from '../../core/ingest/ingestLogic';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   buildWebclipPatch,
   hashTextDeterministic,
@@ -96,6 +97,9 @@ export function loadStoredSettings(): AppSettings {
         typeof parsed.maxImportSizeMb === 'number'
           ? Math.max(1, Math.min(2048, Math.round(parsed.maxImportSizeMb)))
           : 100,
+      // ADR-06: pre-4D localStorage payloads lack these keys entirely — the
+      // normalizer restores the safe defaults (master OFF / 3s / scroll-end ON).
+      ...normalizeAutoReadSettings(parsed),
     };
   } catch {
     return DEFAULT_APP_SETTINGS;
@@ -945,6 +949,7 @@ export class MemoryBackend implements BackendPort {
       externalEditorCommand: settings.externalEditorCommand.trim(),
       watchDebounceMs: Math.max(100, Math.min(5000, Math.round(settings.watchDebounceMs))),
       maxImportSizeMb: Math.max(1, Math.min(2048, Math.round(settings.maxImportSizeMb))),
+      ...normalizeAutoReadSettings(settings),
     };
     this.settings = next;
     persistStoredSettings(next);
