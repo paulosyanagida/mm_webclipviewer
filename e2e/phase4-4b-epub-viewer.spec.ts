@@ -245,6 +245,42 @@ for (const target of TARGETS) {
       await expect(tree.locator('[aria-current="location"]')).toHaveCount(1);
     });
 
+    test('4b-6: in-chapter relative link routes inside the viewer — host never navigates (P2 5117659062)', async ({
+      page,
+    }) => {
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await page.goto(target.url, { waitUntil: 'domcontentloaded' });
+      await ingestEpub(page, EPUB4, 'E2EB6 リンク検証', 'links.epub');
+      await openEpubItem(page, 'E2EB6 リンク検証');
+      await expect(page.locator('.vw-epub-page')).toContainText('EPUBCH1A');
+
+      const hostUrlBefore = page.url();
+      // Chapter 1 carries a relative cross-chapter link planted by the fixture.
+      const link = page.locator('.vw-epub-page a', { hasText: 'EPUBXLINK12' });
+      await expect(link).toBeVisible();
+      await link.click();
+
+      // Lands in chapter 2 at the fragment — inside the viewer, with the host
+      // URL byte-identical (in the Single-HTML runtime a real navigation would
+      // abandon the app entirely).
+      await expect(page.locator('.vw-page-input')).toHaveValue('2');
+      await expect(page.locator('.vw-epub-page')).toContainText('EPUBCH2A');
+      expect(page.url()).toBe(hostUrlBefore);
+      await expect
+        .poll(async () =>
+          page.evaluate(() => {
+            const el = document.querySelector('#ch2-sec');
+            const scroll = document.querySelector('.vw-doc-scroll');
+            if (!el || !scroll) return null;
+            const er = el.getBoundingClientRect();
+            const sr = scroll.getBoundingClientRect();
+            return er.top >= sr.top - 1 && er.top < sr.bottom;
+          }),
+        )
+        .toBe(true);
+      expect(page.url()).toBe(hostUrlBefore);
+    });
+
     test('4b-3: selection → CFI marker → highlight → focus; cross-chapter jump; banner reassign', async ({
       page,
     }) => {

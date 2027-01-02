@@ -25,6 +25,11 @@ import {
   useState,
 } from 'react';
 import { isEpubCfiAnchor, parseEpubCfi } from '../core/epub/epubCfi';
+import {
+  decodePathComponent,
+  resolveArchivePath,
+  splitFragment,
+} from '../core/epub/epubPath';
 import { type ClipItem, MARKER_COLORS, type Marker, type MarkerColor } from '../core/types/clip';
 import {
   applyEpubHighlights,
@@ -58,6 +63,8 @@ export interface EpubViewerSurfaceProps {
   }) => void;
   readonly onFocusMarker: (markerId: string) => void;
   readonly onReassignAnchor: (markerId: string, anchor: string) => void;
+  /** Routes in-chapter links inside the viewer — the host page never navigates. */
+  readonly onJumpToChapter: (chapter: number, opts?: { fragment?: string | null }) => void;
 }
 
 interface PendingCreation {
@@ -91,6 +98,7 @@ export function EpubViewerSurface({
   onCreateCfiMarker,
   onFocusMarker,
   onReassignAnchor,
+  onJumpToChapter,
 }: EpubViewerSurfaceProps) {
   const [loadState, setLoadState] = useState<'loading' | 'ready' | 'fallback'>('loading');
   const [chapters, setChapters] = useState<
@@ -434,6 +442,31 @@ export function EpubViewerSurface({
             const hl = (e.target as Element | null)?.closest?.('.vw-epub-hl') as HTMLElement | null;
             const markerId = hl?.dataset?.markerId;
             if (markerId) onFocusMarker(markerId);
+
+            // In-chapter links route inside the viewer — never to the host page
+            // (in the Single-HTML runtime a real navigation would abandon the app).
+            const anchor = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+            if (!anchor) return;
+            e.preventDefault();
+            const href = anchor.getAttribute('href') ?? '';
+            if (!href) return;
+            if (href.startsWith('#')) {
+              const fragment = href.slice(1);
+              if (fragment) onJumpToChapter(currentChapter, { fragment });
+              return;
+            }
+            // Relative reference: resolve against the current chapter's directory
+            // inside the archive and match the spine — broken links stay inert.
+            const chapter = chapters[currentChapter - 1];
+            if (!chapter) return;
+            const baseDir = chapter.href.includes('/')
+              ? chapter.href.slice(0, chapter.href.lastIndexOf('/'))
+              : '';
+            const { path: refPath, fragment } = splitFragment(href);
+            const resolved = decodePathComponent(resolveArchivePath(baseDir, refPath));
+            const matchIndex = chapters.findIndex((c) => c.href === resolved);
+            if (matchIndex < 0) return;
+            onJumpToChapter(matchIndex + 1, { fragment });
           }}
           // biome-ignore lint/security/noDangerouslySetInnerHtml: the EPUB core layer sanitizes upstream — DOMPurify active-content stripping plus a deterministic zero-network pass (REQ-INGEST-03/REQ-DUAL-02) — before anything reaches this sink.
           dangerouslySetInnerHTML={{ __html: chapterHtml }}

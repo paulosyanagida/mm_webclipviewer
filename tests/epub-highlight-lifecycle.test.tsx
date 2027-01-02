@@ -64,6 +64,7 @@ function renderSurface(bytes: Uint8Array, markers: readonly Marker[]): Harness {
     onCreateCfiMarker: createSpy,
     onFocusMarker: () => {},
     onReassignAnchor: () => {},
+    onJumpToChapter: () => {},
   };
   const view = render(<EpubViewerSurface {...props} markers={markers} />);
   return {
@@ -240,5 +241,72 @@ describe('EPUB highlight lifecycle through the surface', () => {
       .map((p) => p.textNode.data.slice(p.startOffset, p.endOffset))
       .join('');
     expect(coveredText).toBe(expectedQuote);
+  });
+});
+
+describe('EPUB in-chapter link routing (P2 5117659062)', () => {
+  function renderWithJumpSpy(bytes: Uint8Array) {
+    const scrollRef = createRef<HTMLDivElement>();
+    const jumpSpy = vi.fn();
+    const props = {
+      item: makeItem(),
+      markers: [] as readonly Marker[],
+      jumpTarget: null,
+      scrollRef,
+      getOriginalBinary: async () => bytes,
+      onChapterInfoChange: () => {},
+      onCreateCfiMarker: () => {},
+      onFocusMarker: () => {},
+      onReassignAnchor: () => {},
+      onJumpToChapter: jumpSpy,
+    };
+    const view = render(<EpubViewerSurface {...props} />);
+    return { view, jumpSpy };
+  }
+
+  let bytes: Uint8Array;
+  beforeEach(async () => {
+    clearEpubDocumentCacheForTests();
+    bytes = await generateEpubFixture();
+    URL.createObjectURL = vi.fn(() => 'blob:mock');
+    URL.revokeObjectURL = vi.fn();
+    Range.prototype.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 10, left: 0, right: 10, width: 10, height: 10, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  });
+
+  it('fragment-only href jumps inside the current chapter without host navigation', async () => {
+    const { jumpSpy } = renderWithJumpSpy(bytes);
+    await waitFor(() => expect(document.querySelector('.vw-epub-page')).toBeTruthy());
+    // plant a fragment link inside the live chapter content
+    const link = document.createElement('a');
+    link.setAttribute('href', '#ch1-sec');
+    link.textContent = 'jump';
+    article().appendChild(link);
+    fireEvent.click(link);
+    expect(jumpSpy).toHaveBeenCalledTimes(1);
+    expect(jumpSpy).toHaveBeenCalledWith(1, { fragment: 'ch1-sec' });
+  });
+
+  it('relative chapter href resolves against the archive and jumps to the matched chapter', async () => {
+    const { jumpSpy } = renderWithJumpSpy(bytes);
+    await waitFor(() => expect(document.querySelector('.vw-epub-page')).toBeTruthy());
+    const link = document.createElement('a');
+    link.setAttribute('href', 'ch2.xhtml#ch2-sec');
+    link.textContent = 'jump2';
+    article().appendChild(link);
+    fireEvent.click(link);
+    expect(jumpSpy).toHaveBeenCalledTimes(1);
+    expect(jumpSpy).toHaveBeenCalledWith(2, { fragment: 'ch2-sec' });
+  });
+
+  it('broken internal links are a no-op — never a host navigation', async () => {
+    const { jumpSpy } = renderWithJumpSpy(bytes);
+    await waitFor(() => expect(document.querySelector('.vw-epub-page')).toBeTruthy());
+    const link = document.createElement('a');
+    link.setAttribute('href', 'no-such-chapter.xhtml');
+    link.textContent = 'broken';
+    article().appendChild(link);
+    fireEvent.click(link);
+    expect(jumpSpy).not.toHaveBeenCalled();
   });
 });

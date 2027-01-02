@@ -45,6 +45,7 @@ function renderSurface(item: ClipItem, binary: () => Promise<Uint8Array | null>)
       onCreateCfiMarker={() => {}}
       onFocusMarker={() => {}}
       onReassignAnchor={() => {}}
+        onJumpToChapter={() => {}}
     />,
   );
 }
@@ -126,6 +127,7 @@ describe('EpubViewerSurface — fallback and lifecycle', () => {
         onCreateCfiMarker={() => {}}
         onFocusMarker={() => {}}
         onReassignAnchor={() => {}}
+        onJumpToChapter={() => {}}
       />,
     );
     await waitFor(() => {

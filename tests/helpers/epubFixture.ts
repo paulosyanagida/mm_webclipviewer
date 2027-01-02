@@ -179,7 +179,7 @@ function chapterXhtml(index: number, extra = ''): string {
 ${filler}
 <h2 id="ch${index}-sec">Section ${index}.1</h2>
 <p>Second block of chapter ${index} with marker EPUBCH${index}B for selection tests.</p>
-${index === 1 ? '<p class="fmt"><em>italic</em> plain tail EPUBFMT1</p>' : ''}
+${index === 1 ? '<p class="fmt"><em>italic</em> plain tail EPUBFMT1</p><p class="xlink">Cross-chapter link: <a href="ch2.xhtml#ch2-sec">EPUBXLINK12</a></p>' : ''}
 ${extra}
 </body>
 </html>`;

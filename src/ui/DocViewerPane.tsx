@@ -708,6 +708,7 @@ function DocViewerPaneImpl({
           onCreateCfiMarker={onCreatePdfRectMarker}
           onFocusMarker={onFocusMarker}
           onReassignAnchor={onReassignPdfAnchor}
+          onJumpToChapter={onJumpToEpubChapter}
         />
       );
     }
