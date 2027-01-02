@@ -180,6 +180,22 @@ it('Escape inside the sheet never propagates to window keydown listeners (native
   }
 });
 
+function DragPromotionHarness() {
+  const [size, setSize] = useState<'half' | 'full' | null>(null);
+  return (
+    <>
+      <button type="button" onClick={() => setSize('half')}>
+        インスペクターを開く
+      </button>
+      {size !== null && (
+        <BottomSheet size={size} onSizeChange={setSize} onClose={() => setSize(null)}>
+          <button type="button">内容ボタン</button>
+        </BottomSheet>
+      )}
+    </>
+  );
+}
+
 describe('BottomSheet 2-stage contract (REQ-SHELL-05b)', () => {
   function renderBottomSheet(props: Partial<Parameters<typeof BottomSheet>[0]> = {}) {
     return render(
@@ -210,22 +226,7 @@ describe('BottomSheet 2-stage contract (REQ-SHELL-05b)', () => {
   });
 
   it('drag promotion moves focus into the sheet; Tab cycles inside; Escape closes and restores the trigger', () => {
-    function Harness() {
-      const [size, setSize] = useState<'half' | 'full' | null>(null);
-      return (
-        <>
-          <button type="button" onClick={() => setSize('half')}>
-            インスペクターを開く
-          </button>
-          {size !== null && (
-            <BottomSheet size={size} onSizeChange={setSize} onClose={() => setSize(null)}>
-              <button type="button">内容ボタン</button>
-            </BottomSheet>
-          )}
-        </>
-      );
-    }
-    render(<Harness />);
+    render(<DragPromotionHarness />);
     const trigger = screen.getByRole('button', { name: 'インスペクターを開く' });
     trigger.focus();
     fireEvent.click(trigger);
