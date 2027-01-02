@@ -10,8 +10,13 @@ use webclip_core::model::{
     IngestClipResult, ItemLinkRef, ItemLinksData, ListPage, ListQuery, Marker, NavCounts,
 };
 use webclip_core::patch::{PatchApplyReport, WebclipPatch};
+use webclip_core::raindrop::client::RaindropClient;
+use webclip_core::raindrop::rate_limit::{RaindropHttpError, SystemClock};
+use webclip_core::raindrop::token::{SecretToken, TokenStore};
 use webclip_core::rebuild::IndexRebuildCoordinator;
 use webclip_core::workspace::LibraryWorkspace;
+
+use crate::keychain_store::KeychainTokenStore;
 
 const DEFAULT_IPC_PAGE_LIMIT: usize = 50;
 const MAX_IPC_PAGE_LIMIT: usize = 200;
@@ -21,6 +26,7 @@ const MAX_IPC_PAGE_LIMIT: usize = 200;
 pub struct WorkspaceState {
     pub workspace: Arc<Mutex<LibraryWorkspace>>,
     pub rebuilder: IndexRebuildCoordinator,
+    pub token_store: Arc<dyn TokenStore>,
 }
 
 impl WorkspaceState {
@@ -36,11 +42,30 @@ impl WorkspaceState {
     }
 
     pub fn from_workspace(ws: LibraryWorkspace) -> Self {
+        // Production custody: the OS keychain. When the platform store cannot even be
+        // constructed (egress-restricted or headless Linux without any secret service),
+        // degrade to a store that fails every operation with an explanatory error —
+        // the rest of the app stays fully usable, and nothing ever falls back to
+        // process memory, which would silently drop a user's token on restart.
+        let token_store: Arc<dyn TokenStore> = match KeychainTokenStore::new() {
+            Ok(store) => Arc::new(store),
+            Err(_) => Arc::new(UnavailableTokenStore),
+        };
+        Self::from_workspace_with_token_store(ws, token_store)
+    }
+
+    /// Test/CI constructor with explicit token custody injection (deterministic
+    /// in-memory store). Production paths must use [`WorkspaceState::from_workspace`].
+    pub fn from_workspace_with_token_store(
+        ws: LibraryWorkspace,
+        token_store: Arc<dyn TokenStore>,
+    ) -> Self {
         let workspace = Arc::new(Mutex::new(ws));
         let rebuilder = IndexRebuildCoordinator::new(Arc::clone(&workspace));
         Self {
             workspace,
             rebuilder,
+            token_store,
         }
     }
 }
@@ -90,6 +115,235 @@ fn now_iso_timestamp() -> String {
     let m = (rem % 3600) / 60;
     let s = rem % 60;
     format!("{date}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Degraded custody used when the OS keychain cannot be constructed at all: every
+/// operation fails with a static, content-free error. Never stores anything — a
+/// memory fallback would masquerade as persistence and silently drop tokens.
+struct UnavailableTokenStore;
+
+impl TokenStore for UnavailableTokenStore {
+    fn get_token(&self) -> webclip_core::CoreResult<Option<SecretToken>> {
+        Err(webclip_core::CoreError::SecretStore {
+            message: "OS keychain unavailable on this system".into(),
+        })
+    }
+
+    fn set_token(&self, _token: &SecretToken) -> webclip_core::CoreResult<()> {
+        Err(webclip_core::CoreError::SecretStore {
+            message: "OS keychain unavailable on this system".into(),
+        })
+    }
+
+    fn delete_token(&self) -> webclip_core::CoreResult<()> {
+        Err(webclip_core::CoreError::SecretStore {
+            message: "OS keychain unavailable on this system".into(),
+        })
+    }
+
+    fn has_token(&self) -> webclip_core::CoreResult<bool> {
+        // An unavailable store provably holds nothing — report unconfigured rather
+        // than erroring the entire status panel.
+        Ok(false)
+    }
+}
+
+// ——— Raindrop sync foundation IPC (REQ-SYNC-04, ADR-04) ———
+//
+// Hard invariant of this surface: no command ever returns token material. The only
+// outward signals are `configured` booleans, typed error kinds, and upstream-derived
+// messages already scrubbed of secrets by the core client.
+
+/// Machine-consumable classification of a connection failure. The UI maps these to
+/// localized guidance; `error_message` is diagnostic detail, never credential material.
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RaindropConnectionTestResult {
+    pub ok: bool,
+    pub user_display_name: Option<String>,
+    pub error_kind: Option<String>,
+    pub error_message: Option<String>,
+}
+
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RaindropSyncHistoryEntry {
+    pub status: String,
+    pub summary: String,
+    pub created_at: String,
+}
+
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RaindropSyncStatus {
+    pub configured: bool,
+    pub pending_outbox: u64,
+    pub unresolved_conflicts: u64,
+    pub sync_cursor: Option<String>,
+    pub last_reconcile_at: Option<String>,
+    pub history: Vec<RaindropSyncHistoryEntry>,
+}
+
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct SetRaindropTokenOutcome {
+    pub configured: bool,
+    pub connection: Option<RaindropConnectionTestResult>,
+}
+
+/// Builds the REST client. The base URL is environment-overridable exclusively so
+/// tests can target loopback mock servers — production builds never set the variable.
+fn raindrop_client() -> RaindropClient {
+    let base = std::env::var("WEBCLIP_RAINDROP_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| webclip_core::raindrop::client::DEFAULT_BASE_URL.to_string());
+    RaindropClient::new(&base, Arc::new(SystemClock::new()), None)
+}
+
+fn classify_connection_error(err: &RaindropHttpError) -> (&'static str, String) {
+    let kind = match err {
+        RaindropHttpError::Auth { .. } => "auth",
+        RaindropHttpError::Retryable { .. } => "retryable",
+        RaindropHttpError::Client { .. } => "client",
+        RaindropHttpError::InvalidPayload { .. } => "invalid_payload",
+    };
+    (kind, err.to_string())
+}
+
+/// Runs the `GET /user` connectivity probe. Token material flows in-memory only;
+/// the result carries the display name or a scrubbed, classified error.
+fn probe_raindrop_connection(token: &SecretToken) -> RaindropConnectionTestResult {
+    match raindrop_client().get_user(token) {
+        Ok(user) => RaindropConnectionTestResult {
+            ok: true,
+            user_display_name: Some(if user.full_name.is_empty() {
+                user.email
+            } else {
+                user.full_name
+            }),
+            error_kind: None,
+            error_message: None,
+        },
+        Err(err) => {
+            let (kind, message) = classify_connection_error(&err);
+            RaindropConnectionTestResult {
+                ok: false,
+                user_display_name: None,
+                error_kind: Some(kind.to_string()),
+                error_message: Some(message),
+            }
+        }
+    }
+}
+
+fn compute_raindrop_sync_status_parts(
+    token_store: &Arc<dyn TokenStore>,
+    workspace: &Arc<Mutex<LibraryWorkspace>>,
+) -> Result<RaindropSyncStatus, String> {
+    let configured = token_store.has_token().map_err(|e| e.to_string())?;
+    let ws = workspace
+        .lock()
+        .map_err(|_| "workspace lock poisoned".to_string())?;
+    let store = ws.state();
+    let history = store
+        .list_sync_history(20)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|row| RaindropSyncHistoryEntry {
+            status: row.status,
+            summary: row.summary,
+            created_at: row.ran_at,
+        })
+        .collect();
+    Ok(RaindropSyncStatus {
+        configured,
+        pending_outbox: store.count_pending_outbox().map_err(|e| e.to_string())?,
+        unresolved_conflicts: store
+            .list_sync_conflicts()
+            .map_err(|e| e.to_string())?
+            .len() as u64,
+        sync_cursor: store.get_sync_cursor().map_err(|e| e.to_string())?,
+        last_reconcile_at: store.get_last_reconcile_at().map_err(|e| e.to_string())?,
+        history,
+    })
+}
+
+// REQ-SYNC-04 / Slice 5A final-fix Block 4: every Raindrop IPC entry point is async and
+// runs its blocking work (ureq HTTP, OS keychain I/O, SQLite reads) inside
+// `spawn_blocking` — the UI thread never waits on network, keychain, or disk. HTTP
+// probing never holds the workspace lock: the probe path does not touch the workspace
+// at all, and the status snapshot locks it only for the brief SQLite read.
+#[tauri::command]
+pub async fn get_raindrop_sync_status(
+    state: State<'_, WorkspaceState>,
+) -> Result<RaindropSyncStatus, String> {
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        compute_raindrop_sync_status_parts(&token_store, &workspace)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn set_raindrop_token(
+    state: State<'_, WorkspaceState>,
+    token: String,
+    verify: Option<bool>,
+) -> Result<SetRaindropTokenOutcome, String> {
+    let secret = SecretToken::new(&token).map_err(|e| e.to_string())?;
+    let token_store = Arc::clone(&state.token_store);
+    tauri::async_runtime::spawn_blocking(move || -> Result<SetRaindropTokenOutcome, String> {
+        token_store.set_token(&secret).map_err(|e| e.to_string())?;
+        let connection = if verify.unwrap_or(false) {
+            Some(probe_raindrop_connection(&secret))
+        } else {
+            None
+        };
+        Ok(SetRaindropTokenOutcome {
+            configured: true,
+            connection,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn clear_raindrop_token(
+    state: State<'_, WorkspaceState>,
+) -> Result<RaindropSyncStatus, String> {
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RaindropSyncStatus, String> {
+        token_store.delete_token().map_err(|e| e.to_string())?;
+        compute_raindrop_sync_status_parts(&token_store, &workspace)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn test_raindrop_connection(
+    state: State<'_, WorkspaceState>,
+) -> Result<RaindropConnectionTestResult, String> {
+    let token_store = Arc::clone(&state.token_store);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RaindropConnectionTestResult, String> {
+        let token = token_store.get_token().map_err(|e| e.to_string())?;
+        Ok(match token {
+            Some(secret) => probe_raindrop_connection(&secret),
+            None => RaindropConnectionTestResult {
+                ok: false,
+                user_display_name: None,
+                error_kind: Some("not_configured".to_string()),
+                error_message: None,
+            },
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -735,11 +989,14 @@ mod tests {
         IngestClipInput, IngestClipResult, ListPage, ListQuery, QueryCompleteness, SortOption,
     };
 
+    use webclip_core::raindrop::token::InMemoryTokenStore;
+
     use super::{
         LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
-        collect_system_font_families, discard_ingest_asset, find_item_positions_in_query,
-        get_index_rebuild_status, get_items_by_ids, ingest_clip, query_item_ids, query_items_page,
-        read_clip_binary, search_link_candidates, start_index_rebuild,
+        clear_raindrop_token, collect_system_font_families, discard_ingest_asset,
+        find_item_positions_in_query, get_index_rebuild_status, get_items_by_ids,
+        get_raindrop_sync_status, ingest_clip, query_item_ids, query_items_page, read_clip_binary,
+        search_link_candidates, set_raindrop_token, start_index_rebuild, test_raindrop_connection,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -1411,5 +1668,293 @@ mod tests {
                 "dot-prefixed system fonts are filtered: {name}"
             );
         }
+    }
+
+    // ——— Raindrop sync foundation IPC (REQ-SYNC-04, ADR-04) ———
+
+    const RAINDROP_TEST_TOKEN: &str = "ipc-canary-token-5a4b3c2d1e0f";
+
+    /// Loopback HTTP responder for connection-probe tests. Mirrors the core mock in
+    /// miniature: the correct bearer gets a typed `/user` payload, everything else a
+    /// 401 whose body deliberately echoes the credential — the echo must never survive
+    /// into the structured error the IPC layer returns.
+    fn start_raindrop_loopback() -> (u16, std::thread::JoinHandle<()>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { continue };
+                std::thread::spawn(move || {
+                    use std::io::{BufRead, BufReader, Read, Write};
+                    let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+                    let mut writer = stream;
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).is_err() {
+                        return;
+                    }
+                    let mut content_length = 0usize;
+                    let mut authorization = String::new();
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            return;
+                        }
+                        let trimmed = line.trim();
+                        if trimmed.is_empty() {
+                            break;
+                        }
+                        if let Some((key, value)) = trimmed.split_once(':') {
+                            let key = key.trim().to_ascii_lowercase();
+                            if key == "content-length" {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            } else if key == "authorization" {
+                                authorization = value.trim().to_string();
+                            }
+                        }
+                    }
+                    let mut discard = vec![0u8; content_length];
+                    if content_length > 0 {
+                        let _ = reader.read_exact(&mut discard);
+                    }
+                    let authed = authorization == format!("Bearer {RAINDROP_TEST_TOKEN}");
+                    let (status, reason, body) = if authed {
+                        (
+                            200,
+                            "OK",
+                            r#"{"result":true,"user":{"_id":42,"email":"sync@example.com","fullName":"Sync Tester"}}"#.to_string(),
+                        )
+                    } else {
+                        (
+                            401,
+                            "Unauthorized",
+                            // hostile echo: reflects the presented credential back —
+                            // scrubbing must strip it before the error crosses IPC
+                            format!(
+                                r#"{{"result":false,"errorMessage":"rejected credential {authorization}"}}"#
+                            ),
+                        )
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = writer.write_all(head.as_bytes());
+                    let _ = writer.write_all(body.as_bytes());
+                    let _ = writer.flush();
+                });
+            }
+        });
+        (port, handle)
+    }
+
+    fn raindrop_state(root: &std::path::Path) -> WorkspaceState {
+        let workspace = LibraryWorkspace::open(root).expect("open workspace");
+        WorkspaceState::from_workspace_with_token_store(
+            workspace,
+            std::sync::Arc::new(InMemoryTokenStore::new()),
+        )
+    }
+
+    /// REQ-SYNC-04 / ADR-04: the token custody round-trip over IPC — set, observe
+    /// configured state, clear — with the hard invariant that no response payload
+    /// ever carries a single byte of token material.
+    #[test]
+    fn raindrop_token_custody_ipc_round_trip_never_leaks() {
+        let root = unique_temp_root();
+        let state = raindrop_state(&root);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                get_raindrop_sync_status,
+                set_raindrop_token,
+                clear_raindrop_token,
+                test_raindrop_connection
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // initially unconfigured
+        let status: RaindropSyncStatusWire = get_ipc_response(
+            &webview,
+            ipc_request(
+                "get_raindrop_sync_status",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("status response")
+        .deserialize()
+        .expect("status decode");
+        assert!(!status.configured, "fresh store is unconfigured");
+        assert_eq!(status.pending_outbox, 0);
+
+        // empty/whitespace tokens are rejected before touching the store
+        let rejected = get_ipc_response(
+            &webview,
+            ipc_request(
+                "set_raindrop_token",
+                InvokeBody::Json(serde_json::json!({ "token": "   ", "verify": false })),
+            ),
+        );
+        assert!(rejected.is_err(), "whitespace-only token must be rejected");
+
+        // a real token configures the store
+        let outcome: SetRaindropTokenOutcomeWire = get_ipc_response(
+            &webview,
+            ipc_request(
+                "set_raindrop_token",
+                InvokeBody::Json(
+                    serde_json::json!({ "token": RAINDROP_TEST_TOKEN, "verify": false }),
+                ),
+            ),
+        )
+        .expect("set response")
+        .deserialize()
+        .expect("set decode");
+        assert!(outcome.configured);
+        assert!(outcome.connection.is_none(), "verify=false skips the probe");
+
+        let status: RaindropSyncStatusWire = get_ipc_response(
+            &webview,
+            ipc_request(
+                "get_raindrop_sync_status",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("status response")
+        .deserialize()
+        .expect("status decode");
+        assert!(status.configured, "token now configured");
+        let serialized = serde_json::to_string(&status).expect("serialize status");
+        assert!(
+            !serialized.contains(RAINDROP_TEST_TOKEN),
+            "status payload must never carry token bytes: {serialized}"
+        );
+
+        // clearing returns to unconfigured — the store genuinely forgets
+        let cleared: RaindropSyncStatusWire = get_ipc_response(
+            &webview,
+            ipc_request(
+                "clear_raindrop_token",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("clear response")
+        .deserialize()
+        .expect("clear decode");
+        assert!(!cleared.configured, "cleared store is unconfigured");
+
+        let probe: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "test_raindrop_connection",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("probe response")
+        .deserialize()
+        .expect("probe decode");
+        assert_eq!(probe["ok"], false);
+        assert_eq!(probe["errorKind"], "not_configured");
+
+        drop(webview);
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The connectivity probe against a loopback mock Raindrop: success surfaces the
+    /// display name, wrong credentials classify as `auth`, and hostile 401 bodies that
+    /// echo the credential are scrubbed before crossing the IPC boundary.
+    #[test]
+    fn raindrop_connection_probe_over_loopback_scrubs_echoed_credentials() {
+        // SAFETY-of-ordering: this is the only test in the binary that drives the
+        // client, and it sets the base-URL override before any probe runs.
+        let (port, _server) = start_raindrop_loopback();
+        unsafe {
+            std::env::set_var(
+                "WEBCLIP_RAINDROP_BASE_URL",
+                format!("http://127.0.0.1:{port}"),
+            );
+        }
+
+        let root = unique_temp_root();
+        let state = raindrop_state(&root);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                set_raindrop_token,
+                test_raindrop_connection
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // negative: wrong credential — server 401s with a hostile echo of it
+        let wrong_token = "wrong-token-must-never-appear-0000";
+        let outcome: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "set_raindrop_token",
+                InvokeBody::Json(serde_json::json!({ "token": wrong_token, "verify": true })),
+            ),
+        )
+        .expect("set response")
+        .deserialize()
+        .expect("set decode");
+        assert_eq!(outcome["configured"], true, "storage succeeds even offline");
+        let connection = &outcome["connection"];
+        assert_eq!(connection["ok"], false);
+        assert_eq!(connection["errorKind"], "auth", "401 classifies as auth");
+        let rendered = serde_json::to_string(&outcome).expect("render outcome");
+        assert!(
+            !rendered.contains(wrong_token),
+            "hostile echo scrubbed before IPC: {rendered}"
+        );
+        assert!(
+            rendered.contains("[REDACTED]"),
+            "the redaction marker proves the echo was neutralized, not absent: {rendered}"
+        );
+
+        // positive: correct token reaches the typed user payload
+        let probe: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "set_raindrop_token",
+                InvokeBody::Json(
+                    serde_json::json!({ "token": RAINDROP_TEST_TOKEN, "verify": true }),
+                ),
+            ),
+        )
+        .expect("set response")
+        .deserialize()
+        .expect("set decode");
+        assert_eq!(probe["connection"]["ok"], true);
+        assert_eq!(probe["connection"]["userDisplayName"], "Sync Tester");
+
+        drop(webview);
+        drop(app);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Serde-wire mirror of the status payload: field names must match the TS boundary
+    /// exactly (camelCase across IPC), or the renderer contract breaks silently.
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RaindropSyncStatusWire {
+        configured: bool,
+        pending_outbox: u64,
+        #[allow(dead_code)]
+        unresolved_conflicts: u64,
+    }
+
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct SetRaindropTokenOutcomeWire {
+        configured: bool,
+        connection: Option<serde_json::Value>,
     }
 }

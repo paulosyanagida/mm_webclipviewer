@@ -131,3 +131,39 @@
 | 4D    | ADR-06 自動既読オプション（既定 OFF・2 トリガー・冪等一方通行）                  | E2E 6/6 両ランタイム＋統合 10/10＋純粋 11/11・本スライス |
 
 Phase 4 の自動検証可能スコープはすべて完了。**残る未検収は実機項目のみ**（macOS 実機 `.app` 描画・スクリーンリーダー実機・狭幅実タッチデバイス・30k 実機プロファイル — `docs/v1.0-acceptance-checklist.md` の手動 `[ ]` 項目に委譲・変更なし）。Phase 5 の Raindrop 本番スモーク／`inbox/` 連携は別スコープ。グレードは **B+** 維持。
+
+## 2026-01-02 Phase 5 Slice 5A 最終修正ラウンド（独立精査 5 塊の実バグ修正）検証エビデンス
+
+Codex Review 未実施（利用上限）のため独立精査で特定した 5 塊をすべて **Red → Green 実測**で修正。外部通信ゼロ（ループバックモック＋一時ディレクトリ＋InMemoryTokenStore のみ）・既存表明の緩和なし（Block 3 は仕様で指示された責務分離の再設計のみ）。
+
+- **Block 1 — envelope 検証・レートリセット解析・スクラブ順序・create ペイロード（`raindrop_foundation` 22→29 件）**：
+  - **HTTP 200 `result: false` を全エンドポイントで `InvalidPayload` 拒否**（`EnvelopeResult` トレイトで decode 境界に一律強制 — `get_user`/`list_collections`/`list_collection_children`/`create_collection`/`update_collection`/`list_raindrops`/`create_raindrop`/`update_raindrop`）。delete 系は 204/空本文のみ無条件成功とし、JSON 本文は `result: true` 必須・`result: false`/不正 JSON は拒否（RED: `result_false_is_rejected_on_every_endpoint` 実測失敗→GREEN）
+  - **`X-RateLimit-Reset` を UTC epoch 秒として delta 変換**（`parse_ratelimit_reset` — `epoch.saturating_sub(now)`、HTTP-date フォールバックつき）。RED: epoch 素通しで約 17 億秒の遅延になることを実測→修正後 45 秒圏（`ratelimit_reset_epoch_is_converted_to_delta_seconds`）
+  - **スクラブ順序の構造修正**：transport エラーは scrub→truncate の順に統一（切り詰め境界でトークン断片が生存する経路を閉鎖 — `truncation_boundary_never_leaks_a_token_fragment` が 4/8/12 文字の先頭断片非含有を表明）。`decode_envelope` の JSON パースエラー文字列にも scrub 適用（`invalid_json_body_never_leaks_token_through_parse_errors`）
+  - **`POST /raindrop` で `"_id": 0` を送信しない**（`skip_serializing_if` — create ペイロードに `_id` キー非存在をモック記録で表明 `create_raindrop_omits_the_id_key`、update/decode 互換維持）
+- **Block 2 — `replace_markers` の `raindrop_highlight_id` 保持（`sync_outbox` +1 件）**：delete+reinsert サイクルの直前にリモート ID マップを捕捉し、生存マーカーの再 INSERT で復元・削除差分の purge ペイロードへ引き渡し。RED: 生存者のリモート ID が消失することを実測→修正後 `replace_markers_preserves_remote_ids_and_hands_them_to_purge` GREEN（(a) DB 保持 (b) purge ペイロードに元 ID）
+- **Block 3 — `apply_patch`/`ingest_clip` の outbox 配線整合（`sync_outbox` +3 件）**：patch 適用の fav/tags_add/tags_remove/trash/restore を同一トランザクション outbox 配線へ統一（unread のみ・`file://` は引き続き 0 件 — `apply_patch_on_file_items_never_enqueues`）。`ingest_clip` 新規作成・`UpdateExisting` 更新・付随タグ適用を `project_catalog_with_item_outbox`＋同一トランザクションタグ配線へ切替（`ingest_clip_creation_and_update_enqueue_upsert` — 新規/タグ付き 1 件合流・file:// 0 件・更新 upsert）。**責務分離の再設計**（仕様指示）：対話 ingest は enqueue するユーザー作成ベクタル、生 `project_catalog` は起動投影/30k シードが共有する沈黙経路 — 旧来の「ingest は enqueue しない」表明を `catalog_projection_never_enqueues`（投影沈黙）と drain 後 exact-match の mutation 表明へ正しく分離。trim/空タグスキップは対話経路と完全パリティ
+- **Block 4 — Raindrop IPC の非同期オフスレッド化**：4 コマンド（status/set/clear/test）を `pub async fn` 化し keychain I/O・ureq HTTP・SQLite 読取をすべて `spawn_blocking` へ。HTTP プローブは workspace ロックを一切保持しない構造（プローブ経路は workspace 非接触）。既存シェル IPC テスト 7/7 が実 dispatch 経由で無改変グリーン
+- **Block 5 — リトライ基盤強化（`sync_outbox` +3 件・lib +1 件）**：
+  - `mark_outbox_retry` がサーバー `Retry-After` を**ローカル梯子の floor** として反映（`backoff.max(hint.min(OUTBOX_RETRY_MAX_SECS))` — 初回 30 秒ではなく +120 秒・absurd 値は 3600 秒キャップ `mark_outbox_retry_respects_retry_after_floor_and_cap`）
+  - 日付算術の panic 全閉鎖：`year < 1970` 拒否（u64 アンダーフロー）・閏年対応の月日厳密検証（`days_in_month` — 2/30・非閏年 2/29 拒否）・`u64::MAX` 加算は checked で `None` 化（`date_arithmetic_rejects_hostile_inputs_without_panicking` — RED: 修正前は panic/黙って正規化）
+  - `url_is_syncable` の ASCII 大小無視（`FILE://`/`file:` 相対形も除外 — lib 単体テスト）
+  - `SecretToken::new` の ASCII 制御文字拒否（`SecretTokenError::InvalidCharacters` 静的エラー — ヘッダーインジェクション経路閉鎖 `secret_token_rejects_control_characters_without_echoing`）
+  - `created_at` を正規 UTC ISO-8601 へ統一（呼出しタイムスタンプ優先・空なら `strftime('%Y-%m-%dT%H:%M:%SZ','now')` — `datetime('now')` の空白区切り形式を排除 `outbox_created_at_is_canonical_iso8601`）
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **558/558**・E2E・30k SLA **2/2**）・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑 — core 全 17 テストバイナリ（lib **121/121**・`raindrop_foundation` **29/29**・`sync_outbox` **25/25**・30k 系・fault_injection・full_restore・workspace_interop 無退行）＋shell **7/7**
+
+## 2026-01-02 Phase 5 Slice 5A（Raindrop 同期基盤：トークン保管・REST v1 クライアント・永続 sync_outbox・Desktop IPC）検証エビデンス
+
+Slice 5B（3-way マージ本体）/ 5C（同期センター UI）の土台となる Rust 同期インフラ層。同期エンジン・UI は本スライスに含まない。すべて Red→Green 実測・外部通信ゼロ（ローカルループバック `127.0.0.1` モックサーバーのみ）。
+
+- **トークン非漏洩の型レベル保護（REQ-SYNC-01 / ADR-04）**：`SecretToken` は `Debug`/`Display` が常に `[REDACTED]` を出力し、唯一の露出点は `expose_secret()`（Authorization ヘッダー構築専用）。`TokenStore` トレイト＋決定論的 `InMemoryTokenStore`（core）＋ `KeychainTokenStore`（shell・service `mm_webclipviewer.raindrop` / account `test_token`・keyring v4 v1 API）。キーチェーン構築不可時はメモリフォールバックではなく全操作が明示エラーになる退化実装（再起動でトークンが黙って消える偽装を構造排除）
+- **上流エコー漏洩経路の閉鎖（Red-first で発見した実バグ）**：プロキシ/サーバーがエラーページ本文に `Authorization` ヘッダーをエコーし得るため、分類前に全上流制御テキストからトークン素材をスクラブ — モックが資格情報を本文へ反射する RED テスト `error_text_is_scrubbed_even_when_the_upstream_echoes_the_token` で漏洩を実測後に修正し GREEN 化。ベアラ文字列そのものは 0 バイト、`[REDACTED]` マーカーが中立化の証拠として残ることを双方表明
+- **REST v1 型付きクライアント**：全エンドポイント（`GET /user`・collections CRUD・`GET /raindrops/{id}` ページング page/perpage≤50/sort/search・raindrop CRUD・Trash 内 `DELETE` = 完全削除 ADR-03）＋12 色 `highlights[].note`・ブックマーク `note` の厳密シリアライズ（`RAINDROP_NOTE_MAX_CHARS = 10_000`・未知色は安全拒否）。`ureq` rustls・`base_url` 注入可能・グローバルタイムアウト設定済み
+- **トークンバケット型レート制御**：ミリトークン固定小数点（浮動誤差排除）・`Clock`/sleeper 注入で sleep なし決定論的検証（`throttle_defers_requests_through_injected_sleeper`）。429（`Retry-After` 秒/HTTP-date・`X-RateLimit-*` 読取）・5xx・transport は `Retryable`、401/403 は `Auth`、他 4xx は `Client`、スキーマ不正は `InvalidPayload` — 再試行分類が outbox 遷移を駆動
+- **永続 sync_outbox 同一トランザクション配線（REQ-SYNC-04）**：全ローカル mutation 経路（コレクション作成・fav・タグ付替・コレクション移動・URL 編集・メモ保存・マーカー upsert/delete/replace・trash/restore/purge）が state.db 更新と**同一 SQLite トランザクション**で outbox 記録。同一 `(entity_type, entity_id)` の合流表（purge は先行 upsert/trash を上書き統合・trash+restore は upsert へ収斂）。`file://` 項目と `unsorted` システムコレクションは構造的除外・未読のみ変更は送信対象外・カタログ投影自体は記録しない。**ロールバック障害注入**（`rollback_never_strands_outbox_rows_or_state_writes`）：注入失敗で state 書込と outbox の双方がロールバックし孤児行ゼロ。再起動生存・30k シードで outbox 肥大なし
+- **トークン非漏洩監査（カナリア）**：`canary_token_never_appears_in_persisted_artifacts` — state.db 全テーブル・workspace-state.json・catalog.jsonl・clips/ 配下の全ファイルをバイト走査しカナリア 0 ヒット表明
+- **Desktop IPC 4 コマンド**：`get_raindrop_sync_status`（configured・未送信 outbox 件数・未解決競合件数・履歴 20 件・カーソル — 生トークン getter は存在しない）・`set_raindrop_token`（トリム・空拒否・オプション疎通確認・値は返さない）・`clear_raindrop_token`・`test_raindrop_connection`（`GET /user` で表示名 or 構造化エラー kind: auth/retryable/client/invalid_payload/not_configured）。camelCase wire・シェルテスト 7/7（IPC 往復・空白拒否・ループバック疎通・敵対エコーのスクラブが IPC 境界を越えないこと）
+- **TS 境界**：`BackendPort` オプショナルメソッド（`canSyncRaindrop` ゲート・memory/fs は明示 `false`＋メソッド非実装）＋`[IPC-CONTRACT]` バリデータ — **資格情報形フィールド（token/secret/password/authorization）を含むペイロードを構造的に拒否**するトリップワイヤつき。境界テスト 5/5（正確なコマンド名・camelCase・enum 検証・ malformed 拒否・毒ペイロード拒否）
+- **Single-HTML 純度**：ビルド 3034.5 KiB・外部資産 0。`raindrop` 文字列の残存は事前存在の UI コピー（設定タブラベル・完全削除警告文）と `canSyncRaindrop:false` ケイパビリティフラグのみ — トークン/HTTP クライアント依存の混入ゼロ（型はコンパイル時消去・tauri アダプタ非含有）
+- **既存資産の無退行**：Rust core 全テストスイート（30k 索引/検索パリティ・fault_injection・full_restore・workspace_interop・patch 系・既存 238 件）1 件の劣化・失敗なし。`LATEST_SCHEMA_VERSION` 不変 — 既存 v1 DDL（sync_outbox/conflicts/history・raindrop_id・sync_base_json・raindrop_highlight_id）をそのまま利用し新規マイグレーションなし
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **558/558**・E2E **165/165**・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑（core 全 17 テストバイナリ ok・shell **7/7**）・core 新規テスト `raindrop_foundation` **22/22**＋`sync_outbox` **18/18**。Single-HTML **3034.5 KiB**・外部資産 0（5 MiB 予算内）。`pnpm test:e2e:editor-end` は macOS headless Chromium フォーカス喪失の既知環境 artifact でローカル chromium 8 件失敗（pre-change コミットでも同一・Phase 4 で headed/webkit/CI ubuntu 正常を実測立証済み）— 本差分と無関係、CI ジョブで検収

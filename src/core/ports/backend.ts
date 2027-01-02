@@ -17,7 +17,10 @@ import type {
   Marker,
   NavCounts,
   PatchApplyReport,
+  RaindropConnectionTestResult,
+  RaindropSyncStatus,
   RuntimeCapabilities,
+  SetRaindropTokenOutcome,
   WebclipPatch,
 } from '../types/clip';
 
@@ -103,4 +106,14 @@ export interface BackendPort {
   startIndexRebuild(): Promise<IndexRebuildStatus>;
   openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
   revealInFileManager(itemId: string): Promise<string>;
+  /**
+   * Raindrop sync foundation (Phase 5A, REQ-SYNC-04 / ADR-04). Optional — only runtimes
+   * with `capabilities().canSyncRaindrop === true` implement these. The token is
+   * write-only across the port: no method ever returns credential material, and the
+   * status payload is structurally incapable of carrying it.
+   */
+  getRaindropSyncStatus?(): Promise<RaindropSyncStatus>;
+  setRaindropToken?(token: string, verify?: boolean): Promise<SetRaindropTokenOutcome>;
+  clearRaindropToken?(): Promise<RaindropSyncStatus>;
+  testRaindropConnection?(): Promise<RaindropConnectionTestResult>;
 }

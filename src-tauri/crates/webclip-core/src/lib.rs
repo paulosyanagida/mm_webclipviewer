@@ -4,9 +4,11 @@ pub mod index;
 pub mod model;
 pub mod patch;
 pub mod query;
+pub mod raindrop;
 pub mod rebuild;
 pub mod state;
 pub mod svg;
+pub mod sync_store;
 pub mod workspace;
 pub mod workspace_state;
 
@@ -32,6 +34,8 @@ pub enum CoreError {
     NotFound(String),
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+    #[error("secret store error: {message}")]
+    SecretStore { message: String },
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
