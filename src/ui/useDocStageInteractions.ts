@@ -117,6 +117,9 @@ export function useDocStageInteractions({
   const hudOpenRef = useRef(false);
   const hudTimerRef = useRef<number | null>(null);
   const swipeSessionRef = useRef<SwipeSession | null>(null);
+  // A horizontally scrollable <pre> the current gesture started inside — while it
+  // can still scroll toward the drag direction, native panning wins outright.
+  const preScrollRef = useRef<HTMLElement | null>(null);
   const suppressClickUntilRef = useRef(0);
   const lastDownPointerTypeRef = useRef('mouse');
   const lastScrollTopRef = useRef(0);
@@ -281,13 +284,12 @@ export function useDocStageInteractions({
         swipeSessionRef.current = null;
         return;
       }
-      // Horizontally scrollable <pre> keeps native panning unless at its edge —
-      // simplest correct guard: skip the swipe entirely inside scrollable pre.
+      // Horizontally scrollable <pre> keeps native panning while it can still
+      // scroll in the drag direction; once it reaches that edge mid-gesture, the
+      // session start is rebased to the current position and the swipe machine
+      // takes over from there (REQ-DOC-05 edge transition — no visual jump).
       const pre = target?.closest('pre');
-      if (pre && pre.scrollWidth > pre.clientWidth + 2) {
-        swipeSessionRef.current = null;
-        return;
-      }
+      preScrollRef.current = pre && pre.scrollWidth > pre.clientWidth + 2 ? pre : null;
       const t = e.touches[0];
       if (!t) return;
       swipeSessionRef.current = beginSwipe(t.clientX, t.clientY, Date.now());
@@ -298,6 +300,21 @@ export function useDocStageInteractions({
       if (!session || e.touches.length !== 1) return;
       const t = e.touches[0];
       if (!t) return;
+      const pre = preScrollRef.current;
+      if (pre && session.phase !== 'horizontal') {
+        const rawDx = t.clientX - session.startX;
+        const canScrollLeft = pre.scrollLeft > 1;
+        const canScrollRight = pre.scrollLeft + pre.clientWidth < pre.scrollWidth - 1;
+        const nativeWins =
+          Math.abs(rawDx) < 5 || (rawDx > 0 && canScrollLeft) || (rawDx < 0 && canScrollRight);
+        if (nativeWins) return;
+        // Edge reached — rebase the session so the machine measures dx/axis-lock
+        // from this point; without the rebase the consumed pre-scroll distance
+        // would produce a sudden large translate.
+        swipeSessionRef.current = beginSwipe(t.clientX, t.clientY, Date.now());
+        preScrollRef.current = null;
+        return;
+      }
       const scroller = scrollRef.current;
       const ctx = buildContext(scroller);
       const out = swipeMove(session, t.clientX, t.clientY, Date.now(), ctx);
@@ -324,6 +341,7 @@ export function useDocStageInteractions({
     const finish = (cancelled: boolean, x?: number, y?: number) => {
       const session = swipeSessionRef.current;
       swipeSessionRef.current = null;
+      preScrollRef.current = null;
       if (session?.phase !== 'horizontal') return;
       // Swipe end must never be reinterpreted as a HUD-toggling tap.
       suppressClickUntilRef.current = Date.now() + SWIPE_CLICK_SUPPRESS_MS;
