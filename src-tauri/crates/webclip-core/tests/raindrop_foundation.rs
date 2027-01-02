@@ -456,6 +456,34 @@ fn auth_failure_is_classified_and_never_leaks_the_token() {
     );
 }
 
+/// A hostile or misconfigured upstream/proxy may echo request headers — including the
+/// `Authorization` bearer — back inside an error body. The excerpt that feeds error
+/// messages is upstream-controlled, so the client must scrub token material out of it
+/// before classification: the spec's "not one byte in error strings" invariant holds
+/// regardless of what the server reflects.
+#[test]
+fn error_text_is_scrubbed_even_when_the_upstream_echoes_the_token() {
+    let server = MockServer::start(|_method, _path| {
+        Some(MockResponse::json(
+            401,
+            &format!(
+                r#"{{"result":false,"errorMessage":"bad token: {TEST_TOKEN} in request"}}"#
+            ),
+        ))
+    });
+    let client = client_for(&server);
+    let err = client.get_user(&test_token()).expect_err("must fail");
+    let rendered = format!("{err}{err:?}");
+    assert!(
+        !rendered.contains(TEST_TOKEN),
+        "upstream echo must be scrubbed from the error text: {rendered}"
+    );
+    assert!(
+        rendered.contains("bad token:"),
+        "benign body content survives the scrub so diagnostics stay useful: {rendered}"
+    );
+}
+
 #[test]
 fn rate_limited_429_is_retryable_with_retry_after() {
     let server = MockServer::start(|_method, _path| {

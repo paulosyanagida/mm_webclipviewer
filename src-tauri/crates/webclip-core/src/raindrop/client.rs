@@ -75,7 +75,19 @@ impl RaindropClient {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
     }
 
-    /// The ONLY place the secret is exposed: building the per-request header value.
+    /// Replaces every occurrence of the secret value with the redaction marker. Applied
+/// to all upstream-controlled text before it can reach errors, logs, or persistent
+/// stores. Over-redaction of a pathologically short token is safe-direction; the
+/// reverse (under-redaction) is the failure mode this exists to prevent.
+fn scrub_secret(raw: &str, token: &SecretToken) -> String {
+    let secret = token.expose_secret();
+    if secret.is_empty() || !raw.contains(secret) {
+        return raw.to_string();
+    }
+    raw.replace(secret, "[REDACTED]")
+}
+
+/// The ONLY place the secret is exposed: building the per-request header value.
     /// The constructed header value is never stored, logged, or returned.
     fn authorize<B>(&self, builder: B, token: &SecretToken) -> B
     where
@@ -86,13 +98,20 @@ impl RaindropClient {
 
     /// Executes one request lifecycle: throttle → send → classify. Non-2xx responses
     /// are mapped to typed errors; response bodies are decoded at the type boundary.
+    /// Every upstream-controlled byte that can reach an error message is scrubbed of
+    /// token material first — error pages of misbehaving proxies may echo request
+    /// headers, and the "not one byte" invariant is unconditional (REQ-SYNC-01).
     fn execute(
         &self,
+        token: &SecretToken,
         send: impl FnOnce() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
     ) -> Result<ureq::http::Response<ureq::Body>, RaindropHttpError> {
         self.throttle();
         let response = send().map_err(|err| {
-            RaindropHttpError::transport(truncate_excerpt(&err.to_string()))
+            RaindropHttpError::transport(Self::scrub_secret(
+                &truncate_excerpt(&err.to_string()),
+                token,
+            ))
         })?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
@@ -114,6 +133,7 @@ impl RaindropClient {
                 .read_to_string()
                 .unwrap_or_default()
         };
+        let body_excerpt = Self::scrub_secret(&body_excerpt, token);
         Err(RaindropHttpError::from_status(
             status,
             retry_after,
@@ -127,7 +147,7 @@ impl RaindropClient {
     /// `GET /user` — connectivity check and minimal profile (never echoes credentials).
     pub fn get_user(&self, token: &SecretToken) -> Result<RaindropUser, RaindropHttpError> {
         let url = self.url("/user");
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.get(&url), token).call()
         })?;
         decode_envelope(response, |env: UserEnvelope| env.user)
@@ -139,7 +159,7 @@ impl RaindropClient {
         token: &SecretToken,
     ) -> Result<Vec<RaindropCollection>, RaindropHttpError> {
         let url = self.url("/collections");
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.get(&url), token).call()
         })?;
         decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| Some(env.items))
@@ -151,7 +171,7 @@ impl RaindropClient {
         token: &SecretToken,
     ) -> Result<Vec<RaindropCollection>, RaindropHttpError> {
         let url = self.url("/collections/childrens");
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.get(&url), token).call()
         })?;
         decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| Some(env.items))
@@ -175,7 +195,7 @@ impl RaindropClient {
             parent: parent_id.map(|id| super::types::RaindropRef { id }),
         };
         let url = self.url("/collection");
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.post(&url), token).send_json(&payload)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
@@ -200,7 +220,7 @@ impl RaindropClient {
             parent: parent_id.map(|pid| super::types::RaindropRef { id: pid }),
         };
         let url = self.url(&format!("/collection/{id}"));
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.put(&url), token).send_json(&payload)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
@@ -213,7 +233,7 @@ impl RaindropClient {
         id: i64,
     ) -> Result<(), RaindropHttpError> {
         let url = self.url(&format!("/collection/{id}"));
-        self.execute(|| {
+        self.execute(token, || {
             self.authorize(self.agent.delete(&url), token).call()
         })?;
         Ok(())
@@ -242,7 +262,7 @@ impl RaindropClient {
         if let Some(search) = search {
             url.push_str(&format!("&search={}", urlencoding_encode(search)));
         }
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.get(&url), token).call()
         })?;
         decode_envelope(response, |env: ItemsEnvelope<RaindropBookmark>| Some(env.items))
@@ -255,7 +275,7 @@ impl RaindropClient {
         bookmark: &RaindropBookmark,
     ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url("/raindrop");
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.post(&url), token).send_json(bookmark)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
@@ -269,7 +289,7 @@ impl RaindropClient {
         bookmark: &RaindropBookmark,
     ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url(&format!("/raindrop/{id}"));
-        let response = self.execute(|| {
+        let response = self.execute(token, || {
             self.authorize(self.agent.put(&url), token).send_json(bookmark)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
@@ -280,7 +300,7 @@ impl RaindropClient {
     /// distinction is the caller's responsibility, not hidden here.
     pub fn delete_raindrop(&self, token: &SecretToken, id: i64) -> Result<(), RaindropHttpError> {
         let url = self.url(&format!("/raindrop/{id}"));
-        self.execute(|| {
+        self.execute(token, || {
             self.authorize(self.agent.delete(&url), token).call()
         })?;
         Ok(())

@@ -272,6 +272,8 @@ CREATE TABLE IF NOT EXISTS app_settings (
 /// (so pathless fragments and their root-path forms converge), trims trailing slashes on
 /// non-root paths, and canonicalizes an empty path to `/` — presence or absence of the
 /// root slash never splits a duplicate pair, including query-only URLs.
+pub use crate::sync_store::{NewOutboxEntry, OutboxEntityType, OutboxOp};
+
 pub fn normalize_canonical_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -384,6 +386,12 @@ impl StateStore {
 
     pub fn connection(&self) -> &Connection {
         &self.conn
+    }
+
+    /// Mutable connection access for transaction composition (REQ-SYNC-04): the sync
+    /// outbox module builds atomic mutation+outbox units on this handle.
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.conn
     }
 
     /// Creates a consistent SQLite snapshot using `VACUUM INTO` (REQ-NFR-02).
@@ -904,7 +912,19 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
     /// Projects `catalog.jsonl` content SSOT records into `state.db.items` and `bundle_children`
     /// without overwriting user-owned state columns (`collection_id`, `unread`, `fav`, `trashed_at`).
     pub fn project_catalog(&mut self, records: &[CatalogRecord]) -> CoreResult<usize> {
-        self.project_catalog_inner(records, None, false)
+        self.project_catalog_inner(records, None, false, &[])
+    }
+
+    /// Projection plus sync-outbox recording inside one transaction (REQ-SYNC-04): the
+    /// content-authority write and the outbox entry for each named item commit or roll
+    /// back together. Only user-intent mutation paths (e.g. `update_item_url`) may use
+    /// this variant — ingest/seed/import projections pass no intents and stay silent.
+    pub fn project_catalog_with_item_outbox(
+        &mut self,
+        records: &[CatalogRecord],
+        outbox_item_ids: &[String],
+    ) -> CoreResult<usize> {
+        self.project_catalog_inner(records, None, false, outbox_item_ids)
     }
 
     /// Projects `catalog.jsonl` records and atomically records the exact content fingerprint
@@ -914,7 +934,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         records: &[CatalogRecord],
         fingerprint: &CatalogFileFingerprint,
     ) -> CoreResult<usize> {
-        self.project_catalog_inner(records, Some(fingerprint), false)
+        self.project_catalog_inner(records, Some(fingerprint), false, &[])
     }
 
     /// Full-catalog projection used exclusively by the open-time authority read (Slice 3.2C):
@@ -928,7 +948,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         records: &[CatalogRecord],
         fingerprint: &CatalogFileFingerprint,
     ) -> CoreResult<usize> {
-        self.project_catalog_inner(records, Some(fingerprint), true)
+        self.project_catalog_inner(records, Some(fingerprint), true, &[])
     }
 
     fn project_catalog_inner(
@@ -936,6 +956,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         records: &[CatalogRecord],
         fingerprint: Option<&CatalogFileFingerprint>,
         reconcile_ghosts: bool,
+        outbox_item_ids: &[String],
     ) -> CoreResult<usize> {
         let tx = self.conn.transaction()?;
         let mut projected = 0usize;
@@ -1101,6 +1122,14 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         } else {
             invalidate_catalog_projection_tx(&tx)?;
         }
+        for item_id in outbox_item_ids {
+            crate::sync_store::enqueue_item_outbox_tx(
+                &tx,
+                item_id,
+                crate::sync_store::OutboxOp::Upsert,
+                "",
+            )?;
+        }
         tx.commit()?;
         Ok(projected)
     }
@@ -1223,78 +1252,14 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if let Some(owner_item_id) = tx
-            .query_row(
-                "SELECT item_id FROM markers WHERE id = ?1",
-                params![marker.id],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            && owner_item_id != marker.item_id
-        {
-            return Err(CoreError::InvalidInput(format!(
-                "marker ID {} is already owned by item {owner_item_id}",
-                marker.id
-            )));
-        }
-        tx.execute(
-            "
-            INSERT INTO markers (
-                id, item_id, child_id, sort_order, color, quote, note,
-                anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
-                created_at, updated_at
-            )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
-            ON CONFLICT(id) DO UPDATE SET
-                child_id = excluded.child_id,
-                sort_order = excluded.sort_order,
-                color = excluded.color,
-                quote = excluded.quote,
-                note = excluded.note,
-                anchor_label = excluded.anchor_label,
-                manual = excluded.manual,
-                updated_at = excluded.updated_at
-            ",
-            params![
-                marker.id,
-                marker.item_id,
-                marker.child_id,
-                marker.order,
-                marker.color.as_str(),
-                marker.quote,
-                marker.note.as_deref().unwrap_or(""),
-                if marker.manual.unwrap_or(false) {
-                    "manual"
-                } else {
-                    "text_quote"
-                },
-                marker.anchor,
-                i32::from(marker.manual.unwrap_or(false)),
-                if marker.created.is_empty() {
-                    "1970-01-01T00:00:00Z"
-                } else {
-                    marker.created.as_str()
-                },
-            ],
-        )?;
-        tx.execute(
-            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
-            params![marker.item_id],
-        )?;
+        upsert_marker_tx(&tx, marker)?;
         tx.commit()?;
         Ok(())
     }
 
     pub fn delete_marker(&mut self, item_id: &str, marker_id: &str) -> CoreResult<()> {
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "DELETE FROM markers WHERE item_id = ?1 AND id = ?2",
-            params![item_id, marker_id],
-        )?;
-        tx.execute(
-            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
-            params![item_id],
-        )?;
+        delete_marker_tx(&tx, item_id, marker_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -1305,56 +1270,14 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         markers: &[Marker],
     ) -> CoreResult<Vec<Marker>> {
         let tx = self.conn.transaction()?;
-        tx.execute("DELETE FROM markers WHERE item_id = ?1", params![item_id])?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "
-                INSERT INTO markers (
-                    id, item_id, child_id, sort_order, color, quote, note,
-                    anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
-                    created_at, updated_at
-                )
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
-                ",
-            )?;
-            for m in markers {
-                stmt.execute(params![
-                    m.id,
-                    item_id,
-                    m.child_id,
-                    m.order,
-                    m.color.as_str(),
-                    m.quote,
-                    m.note.as_deref().unwrap_or(""),
-                    if m.manual.unwrap_or(false) {
-                        "manual"
-                    } else {
-                        "text_quote"
-                    },
-                    m.anchor,
-                    i32::from(m.manual.unwrap_or(false)),
-                    if m.created.is_empty() {
-                        "1970-01-01T00:00:00Z"
-                    } else {
-                        m.created.as_str()
-                    },
-                ])?;
-            }
-        }
-        tx.execute(
-            "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
-            params![item_id],
-        )?;
+        replace_markers_tx(&tx, item_id, markers)?;
         tx.commit()?;
         self.get_markers(item_id)
     }
 
     pub fn toggle_item_fav(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
-        let changed = self.conn.execute(
-            "UPDATE items SET fav = CASE WHEN fav = 0 THEN 1 ELSE 0 END WHERE id = ?1",
-            params![item_id],
-        )?;
-        if changed == 0 {
+        let changed = toggle_item_fav_tx(&self.conn, item_id)?;
+        if !changed {
             return Ok(None);
         }
         self.get_item(item_id)
@@ -1483,19 +1406,11 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         trashed_at: &str,
         trashed_by: &str,
     ) -> CoreResult<()> {
-        self.conn.execute(
-            "UPDATE items SET trashed_at = ?2, trashed_by = ?3 WHERE id = ?1",
-            params![item_id, trashed_at, trashed_by],
-        )?;
-        Ok(())
+        soft_delete_item_tx(&self.conn, item_id, trashed_at, trashed_by)
     }
 
     pub fn restore_item(&mut self, item_id: &str) -> CoreResult<()> {
-        self.conn.execute(
-            "UPDATE items SET trashed_at = NULL, trashed_by = NULL WHERE id = ?1",
-            params![item_id],
-        )?;
-        Ok(())
+        restore_item_tx(&self.conn, item_id)
     }
 
     pub fn purge_item(&mut self, item_id: &str) -> CoreResult<Option<ClipItem>> {
@@ -1503,8 +1418,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         if existing.is_none() {
             return Ok(None);
         }
-        self.conn
-            .execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
+        purge_item_tx(&self.conn, item_id)?;
         Ok(existing)
     }
 
@@ -1526,18 +1440,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        tx.execute(
-            "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
-            params![cleaned],
-        )?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR IGNORE INTO item_tags (item_id, tag_name) VALUES (?1, ?2)",
-            )?;
-            for id in ids {
-                stmt.execute(params![id, cleaned])?;
-            }
-        }
+        bulk_add_tag_tx(&tx, ids, cleaned)?;
         tx.commit()?;
         Ok(())
     }
@@ -1548,14 +1451,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             return Ok(());
         }
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt = tx.prepare_cached(
-                "DELETE FROM item_tags WHERE item_id = ?1 AND tag_name = ?2 COLLATE NOCASE",
-            )?;
-            for id in ids {
-                stmt.execute(params![id, cleaned])?;
-            }
-        }
+        bulk_remove_tag_tx(&tx, ids, cleaned)?;
         tx.commit()?;
         Ok(())
     }
@@ -1574,13 +1470,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
 
     pub fn bulk_move_collection(&mut self, ids: &[String], collection_id: &str) -> CoreResult<()> {
         let tx = self.conn.transaction()?;
-        {
-            let mut stmt =
-                tx.prepare_cached("UPDATE items SET collection_id = ?2 WHERE id = ?1")?;
-            for id in ids {
-                stmt.execute(params![id, collection_id])?;
-            }
-        }
+        bulk_move_collection_tx(&tx, ids, collection_id)?;
         tx.commit()?;
         Ok(())
     }
@@ -2747,25 +2637,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
         parent_id: Option<&str>,
         now_iso: &str,
     ) -> CoreResult<CollectionNode> {
-        let cleaned = name.trim();
-        let sort_order: i64 = self.conn.query_row(
-            "SELECT COALESCE(MAX(sort_order), 0) + 10 FROM collections",
-            [],
-            |r| r.get(0),
-        )?;
-        self.conn.execute(
-            "
-            INSERT INTO collections (id, name, parent_id, sort_order, is_system, updated_at)
-            VALUES (?1, ?2, ?3, ?4, 0, ?5)
-            ",
-            params![id, cleaned, parent_id, sort_order, now_iso],
-        )?;
-        Ok(CollectionNode {
-            id: id.to_string(),
-            name: cleaned.to_string(),
-            is_system: None,
-            children: Vec::new(),
-        })
+        create_collection_tx(&self.conn, id, name, parent_id, now_iso)
     }
 
     pub fn search_link_candidates(
@@ -3251,6 +3123,268 @@ fn row_to_stored_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItemR
         has_note: r.get::<_, i64>(24)? == 1,
         quote_count: u64::try_from(r.get::<_, i64>(25)?).unwrap_or(0),
     })
+}
+
+
+// ---------------------------------------------------------------------------
+// transaction-composable mutation helpers (REQ-SYNC-04)
+//
+// Each helper performs exactly the same writes as the public method factoring it out,
+// but against any borrowed connection — a `Transaction` derefs to `Connection`, so
+// callers compose several helpers plus `sync_store` enqueue primitives inside a
+// single atomic unit via `StateStore::with_transaction`.
+// ---------------------------------------------------------------------------
+
+pub(crate) fn toggle_item_fav_tx(conn: &Connection, item_id: &str) -> CoreResult<bool> {
+    let changed = conn.execute(
+        "UPDATE items SET fav = CASE WHEN fav = 0 THEN 1 ELSE 0 END WHERE id = ?1",
+        params![item_id],
+    )?;
+    Ok(changed > 0)
+}
+
+pub(crate) fn soft_delete_item_tx(
+    conn: &Connection,
+    item_id: &str,
+    trashed_at: &str,
+    trashed_by: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET trashed_at = ?2, trashed_by = ?3 WHERE id = ?1",
+        params![item_id, trashed_at, trashed_by],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn restore_item_tx(conn: &Connection, item_id: &str) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET trashed_at = NULL, trashed_by = NULL WHERE id = ?1",
+        params![item_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn purge_item_tx(conn: &Connection, item_id: &str) -> CoreResult<()> {
+    conn.execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
+    Ok(())
+}
+
+pub(crate) fn bulk_add_tag_tx(
+    conn: &Connection,
+    ids: &[String],
+    cleaned_tag: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO tags (name) VALUES (?1)",
+        params![cleaned_tag],
+    )?;
+    {
+        let mut stmt = conn.prepare_cached(
+            "INSERT OR IGNORE INTO item_tags (item_id, tag_name) VALUES (?1, ?2)",
+        )?;
+        for id in ids {
+            stmt.execute(params![id, cleaned_tag])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn bulk_remove_tag_tx(
+    conn: &Connection,
+    ids: &[String],
+    cleaned_tag: &str,
+) -> CoreResult<()> {
+    let mut stmt = conn.prepare_cached(
+        "DELETE FROM item_tags WHERE item_id = ?1 AND tag_name = ?2 COLLATE NOCASE",
+    )?;
+    for id in ids {
+        stmt.execute(params![id, cleaned_tag])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn bulk_move_collection_tx(
+    conn: &Connection,
+    ids: &[String],
+    collection_id: &str,
+) -> CoreResult<()> {
+    let mut stmt = conn.prepare_cached("UPDATE items SET collection_id = ?2 WHERE id = ?1")?;
+    for id in ids {
+        stmt.execute(params![id, collection_id])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn create_collection_tx(
+    conn: &Connection,
+    id: &str,
+    name: &str,
+    parent_id: Option<&str>,
+    now_iso: &str,
+) -> CoreResult<CollectionNode> {
+    let cleaned = name.trim();
+    let sort_order: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(sort_order), 0) + 10 FROM collections",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.execute(
+        "
+        INSERT INTO collections (id, name, parent_id, sort_order, is_system, updated_at)
+        VALUES (?1, ?2, ?3, ?4, 0, ?5)
+        ",
+        params![id, cleaned, parent_id, sort_order, now_iso],
+    )?;
+    Ok(CollectionNode {
+        id: id.to_string(),
+        name: cleaned.to_string(),
+        is_system: None,
+        children: Vec::new(),
+    })
+}
+
+pub(crate) fn upsert_marker_tx(conn: &Connection, marker: &Marker) -> CoreResult<()> {
+    if let Some(owner_item_id) = conn
+        .query_row(
+            "SELECT item_id FROM markers WHERE id = ?1",
+            params![marker.id],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?
+        && owner_item_id != marker.item_id
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "marker ID {} is already owned by item {owner_item_id}",
+            marker.id
+        )));
+    }
+    conn.execute(
+        "
+        INSERT INTO markers (
+            id, item_id, child_id, sort_order, color, quote, note,
+            anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
+            created_at, updated_at
+        )
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
+        ON CONFLICT(id) DO UPDATE SET
+            child_id = excluded.child_id,
+            sort_order = excluded.sort_order,
+            color = excluded.color,
+            quote = excluded.quote,
+            note = excluded.note,
+            anchor_label = excluded.anchor_label,
+            manual = excluded.manual,
+            updated_at = excluded.updated_at
+        ",
+        params![
+            marker.id,
+            marker.item_id,
+            marker.child_id,
+            marker.order,
+            marker.color.as_str(),
+            marker.quote,
+            marker.note.as_deref().unwrap_or(""),
+            if marker.manual.unwrap_or(false) {
+                "manual"
+            } else {
+                "text_quote"
+            },
+            marker.anchor,
+            i32::from(marker.manual.unwrap_or(false)),
+            if marker.created.is_empty() {
+                "1970-01-01T00:00:00Z"
+            } else {
+                marker.created.as_str()
+            },
+        ],
+    )?;
+    conn.execute(
+        "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+        params![marker.item_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn delete_marker_tx(conn: &Connection, item_id: &str, marker_id: &str) -> CoreResult<()> {
+    conn.execute(
+        "DELETE FROM markers WHERE item_id = ?1 AND id = ?2",
+        params![item_id, marker_id],
+    )?;
+    conn.execute(
+        "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+        params![item_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn replace_markers_tx(
+    conn: &Connection,
+    item_id: &str,
+    markers: &[Marker],
+) -> CoreResult<()> {
+    conn.execute("DELETE FROM markers WHERE item_id = ?1", params![item_id])?;
+    {
+        let mut stmt = conn.prepare_cached(
+            "
+            INSERT INTO markers (
+                id, item_id, child_id, sort_order, color, quote, note,
+                anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
+                created_at, updated_at
+            )
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
+            ",
+        )?;
+        for m in markers {
+            stmt.execute(params![
+                m.id,
+                item_id,
+                m.child_id,
+                m.order,
+                m.color.as_str(),
+                m.quote,
+                m.note.as_deref().unwrap_or(""),
+                if m.manual.unwrap_or(false) {
+                    "manual"
+                } else {
+                    "text_quote"
+                },
+                m.anchor,
+                i32::from(m.manual.unwrap_or(false)),
+                if m.created.is_empty() {
+                    "1970-01-01T00:00:00Z"
+                } else {
+                    m.created.as_str()
+                },
+            ])?;
+        }
+    }
+    conn.execute(
+        "UPDATE items SET quote_count = (SELECT COUNT(*) FROM markers WHERE item_id = ?1) WHERE id = ?1",
+        params![item_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_item_has_note_tx(conn: &Connection, item_id: &str, has_note: bool) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET has_note = ?2 WHERE id = ?1",
+        params![item_id, i32::from(has_note)],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_item_note_meta_tx(
+    conn: &Connection,
+    item_id: &str,
+    note_hash: &str,
+    file_size: Option<u64>,
+    file_mtime_ns: Option<i64>,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET note_hash = ?2, note_file_size = ?3, note_file_mtime_ns = ?4 WHERE id = ?1",
+        params![item_id, note_hash, file_size.map(|v| v as i64), file_mtime_ns],
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
