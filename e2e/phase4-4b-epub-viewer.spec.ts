@@ -419,12 +419,16 @@ for (const target of TARGETS) {
         await page.setViewportSize({ width, height: 900 });
         expect(await horizontalOverflow(page)).toBeLessThanOrEqual(0);
       }
-      await page.emulateMedia({ colorScheme: 'light' });
+      // Light mode through the REAL theme toggle — emulateMedia only repaints the
+      // OS-level scheme and never exercises the app's data-theme token swap.
+      await page.getByRole('button', { name: 'Light モードへ切替' }).click();
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('Light');
       for (const width of [390, 1024, 1440]) {
         await page.setViewportSize({ width, height: 900 });
         expect(await horizontalOverflow(page)).toBeLessThanOrEqual(0);
       }
-      await page.emulateMedia({ colorScheme: 'dark' });
+      await page.getByRole('button', { name: 'Dark モードへ切替' }).click();
+      expect(await page.evaluate(() => document.documentElement.dataset.theme)).toBe('Dark');
       await page.setViewportSize({ width: 1440, height: 900 });
     });
 

@@ -1,7 +1,6 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isEpubCfiAnchor } from '../core/epub/epubCfi';
-import { loadEpubDocument } from './epub/epubDocumentCache';
 import type { EpubTocNode } from '../core/epub/epubPath';
 import {
   serializeQuotationMarkdown,
@@ -27,6 +26,7 @@ import type {
   ExternalNoteConflict,
   SaveNoteOptions,
 } from '../state/useViewerController';
+import { loadEpubDocument } from './epub/epubDocumentCache';
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -732,6 +732,7 @@ export function InspectorPane({
                 className="vw-toc-chevron"
                 aria-expanded={isExpanded}
                 aria-label={`${node.text}を${isExpanded ? '折りたたむ' : '展開'}`}
+                title={`${node.text}を${isExpanded ? '折りたたむ' : '展開'}`}
                 onClick={() => toggleOutlineCollapse(node.id)}
               >
                 {isExpanded ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
@@ -787,6 +788,7 @@ export function InspectorPane({
                 className="vw-toc-chevron"
                 aria-expanded={isExpanded}
                 aria-label={`${node.label}を${isExpanded ? '折りたたむ' : '展開'}`}
+                title={`${node.label}を${isExpanded ? '折りたたむ' : '展開'}`}
                 onClick={() => toggleOutlineCollapse(key)}
               >
                 {isExpanded ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
