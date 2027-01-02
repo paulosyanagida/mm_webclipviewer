@@ -27,6 +27,10 @@ pub struct WorkspaceState {
     pub workspace: Arc<Mutex<LibraryWorkspace>>,
     pub rebuilder: IndexRebuildCoordinator,
     pub token_store: Arc<dyn TokenStore>,
+    /// Single-flight guard for sync cycles — exactly one `run_raindrop_sync` may be
+    /// in flight at a time; concurrent invocations are rejected, never queued (a
+    /// queued second cycle would operate on stale assumptions and hammer upstream).
+    pub sync_running: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl WorkspaceState {
@@ -66,6 +70,7 @@ impl WorkspaceState {
             workspace,
             rebuilder,
             token_store,
+            sync_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 }
@@ -341,6 +346,167 @@ pub async fn test_raindrop_connection(
                 error_message: None,
             },
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+// ---------------------------------------------------------------------------
+// Slice 5B — sync execution, conflict listing, conflict resolution
+// ---------------------------------------------------------------------------
+
+#[derive(serde::Serialize, Clone, PartialEq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RaindropSyncRunResult {
+    pub status: String,
+    pub pulled_collections: u64,
+    pub pulled_items: u64,
+    pub pushed_entries: u64,
+    pub new_conflicts: u64,
+    pub reconciled: bool,
+    pub summary: String,
+    pub status_snapshot: RaindropSyncStatus,
+}
+
+#[derive(serde::Serialize, Clone, PartialEq, Eq, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct RaindropSyncConflict {
+    pub id: String,
+    pub item_id: Option<String>,
+    pub raindrop_id: Option<i64>,
+    pub kind: String,
+    pub field_name: Option<String>,
+    pub local_value: Option<String>,
+    pub remote_value: Option<String>,
+    pub local_updated_at: Option<String>,
+    pub remote_updated_at: Option<String>,
+    pub created_at: String,
+}
+
+/// REQ-SYNC-04 / Slice 5B §3: executes one full bidirectional cycle. The single-flight
+/// guard rejects concurrent execution; the workspace mutex is never held across HTTP
+/// (the core driver locks per state phase only). The token flows from custody into the
+/// client in-memory — never into any response, log, or database row.
+#[tauri::command]
+pub async fn run_raindrop_sync(
+    state: State<'_, WorkspaceState>,
+    full_reconcile: Option<bool>,
+) -> Result<RaindropSyncRunResult, String> {
+    use std::sync::atomic::Ordering;
+    if state
+        .sync_running
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("already_running: a sync cycle is already in progress".to_string());
+    }
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    let sync_running = Arc::clone(&state.sync_running);
+    let outcome =
+        tauri::async_runtime::spawn_blocking(move || -> Result<RaindropSyncRunResult, String> {
+            let token = token_store
+                .get_token()
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "not_configured: no Raindrop token in custody".to_string())?;
+            let client = raindrop_client();
+            let now = now_iso_timestamp();
+            let options = webclip_core::raindrop::sync_engine::SyncRunOptions {
+                full_reconcile: full_reconcile.unwrap_or(false),
+            };
+            let outcome = webclip_core::raindrop::sync_engine::run_full_cycle_locked(
+                &workspace, &client, &token, &now, options,
+            )
+            .map_err(|e| e.to_string())?;
+            let status_snapshot = compute_raindrop_sync_status_parts(&token_store, &workspace)?;
+            Ok(RaindropSyncRunResult {
+                status: outcome.status.as_str().to_string(),
+                pulled_collections: outcome.pulled_collections,
+                pulled_items: outcome.pulled_items,
+                pushed_entries: outcome.pushed_entries,
+                new_conflicts: outcome.new_conflicts,
+                reconciled: outcome.reconciled,
+                summary: outcome.summary,
+                status_snapshot,
+            })
+        })
+        .await;
+    sync_running.store(false, Ordering::SeqCst);
+    outcome.map_err(|e| e.to_string())?
+}
+
+/// Lists every unresolved sync conflict — camelCase wire shape per the IPC contract.
+/// Conflict rows are display witnesses only; token material can never appear here
+/// because nothing upstream of this query ever persists it.
+#[tauri::command]
+pub async fn list_sync_conflicts(
+    state: State<'_, WorkspaceState>,
+) -> Result<Vec<RaindropSyncConflict>, String> {
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || -> Result<Vec<RaindropSyncConflict>, String> {
+        let ws = workspace
+            .lock()
+            .map_err(|_| "workspace lock poisoned".to_string())?;
+        let rows = ws
+            .state()
+            .list_sync_conflicts()
+            .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|row| RaindropSyncConflict {
+                id: row.id,
+                item_id: row.item_id,
+                raindrop_id: row.raindrop_id,
+                kind: row.kind,
+                field_name: row.field_name,
+                local_value: row.local_value,
+                remote_value: row.remote_value,
+                local_updated_at: row.local_updated_at,
+                remote_updated_at: row.remote_updated_at,
+                created_at: row.created_at,
+            })
+            .collect())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Resolves one conflict per the Slice 5B §2 algebra and returns the refreshed status
+/// snapshot. Field-level resolutions re-fetch the freshest remote truth inside the
+/// resolution call — never trusting the display-grade witnesses stored in the row.
+#[tauri::command]
+pub async fn resolve_sync_conflict(
+    state: State<'_, WorkspaceState>,
+    conflict_id: String,
+    resolution: String,
+) -> Result<RaindropSyncStatus, String> {
+    if conflict_id.trim().is_empty() || resolution.trim().is_empty() {
+        return Err("conflict_id and resolution must be non-empty".to_string());
+    }
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RaindropSyncStatus, String> {
+        let token = token_store
+            .get_token()
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "not_configured: no Raindrop token in custody".to_string())?;
+        let client = raindrop_client();
+        let now = now_iso_timestamp();
+        {
+            let mut ws = workspace
+                .lock()
+                .map_err(|_| "workspace lock poisoned".to_string())?;
+            webclip_core::raindrop::resolution::resolve_sync_conflict(
+                &mut ws,
+                &client,
+                &token,
+                &conflict_id,
+                &resolution,
+                &now,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        compute_raindrop_sync_status_parts(&token_store, &workspace)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1755,6 +1921,14 @@ mod tests {
         )
     }
 
+    /// Process-wide serialization for every test that overrides the client base URL —
+    /// the override is a process-global environment variable and parallel test threads
+    /// would otherwise cross-wire their loopback servers.
+    fn base_url_env_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// REQ-SYNC-04 / ADR-04: the token custody round-trip over IPC — set, observe
     /// configured state, clear — with the hard invariant that no response payload
     /// ever carries a single byte of token material.
@@ -1869,8 +2043,8 @@ mod tests {
     /// echo the credential are scrubbed before crossing the IPC boundary.
     #[test]
     fn raindrop_connection_probe_over_loopback_scrubs_echoed_credentials() {
-        // SAFETY-of-ordering: this is the only test in the binary that drives the
-        // client, and it sets the base-URL override before any probe runs.
+        // serialized against every other base-URL-overriding test in this binary
+        let _env_guard = base_url_env_lock();
         let (port, _server) = start_raindrop_loopback();
         unsafe {
             std::env::set_var(
@@ -1942,6 +2116,234 @@ mod tests {
 
     /// Serde-wire mirror of the status payload: field names must match the TS boundary
     /// exactly (camelCase across IPC), or the renderer contract breaks silently.
+    /// Slice 5B §4.7: real IPC round-trips of the three sync commands against the
+    /// stateful loopback double — push converges upstream, conflicts surface over the
+    /// wire in camelCase, resolution reaches upstream truth, the single-flight guard
+    /// rejects overlap, and no response ever carries token material.
+    #[test]
+    fn raindrop_sync_ipc_round_trip_with_stateful_loopback() {
+        use tauri::Manager as _;
+        let _env_guard = base_url_env_lock();
+        let server = webclip_core::raindrop::testing::MockRaindropServer::start();
+        unsafe {
+            std::env::set_var("WEBCLIP_RAINDROP_BASE_URL", &server.base_url);
+        }
+
+        let root = unique_temp_root();
+        let state = raindrop_state(&root);
+        // seed the token into custody and create a syncable item + divergence fixture
+        let token_material = "ipc-sync-canary-token-never-leaked-0123456789abcdef";
+        state
+            .token_store
+            .set_token(
+                &webclip_core::raindrop::token::SecretToken::new(token_material).expect("token"),
+            )
+            .expect("set token");
+        let item_id = {
+            let mut ws = state.workspace.lock().expect("workspace");
+            ws.ingest_clip(
+                &IngestClipInput {
+                    title: "IPC同期テスト".into(),
+                    url: "https://example.com/ipc-sync".into(),
+                    format: ClipFormat::Html,
+                    collection: None,
+                    tags: None,
+                    body: Some("本文".into()),
+                    original_html: Some("<html><body>本文</body></html>".into()),
+                    excerpt: None,
+                    size_bytes: None,
+                    file_name: None,
+                    asset_token: None,
+                    link_only: Some(false),
+                    failure_reason: None,
+                    duplicate_policy: DuplicatePolicy::Detect,
+                },
+                "2026-01-01T00:00:00Z",
+            )
+            .expect("ingest")
+            .item
+            .id
+        };
+
+        let workspace_arc = std::sync::Arc::clone(&state.workspace);
+        let app = tauri::test::mock_builder()
+            .manage(state)
+            .invoke_handler(tauri::generate_handler![
+                crate::commands::run_raindrop_sync,
+                crate::commands::list_sync_conflicts,
+                crate::commands::resolve_sync_conflict,
+                crate::commands::get_raindrop_sync_status
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .expect("build mock app");
+        let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .expect("build mock webview");
+
+        // — run_raindrop_sync over real IPC: the item lands upstream —
+        let outcome: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "run_raindrop_sync",
+                InvokeBody::Json(serde_json::json!({ "fullReconcile": false })),
+            ),
+        )
+        .expect("sync ipc response")
+        .deserialize()
+        .expect("sync decode");
+        assert_eq!(outcome["status"], "ok", "cycle converges: {outcome}");
+        assert!(
+            outcome["pushedEntries"].as_u64().unwrap_or(0) >= 1,
+            "entries pushed"
+        );
+        assert!(
+            outcome["statusSnapshot"]["configured"]
+                .as_bool()
+                .unwrap_or(false),
+            "snapshot nested in camelCase"
+        );
+        let wire = serde_json::to_string(&outcome).expect("serialize");
+        assert!(
+            !wire.contains(token_material),
+            "token never crosses the IPC boundary"
+        );
+        assert_eq!(server.raindrop_count(), 1, "exactly one bookmark upstream");
+
+        // — single-flight guard: force the flag and observe the rejection —
+        {
+            let state_ref = app.state::<WorkspaceState>();
+            state_ref
+                .sync_running
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let rejected = get_ipc_response(
+            &webview,
+            ipc_request("run_raindrop_sync", InvokeBody::Json(serde_json::json!({}))),
+        );
+        assert!(rejected.is_err(), "concurrent execution rejected");
+        let err_text = format!("{rejected:?}");
+        assert!(
+            err_text.contains("already_running"),
+            "guard error classified: {err_text}"
+        );
+        {
+            let state_ref = app.state::<WorkspaceState>();
+            state_ref
+                .sync_running
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        // — divergence → conflict appears over list_sync_conflicts in camelCase —
+        let rid = server.all_raindrop_ids()[0];
+        server.mutate_bookmark(rid, |bm| bm.tags = vec!["リモートタグ".into()]);
+        {
+            let mut ws = workspace_arc.lock().expect("workspace");
+            ws.add_tag_to_items(std::slice::from_ref(&item_id), "ローカルタグ")
+                .expect("local divergence");
+        }
+        let outcome2: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request("run_raindrop_sync", InvokeBody::Json(serde_json::json!({}))),
+        )
+        .expect("sync ipc")
+        .deserialize()
+        .expect("decode");
+        assert_ne!(
+            outcome2["status"], "error",
+            "conflict quarantined not fatal"
+        );
+        let conflicts: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "list_sync_conflicts",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("conflicts ipc")
+        .deserialize()
+        .expect("conflicts decode");
+        let arr = conflicts.as_array().expect("array");
+        assert!(!arr.is_empty(), "conflict surfaces over IPC");
+        let first = &arr[0];
+        assert!(first.get("itemId").is_some(), "camelCase itemId key");
+        assert!(
+            first.get("raindropId").is_some(),
+            "camelCase raindropId key"
+        );
+        assert!(first.get("fieldName").is_some(), "camelCase fieldName key");
+        assert!(first.get("createdAt").is_some(), "camelCase createdAt key");
+        let wire2 = serde_json::to_string(&conflicts).expect("serialize");
+        assert!(
+            !wire2.contains(token_material),
+            "conflict payload token-free"
+        );
+        let conflict_id = first["id"].as_str().expect("id").to_string();
+
+        // — resolve_sync_conflict over IPC: keep_local converges upstream —
+        let status_after: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "resolve_sync_conflict",
+                InvokeBody::Json(
+                    serde_json::json!({ "conflictId": conflict_id, "resolution": "keep_local" }),
+                ),
+            ),
+        )
+        .expect("resolve ipc")
+        .deserialize()
+        .expect("resolve decode");
+        assert!(
+            status_after.get("configured").is_some(),
+            "status snapshot returned"
+        );
+        let wire3 = serde_json::to_string(&status_after).expect("serialize");
+        assert!(
+            !wire3.contains(token_material),
+            "resolution response token-free"
+        );
+        let conflicts_after: serde_json::Value = get_ipc_response(
+            &webview,
+            ipc_request(
+                "list_sync_conflicts",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
+        )
+        .expect("conflicts ipc")
+        .deserialize()
+        .expect("decode");
+        assert!(
+            conflicts_after.as_array().expect("array").is_empty(),
+            "conflict dissolved through IPC resolution"
+        );
+
+        // malformed input rejection — empty ids never reach the core
+        let bad = get_ipc_response(
+            &webview,
+            ipc_request(
+                "resolve_sync_conflict",
+                InvokeBody::Json(serde_json::json!({ "conflictId": "  ", "resolution": "" })),
+            ),
+        );
+        assert!(bad.is_err(), "empty identifiers rejected at the boundary");
+
+        // canary scan — token appears nowhere in the workspace tree
+        let mut hits = 0;
+        fn scan(dir: &std::path::Path, needle: &str, hits: &mut u32) {
+            for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    scan(&path, needle, hits);
+                } else if let Ok(bytes) = std::fs::read(&path)
+                    && bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+                {
+                    *hits += 1;
+                }
+            }
+        }
+        scan(&root, token_material, &mut hits);
+        assert_eq!(hits, 0, "token persisted nowhere in the workspace");
+    }
+
     #[derive(serde::Serialize, serde::Deserialize)]
     #[serde(rename_all = "camelCase")]
     struct RaindropSyncStatusWire {

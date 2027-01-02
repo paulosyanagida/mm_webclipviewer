@@ -849,3 +849,148 @@ describe('Phase 5A: Raindrop sync foundation IPC boundary (REQ-SYNC-04, ADR-04)'
     expect(memory.testRaindropConnection).toBeUndefined();
   });
 });
+
+function requireSyncMethods(backend: import('../src/core/ports/backend').BackendPort) {
+  if (!backend.runRaindropSync || !backend.listSyncConflicts || !backend.resolveSyncConflict) {
+    throw new Error('expected sync-capable backend');
+  }
+  return {
+    runRaindropSync: backend.runRaindropSync.bind(backend),
+    listSyncConflicts: backend.listSyncConflicts.bind(backend),
+    resolveSyncConflict: backend.resolveSyncConflict.bind(backend),
+  };
+}
+
+describe('Phase 5B: Raindrop sync execution IPC boundary (REQ-SYNC-04)', () => {
+  const RUN_RESULT_PAYLOAD = {
+    status: 'ok',
+    pulledCollections: 2,
+    pulledItems: 5,
+    pushedEntries: 3,
+    newConflicts: 0,
+    reconciled: true,
+    summary: 'pull: collections 2・items 5 / push: 3 件 / conflicts 0 / reconcile 実施',
+    statusSnapshot: {
+      configured: true,
+      pendingOutbox: 0,
+      unresolvedConflicts: 0,
+      syncCursor: '2026-02-15T10:00:00Z',
+      lastReconcileAt: '2026-02-15T10:00:00Z',
+      history: [],
+    },
+  };
+
+  const CONFLICT_PAYLOAD = {
+    id: 'fc:wc-1:title',
+    itemId: 'wc-1',
+    raindropId: 5001,
+    kind: 'field_conflict',
+    fieldName: 'title',
+    localValue: 'ローカル',
+    remoteValue: 'リモート',
+    localUpdatedAt: null,
+    remoteUpdatedAt: null,
+    createdAt: '2026-02-15T10:00:00Z',
+  };
+
+  it('invokes exact Rust command names with correct argument wire shape', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const responses: Record<string, unknown> = {
+      run_raindrop_sync: RUN_RESULT_PAYLOAD,
+      list_sync_conflicts: [CONFLICT_PAYLOAD],
+      resolve_sync_conflict: RUN_RESULT_PAYLOAD.statusSnapshot,
+    };
+    const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push(args ? { cmd, args } : { cmd });
+      return responses[cmd] as T;
+    };
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+
+    const sync = requireSyncMethods(backend);
+    const outcome = await sync.runRaindropSync(true);
+    expect(outcome.status).toBe('ok');
+    expect(outcome.pushedEntries).toBe(3);
+    expect(outcome.statusSnapshot.configured).toBe(true);
+
+    const conflicts = await sync.listSyncConflicts();
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0]?.itemId).toBe('wc-1');
+    expect(conflicts[0]?.raindropId).toBe(5001);
+
+    const status = await sync.resolveSyncConflict('fc:wc-1:title', 'keep_local');
+    expect(status.configured).toBe(true);
+
+    expect(calls).toEqual([
+      { cmd: 'run_raindrop_sync', args: { fullReconcile: true } },
+      { cmd: 'list_sync_conflicts' },
+      {
+        cmd: 'resolve_sync_conflict',
+        args: { conflictId: 'fc:wc-1:title', resolution: 'keep_local' },
+      },
+    ]);
+  });
+
+  it('rejects malformed run-result and conflict payloads with IPC-CONTRACT errors', async () => {
+    const malformedRuns = [
+      { ...RUN_RESULT_PAYLOAD, status: 'bogus' }, // unknown tri-state
+      { ...RUN_RESULT_PAYLOAD, pushedEntries: -1 }, // negative counter
+      { ...RUN_RESULT_PAYLOAD, pushedEntries: 1.5 }, // non-integer counter
+      { ...RUN_RESULT_PAYLOAD, statusSnapshot: null }, // missing snapshot
+      { ...RUN_RESULT_PAYLOAD, summary: 42 }, // wrong type
+    ];
+    for (const payload of malformedRuns) {
+      const invoker: IpcInvokeFn = async <T>(): Promise<T> => payload as T;
+      const backend = new TauriBackend({ invoker, strictIpc: true });
+      await expect(requireSyncMethods(backend).runRaindropSync()).rejects.toThrow('IPC-CONTRACT');
+    }
+
+    const malformedConflicts = [
+      { ...CONFLICT_PAYLOAD, id: '' }, // empty id
+      { ...CONFLICT_PAYLOAD, kind: '' }, // empty kind
+      { ...CONFLICT_PAYLOAD, itemId: 42 }, // wrong nullable type
+      { ...CONFLICT_PAYLOAD, raindropId: '5001' }, // stringified number
+      { ...CONFLICT_PAYLOAD, createdAt: null }, // required string
+    ];
+    for (const payload of malformedConflicts) {
+      const invoker: IpcInvokeFn = async <T>(): Promise<T> => [payload] as T;
+      const backend = new TauriBackend({ invoker, strictIpc: true });
+      await expect(requireSyncMethods(backend).listSyncConflicts()).rejects.toThrow('IPC-CONTRACT');
+    }
+  });
+
+  it('rejects credential-shaped fields at ANY nesting depth (ADR-04 tripwire)', async () => {
+    // nested inside statusSnapshot.history — the flat scan of Phase 5A would miss this
+    const nestedPoison = {
+      ...RUN_RESULT_PAYLOAD,
+      statusSnapshot: {
+        ...RUN_RESULT_PAYLOAD.statusSnapshot,
+        history: [{ status: 'ok', summary: 'x', createdAt: 'y', token: 'leaked' }],
+      },
+    };
+    const invoker: IpcInvokeFn = async <T>(): Promise<T> => nestedPoison as T;
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+    await expect(requireSyncMethods(backend).runRaindropSync()).rejects.toThrow('IPC-CONTRACT');
+
+    // nested inside a conflict row array
+    const conflictPoison = [{ ...CONFLICT_PAYLOAD, authorization: 'Bearer x' }];
+    const invoker2: IpcInvokeFn = async <T>(): Promise<T> => conflictPoison as T;
+    const backend2 = new TauriBackend({ invoker: invoker2, strictIpc: true });
+    await expect(requireSyncMethods(backend2).listSyncConflicts()).rejects.toThrow('IPC-CONTRACT');
+
+    // nested inside the resolution response
+    const resolutionPoison = { ...RUN_RESULT_PAYLOAD.statusSnapshot, secret: 'x' };
+    const invoker3: IpcInvokeFn = async <T>(): Promise<T> => resolutionPoison as T;
+    const backend3 = new TauriBackend({ invoker: invoker3, strictIpc: true });
+    await expect(
+      requireSyncMethods(backend3).resolveSyncConflict('id', 'keep_local'),
+    ).rejects.toThrow('IPC-CONTRACT');
+  });
+
+  it('memory and fs backends stay non-sync-capable for the Phase 5B methods too', async () => {
+    const { MemoryBackend } = await import('../src/adapters/memory/memoryBackend');
+    const memory: import('../src/core/ports/backend').BackendPort = new MemoryBackend();
+    expect(memory.runRaindropSync).toBeUndefined();
+    expect(memory.listSyncConflicts).toBeUndefined();
+    expect(memory.resolveSyncConflict).toBeUndefined();
+  });
+});

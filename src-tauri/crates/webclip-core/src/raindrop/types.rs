@@ -38,6 +38,25 @@ pub enum HighlightColor {
 }
 
 impl HighlightColor {
+    /// Strict constructor — unknown colors are rejected, never coerced (spec §3).
+    pub fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "yellow" => Self::Yellow,
+            "orange" => Self::Orange,
+            "red" => Self::Red,
+            "pink" => Self::Pink,
+            "purple" => Self::Purple,
+            "indigo" => Self::Indigo,
+            "blue" => Self::Blue,
+            "cyan" => Self::Cyan,
+            "teal" => Self::Teal,
+            "green" => Self::Green,
+            "brown" => Self::Brown,
+            "gray" => Self::Gray,
+            _ => return None,
+        })
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Yellow => "yellow",
@@ -89,7 +108,7 @@ fn id_is_zero(id: &i64) -> bool {
     *id == 0
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RaindropBookmark {
     #[serde(rename = "_id", skip_serializing_if = "id_is_zero")]

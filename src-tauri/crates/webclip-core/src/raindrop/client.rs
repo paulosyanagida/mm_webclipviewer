@@ -278,16 +278,43 @@ impl RaindropClient {
         })
     }
 
+    /// `GET /raindrop/{id}` — fetch a single bookmark. Used by conflict resolution,
+    /// where the freshest remote truth must be re-read rather than trusting the
+    /// display-grade witnesses recorded at conflict-creation time.
+    pub fn get_raindrop(
+        &self,
+        token: &SecretToken,
+        id: i64,
+    ) -> Result<RaindropBookmark, RaindropHttpError> {
+        let url = self.url(&format!("/raindrop/{id}"));
+        let response =
+            self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
+        decode_envelope(response, token, |env: ItemEnvelope<RaindropBookmark>| {
+            env.item
+        })
+    }
+
     /// `POST /raindrop` — create a bookmark.
     pub fn create_raindrop(
         &self,
         token: &SecretToken,
         bookmark: &RaindropBookmark,
     ) -> Result<RaindropBookmark, RaindropHttpError> {
+        let value = serde_json::to_value(bookmark).unwrap_or_default();
+        self.create_raindrop_value(token, &value)
+    }
+
+    /// Value-shaped create — the sync engine strips conflict-quarantined fields out of
+    /// the payload object, which the typed shape cannot represent.
+    pub fn create_raindrop_value(
+        &self,
+        token: &SecretToken,
+        payload: &serde_json::Value,
+    ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url("/raindrop");
         let response = self.execute(token, || {
             self.authorize(self.agent.post(&url), token)
-                .send_json(bookmark)
+                .send_json(payload)
         })?;
         decode_envelope(response, token, |env: ItemEnvelope<RaindropBookmark>| {
             env.item
@@ -301,14 +328,34 @@ impl RaindropClient {
         id: i64,
         bookmark: &RaindropBookmark,
     ) -> Result<RaindropBookmark, RaindropHttpError> {
+        let value = serde_json::to_value(bookmark).unwrap_or_default();
+        self.update_raindrop_value(token, id, &value)
+    }
+
+    /// Value-shaped update — partial-field payloads for conflict-quarantined pushes.
+    /// Upstream PUT semantics are field-merge: absent keys remain untouched.
+    pub fn update_raindrop_value(
+        &self,
+        token: &SecretToken,
+        id: i64,
+        payload: &serde_json::Value,
+    ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url(&format!("/raindrop/{id}"));
         let response = self.execute(token, || {
             self.authorize(self.agent.put(&url), token)
-                .send_json(bookmark)
+                .send_json(payload)
         })?;
         decode_envelope(response, token, |env: ItemEnvelope<RaindropBookmark>| {
             env.item
         })
+    }
+
+    /// ADR-03 permanent deletion: deleting a raindrop that already sits in Trash `-99`
+    /// removes it permanently upstream. Callers orchestrate the two-step (ensure-trash
+    /// then delete-again); 404s surface through the standard classification so the
+    /// engine can treat them as idempotent success.
+    pub fn purge_raindrop(&self, token: &SecretToken, id: i64) -> Result<(), RaindropHttpError> {
+        self.delete_raindrop(token, id)
     }
 
     /// `DELETE /raindrop/{id}` — moves the bookmark to Trash (`-99`). When invoked on a
@@ -346,7 +393,12 @@ where
     E: serde::de::DeserializeOwned + EnvelopeResult,
     F: FnOnce(E) -> Option<T>,
 {
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = response.body_mut().read_to_string().map_err(|err| {
+        RaindropHttpError::transport(truncate_excerpt(&scrub_secret_free(
+            &err.to_string(),
+            token,
+        )))
+    })?;
     // Parse-error text is upstream-influenced input territory: scrub before truncate so
     // neither the whole secret nor a truncation fragment can escape through it.
     let env: E = serde_json::from_str(&body).map_err(|err| RaindropHttpError::InvalidPayload {
@@ -383,7 +435,12 @@ fn validate_delete_response(
     if response.status().as_u16() == 204 {
         return Ok(());
     }
-    let body = response.body_mut().read_to_string().unwrap_or_default();
+    let body = response.body_mut().read_to_string().map_err(|err| {
+        RaindropHttpError::transport(truncate_excerpt(&scrub_secret_free(
+            &err.to_string(),
+            token,
+        )))
+    })?;
     if body.trim().is_empty() {
         return Ok(());
     }

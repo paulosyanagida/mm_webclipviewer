@@ -221,6 +221,39 @@ export interface RaindropSyncStatus {
   readonly history: readonly RaindropSyncHistoryEntry[];
 }
 
+/**
+ * One sync-cycle execution report (Phase 5B, REQ-SYNC-04). `status` is the tri-state
+ * cycle outcome; the nested snapshot is the post-cycle status exactly as
+ * `getRaindropSyncStatus` would return it. No field can carry token material.
+ */
+export interface RaindropSyncRunResult {
+  readonly status: 'ok' | 'partial' | 'error';
+  readonly pulledCollections: number;
+  readonly pulledItems: number;
+  readonly pushedEntries: number;
+  readonly newConflicts: number;
+  readonly reconciled: boolean;
+  readonly summary: string;
+  readonly statusSnapshot: RaindropSyncStatus;
+}
+
+/**
+ * One unresolved sync conflict row (Phase 5B). The value fields are display-grade
+ * witnesses — resolution always re-fetches fresh upstream truth, never these strings.
+ */
+export interface RaindropSyncConflict {
+  readonly id: string;
+  readonly itemId: string | null;
+  readonly raindropId: number | null;
+  readonly kind: 'field_conflict' | 'remote_deleted' | 'note_truncated' | string;
+  readonly fieldName: string | null;
+  readonly localValue: string | null;
+  readonly remoteValue: string | null;
+  readonly localUpdatedAt: string | null;
+  readonly remoteUpdatedAt: string | null;
+  readonly createdAt: string;
+}
+
 export interface SetRaindropTokenOutcome {
   readonly configured: boolean;
   readonly connection: RaindropConnectionTestResult | null;

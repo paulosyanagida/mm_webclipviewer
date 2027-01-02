@@ -5,6 +5,11 @@
 //! hermetic — tests run against loopback mock servers with injected clocks.
 
 pub mod client;
+pub mod merge;
 pub mod rate_limit;
+pub mod resolution;
+pub mod sync_engine;
+#[doc(hidden)]
+pub mod testing;
 pub mod token;
 pub mod types;

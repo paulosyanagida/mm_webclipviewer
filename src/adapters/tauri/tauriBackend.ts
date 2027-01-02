@@ -17,6 +17,8 @@ import type {
   NavCounts,
   PatchApplyReport,
   RaindropConnectionTestResult,
+  RaindropSyncConflict,
+  RaindropSyncRunResult,
   RaindropSyncStatus,
   RuntimeCapabilities,
   SetRaindropTokenOutcome,
@@ -279,6 +281,18 @@ export class TauriBackend implements BackendPort {
 
   testRaindropConnection(): Promise<RaindropConnectionTestResult> {
     return this.callIpc(() => this.ipc.testRaindropConnection());
+  }
+
+  runRaindropSync(fullReconcile?: boolean): Promise<RaindropSyncRunResult> {
+    return this.callIpc(() => this.ipc.runRaindropSync(fullReconcile));
+  }
+
+  listSyncConflicts(): Promise<readonly RaindropSyncConflict[]> {
+    return this.callIpc(() => this.ipc.listSyncConflicts());
+  }
+
+  resolveSyncConflict(conflictId: string, resolution: string): Promise<RaindropSyncStatus> {
+    return this.callIpc(() => this.ipc.resolveSyncConflict(conflictId, resolution));
   }
 
   private async callIpc<T>(ipcFn: () => Promise<T>): Promise<T> {

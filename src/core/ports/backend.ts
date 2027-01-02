@@ -18,6 +18,8 @@ import type {
   NavCounts,
   PatchApplyReport,
   RaindropConnectionTestResult,
+  RaindropSyncConflict,
+  RaindropSyncRunResult,
   RaindropSyncStatus,
   RuntimeCapabilities,
   SetRaindropTokenOutcome,
@@ -115,5 +117,17 @@ export interface BackendPort {
   getRaindropSyncStatus?(): Promise<RaindropSyncStatus>;
   setRaindropToken?(token: string, verify?: boolean): Promise<SetRaindropTokenOutcome>;
   clearRaindropToken?(): Promise<RaindropSyncStatus>;
+  /**
+   * Phase 5B sync execution & conflict resolution (REQ-SYNC-04). Optional for the
+   * same reason as the custody methods — Memory/FsWorkspace backends stay
+   * non-sync-capable. `runRaindropSync` executes exactly one cycle (single-flight
+   * enforced shell-side) and reports the tri-state outcome plus the post-cycle
+   * snapshot; `resolveSyncConflict` applies one resolution (`keep_local` /
+   * `accept_remote` / `keep_local_unlink` / `reupload_local` / `trash_local` /
+   * `retry_after_edit` / `dismiss` / `keep_local_only`) and returns the snapshot.
+   */
+  runRaindropSync?(fullReconcile?: boolean): Promise<RaindropSyncRunResult>;
+  listSyncConflicts?(): Promise<readonly RaindropSyncConflict[]>;
+  resolveSyncConflict?(conflictId: string, resolution: string): Promise<RaindropSyncStatus>;
   testRaindropConnection?(): Promise<RaindropConnectionTestResult>;
 }

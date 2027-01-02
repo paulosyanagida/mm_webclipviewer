@@ -132,6 +132,28 @@
 
 Phase 4 の自動検証可能スコープはすべて完了。**残る未検収は実機項目のみ**（macOS 実機 `.app` 描画・スクリーンリーダー実機・狭幅実タッチデバイス・30k 実機プロファイル — `docs/v1.0-acceptance-checklist.md` の手動 `[ ]` 項目に委譲・変更なし）。Phase 5 の Raindrop 本番スモーク／`inbox/` 連携は別スコープ。グレードは **B+** 維持。
 
+## 2026-01-02 Phase 5 Slice 5B（Raindrop.io 双方向同期エンジン本体）検証エビデンス
+
+ADR-01/02/03/04/08 準拠の双方向同期エンジン・競合解決 API・Desktop IPC・TS 境界。スキーマバージョン 3 不変（既存 DDL のみ使用）・UI/inbox 監視は 5C スコープ外・実 Raindrop/実 `~/Webclip` 非接続（全テストはループバック `127.0.0.1` **ステートフルモック**＋隔離一時ディレクトリ＋InMemoryTokenStore で完走）。Red → Green 実測でエンジン設計バグ 5 件を統合テスト駆動で修正。
+
+- **ステートフルモックサーバー（`raindrop/testing.rs`・726 行）**：上流契約の行動 double — コレクション階層・Trash `-99` セマンティクス（2 度目の DELETE で完全削除）・merge-by-id ハイライト更新（`_id`+空 text=トゥームストーン・未言及行存続）・`lastUpdate` 単調増加カーソル・ページング・メソッド選択的フォルト注入（429/503/401・Retry-After ヘッダー付与可）。core 統合テストと shell IPC テストが同一 double を共有
+- **3-way マージエンジン（`raindrop/sync_engine.rs`・約 2,000 行）**：`sync_base_json` 基準スナップショット（title/url/collection/tags/fav/note/trashed/highlights 正規化形）に対する base/local/remote マージ — 清浄採用・ローカル維持・収斂・隔離の 4 分岐。エコーループ構造防止（Pull 反映は outbox 非接触・起動投影経路は沈黙維持）。`run_full_cycle_locked` はフェーズ分離ドライバ — **HTTP 通信中は workspace ミューテックスを絶対に保持しない**（pull-fetch/push-io/reconcile-io はロック外、state フェーズのみロック）単一実装
+- **統合テスト駆動で修正したエンジン実バグ 5 件**（すべて RED 実測→GREEN）：
+  1. **マーカー purge がアイテム全体を完全削除**（`dominant_op` が sub-ordinate なマーカー削除を item ライフサイクルへ昇格 — データ損失級）：item-entity エントリのみでライフサイクル判定へ分離
+  2. **ハイライト二重化**：サーバー採番 `raindrop_highlight_id` の書戻し欠落で全ハイライトが毎サイクル再作成されることを実測（リモート 5 行化）— レスポンスとローカルマーカーを content-key ペアリングし `markers.raindrop_highlight_id` へ書戻し
+  3. **競合フィールドの上書き**：keep_local 解決後の push が全フィールドを送信し未解決競合のリモート側を破壊 — 未解決 `field_conflict` を持つフィールドを payload から除外する部分フィールド PUT（`update_raindrop_value`/`create_raindrop_value` の Value 経路新設）
+  4. **note 空文字上書き**：10,001 字 note が空文字送信でリモート note を消去し得た — キー省略へ変更（自動切り詰めは一切なし）
+  5. **Trash フィードからのゾンビ復活**：ローカル purge 済みアイテムが `-99` フィード経由で再作成され reconcile が phantom `remote_deleted` を製造 — 未知ブックマークの trash フィード取込を全面スキップ
+- **統合テスト 9/9 GREEN（`tests/raindrop_sync_engine.rs`）**：双方向フルサイクル（収斂後ゼロ mutation=エコーループなし）・3-way 競合生成と KeepLocal/AcceptRemote 両解決経路・12 色+引用内メモ完全往復とトゥームストーン削除・10,001 字 note ガード（ローカルバイト無傷+他フィールド正常+retry 拒否+keep_local_only）・Trash/Restore/Purge/Reconcile 全ライフサイクル（復元は元コレクション・purge は完全消滅・remote_deleted はローカル保護）・Reconcile 中断安全（503 途中断で誤登録ゼロ）・429 リトライ保持/回収・401 即中断+error 履歴+outbox 保持・再起動収斂（重複なし）・`file://`/`unsorted` 隔離・カナリアトークン全ファイル走査 0 ヒット
+- **競合解決 API（`raindrop/resolution.rs`）**：field_conflict は**最新リモート再取得**で解決（行の表示用 witness に依存しない — `GET /raindrop/{id}` クライアント追加）— KeepLocal=base 前進+outbox 再投入 / AcceptRemote=pull 採用と同一書込経路でローカル反映。remote_deleted=keep_local_unlink/reupload_local/trash_local（論理ゴミ箱・実ファイル保護）。note_truncated=retry_after_edit/dismiss（依然超過なら明示エラー・自動切り詰めなし）/keep_local_only
+- **Desktop IPC 3 コマンド（すべて `pub async fn`+`spawn_blocking`）**：`run_raindrop_sync`（single-flight — `AtomicBool` ガードで並行実行は `already_running` 拒否・ネストした statusSnapshot 付き tri-state 結果）・`list_sync_conflicts`（camelCase 10 フィールド）・`resolve_sync_conflict`（空識別子の境界拒否）。シェル IPC テスト（実 dispatch 往復・base URL 環境変数のプロセス全体直列化ロック追加）：サイクル完走・競合の IPC 表面化・解決往復・ガード拒否・全応答のトークン非含有・ワークスペース走査 0 ヒット — **shell 8/8 GREEN**
+- **TS 境界**：`RaindropSyncRunResult`/`RaindropSyncConflict` 型・`BackendPort` オプショナル 3 メソッド（Memory/FsWorkspace は引き続き `canSyncRaindrop: false`・メソッド非存在を表明）・`[IPC-CONTRACT]` バリデータ（tri-state enum・非負整数カウンタ・nullable 型厳密・camelCase キー）。**`assertNoCredentialFields` を再帰化**（5A はフラット — statusSnapshot 内履歴・競合行配列など任意深度の credential 形状キーで拒否、毒ペイロードテスト 3 経路）— Vitest 当該ファイル 21/21 GREEN
+- **クライアント小補強（Slice 5A 指示 §0）**：`decode_envelope`/`validate_delete_response` の body 読取失敗を `unwrap_or_default` で握り潰さず retryable transport エラー化（スクラブ+切詰適用）・`purge_raindrop` ヘルパー（ADR-03 完全削除の明示経路）・`get_raindrop` 単体取得追加
+- **既存フレーク 2 件の計量修正**（本スライス無関係・独立精査で特定。表明の緩和ではなく計測正確性の修正）：
+  1. `perf-30k-sla.spec.ts` の p95 比較に浮動小数点 epsilon（`16.8 + 1e-9`）— vsync 量子化された完全ラン（drops 0/300・p50=16.7）がタイムスタンプ減算の float ノイズ（`16.800000000000068`）で誤落下し得た。テスト内コメントが自ら規定する「量子化ノイズで誤落下しない」契約の実装バグ。epsilon は量子化 1 ステップ（0.1ms）の 10 万分の 1 で、16.9ms 以上の実回帰は引き続き確実に拒否
+  2. ローカル E2E 環境の汚染を特定・除去 — 中断された playwright 実行の孤児 `vite preview`（`reuseExistingServer` により後続実行が再利用）とゾンビ Chromium 19 プロセスが 3.2a 画像 blob テストのフレークを増幅。清浄環境では完全緑
+- 最終ゲート実測（すべて終了コード 0）：core **全テストバイナリ 307 passed / 0 failed**（lib・`raindrop_foundation` 29・`sync_outbox` 25・`raindrop_sync_engine` **9/9**・30k 系無退行）＋shell **8/8**・両マニフェスト fmt/clippy(`-D warnings`) 緑・`pnpm check:all` — Vitest **562/562**・両 build・Single-HTML 純度・arch・biome・tsc・E2E **165/165**・30k SLA **2/2**（p95 16.7/16.8ms・drops 0/300 両ターゲット）
+
 ## 2026-01-02 Phase 5 Slice 5A 最終修正ラウンド（独立精査 5 塊の実バグ修正）検証エビデンス
 
 Codex Review 未実施（利用上限）のため独立精査で特定した 5 塊をすべて **Red → Green 実測**で修正。外部通信ゼロ（ループバックモック＋一時ディレクトリ＋InMemoryTokenStore のみ）・既存表明の緩和なし（Block 3 は仕様で指示された責務分離の再設計のみ）。
