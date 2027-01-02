@@ -194,6 +194,7 @@ const HOSTILE_EXTRA = `<script>window.__EPUB_XSS_PWNED = true;</script>
 <iframe src="https://evil.example/frame.html"></iframe>
 <object data="https://evil.example/obj"></object>
 <img src="images/cover.png" alt="in-archive image"/>
+<svg xmlns="http://www.w3.org/2000/svg"><use href="https://evil.example/sprite.svg#x"/><feImage href="https://evil.example/fe.png"/><image href="https://evil.example/svgimg.png"/></svg>
 <p>Hostile chapter marker EPUBHOSTILE for sanitization assertions.</p>`;
 
 function buildOpf(chapters: number, opts: EpubFixtureOptions): string {

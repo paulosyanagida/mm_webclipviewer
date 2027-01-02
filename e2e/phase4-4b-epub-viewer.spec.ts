@@ -341,12 +341,23 @@ for (const target of TARGETS) {
         external: document.querySelectorAll(
           '.vw-epub-page img[src^="http"], .vw-epub-page img[src^="//"]',
         ).length,
+        // SVG payload containment: no use/feImage/image inside the chapter may carry
+        // any non-fragment, non-blob URL attribute — attributes must be fully removed.
+        svgDirty: Array.from(document.querySelectorAll('.vw-epub-page svg *')).filter((el) =>
+          ['href', 'xlink:href', 'src'].some((attr) => {
+            const v = el.getAttribute(attr);
+            return v !== null && !v.startsWith('#') && !v.startsWith('blob:');
+          }),
+        ).length,
+        svgExternalImages: document.querySelectorAll('.vw-epub-page svg image').length,
       }));
       expect(xssState.pwned).toBe(false);
       expect(xssState.scripts).toBe(0);
       expect(xssState.handlers).toBe(0);
       expect(xssState.iframes).toBe(0);
       expect(xssState.external).toBe(0);
+      expect(xssState.svgDirty).toBe(0);
+      expect(xssState.svgExternalImages).toBe(0);
 
       // The in-archive image resolves to a blob URL — and renders.
       const blobImages = await page.evaluate(() =>

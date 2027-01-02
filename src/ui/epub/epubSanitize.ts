@@ -3,9 +3,11 @@
  *
  * Two passes: DOMPurify removes active content (scripts, event handlers, javascript:
  * URLs, dangerous elements), then a deterministic DOM pass enforces the zero-network
- * contract — every remaining URL is either dropped or resolved inside the archive
- * through the caller's resolver. Only PNG/JPEG/WebP/GIF images resolve; everything
- * else (media, documents, external anything) is removed.
+ * contract — every element's URL-bearing attributes are whitelisted per kind:
+ * only PNG/JPEG/WebP/GIF images (HTML img and SVG image alike) resolve to object
+ * URLs inside the archive, SVG use keeps same-document fragments only, anchors
+ * keep relative/fragment hrefs, and all external/data:/file:/javascript: values
+ * are removed everywhere else.
  */
 import DOMPurify from 'dompurify';
 import { resolveArchivePath } from '../../core/epub/epubPath';
@@ -72,9 +74,12 @@ export function sanitizeChapterHtml(
   // DOMPurify's default URI policy already drops dangerous schemes (javascript:,
   // data:text/html, vbscript:) while keeping relative references; pass 2 then
   // enforces the zero-external-network contract deterministically.
+  // `use` is not in DOMPurify's default allowlist — pass it through so the
+  // deterministic pass 2 (not blind deletion) can enforce the fragment-only rule.
   const pass1 = DOMPurify.sanitize(bodyHtml, {
     FORBID_TAGS: FORBIDDEN_TAGS,
     FORBID_ATTR: ['srcset', 'style', 'formaction', 'xlink:href'],
+    ADD_TAGS: ['use'],
   });
 
   let doc: Document;
@@ -85,37 +90,107 @@ export function sanitizeChapterHtml(
   }
 
   // --- Pass 2: deterministic URL enforcement ---------------------------------
-  // Images: in-archive + allowed extension + resolver success, or removal.
-  for (const img of Array.from(doc.querySelectorAll('img, image'))) {
-    const rawSrc = img.getAttribute('src') ?? img.getAttribute('href') ?? '';
-    if (!rawSrc || isExternalUrl(rawSrc)) {
-      img.remove();
-      continue;
+  // Every element is scanned; URL-bearing attributes are strictly whitelisted by
+  // element kind. Only the blob: URLs minted by the resolver survive — everything
+  // external, protocol-relative, data:, file: or javascript: is removed.
+  const URL_ATTRIBUTES = [
+    'href',
+    'xlink:href',
+    'src',
+    'poster',
+    'background',
+    'data',
+    'action',
+    'formaction',
+    'cite',
+    'longdesc',
+    'ping',
+    'srcset',
+  ];
+  const hasExternalScheme = (value: string): boolean =>
+    isExternalUrl(value) || value.trim().toLowerCase().startsWith('javascript:');
+  const stripUrlAttributesExcept = (el: Element, keep: readonly string[]) => {
+    for (const attr of URL_ATTRIBUTES) {
+      if (keep.includes(attr)) continue;
+      el.removeAttribute(attr);
     }
-    const { path } = splitFragmentless(rawSrc);
-    const archivePath = decodeSafely(resolveArchivePath(chapterBaseDir, path));
-    if (!IMAGE_EXTENSIONS.has(imageExtension(archivePath))) {
-      img.remove();
-      continue;
-    }
-    const resolved = resolveImage(archivePath);
-    if (!resolved) {
-      img.remove();
-      continue;
-    }
-    img.setAttribute('src', resolved);
-    img.removeAttribute('srcset');
-    img.removeAttribute('href');
-  }
+  };
 
-  // Anchors: strip every external/unsafe href — links become inert text rather than
-  // navigation vectors. In-archive and fragment navigation stays for chapter jumps.
-  for (const anchor of Array.from(doc.querySelectorAll('a'))) {
-    const href = anchor.getAttribute('href');
-    if (!href) continue;
-    if (isExternalUrl(href) || href.trim().toLowerCase().startsWith('javascript:')) {
-      anchor.removeAttribute('href');
+  for (const el of Array.from(doc.querySelectorAll('*'))) {
+    const tag = el.localName;
+
+    if (tag === 'img') {
+      // HTML images: in-archive + allowed extension + resolver success, or removal.
+      const rawSrc = el.getAttribute('src') ?? '';
+      let resolved: string | null = null;
+      if (rawSrc && !hasExternalScheme(rawSrc)) {
+        const { path } = splitFragmentless(rawSrc);
+        const archivePath = decodeSafely(resolveArchivePath(chapterBaseDir, path));
+        if (IMAGE_EXTENSIONS.has(imageExtension(archivePath))) {
+          resolved = resolveImage(archivePath);
+        }
+      }
+      if (!resolved) {
+        el.remove();
+        continue;
+      }
+      stripUrlAttributesExcept(el, []);
+      el.setAttribute('src', resolved);
+      continue;
     }
+
+    if (tag === 'image') {
+      // SVG images reference paint via href (SVG2) — never src. Same in-archive rule.
+      const rawHref = el.getAttribute('href') ?? el.getAttribute('xlink:href') ?? '';
+      let resolved: string | null = null;
+      if (rawHref && !hasExternalScheme(rawHref)) {
+        const { path } = splitFragmentless(rawHref);
+        const archivePath = decodeSafely(resolveArchivePath(chapterBaseDir, path));
+        if (IMAGE_EXTENSIONS.has(imageExtension(archivePath))) {
+          resolved = resolveImage(archivePath);
+        }
+      }
+      if (!resolved) {
+        el.remove();
+        continue;
+      }
+      stripUrlAttributesExcept(el, []);
+      el.setAttribute('href', resolved);
+      continue;
+    }
+
+    if (tag === 'use') {
+      // SVG use: same-document fragment references only — anything else is a
+      // network vector (or a smuggled external sprite) and the attribute is dropped.
+      for (const attr of ['href', 'xlink:href']) {
+        const value = el.getAttribute(attr);
+        if (value !== null && !value.trim().startsWith('#')) {
+          el.removeAttribute(attr);
+        }
+      }
+      stripUrlAttributesExcept(el, ['href']);
+      continue;
+    }
+
+    if (tag === 'a') {
+      // Anchors: relative in-archive paths and fragments survive for chapter jumps;
+      // external schemes are stripped so links become inert text. `ping` is a
+      // network beacon by design — stripped unconditionally whatever its value.
+      const href = el.getAttribute('href');
+      if (href !== null && hasExternalScheme(href)) {
+        el.removeAttribute('href');
+      }
+      el.removeAttribute('ping');
+      stripUrlAttributesExcept(el, ['href']);
+      continue;
+    }
+
+    // Every other element — HTML or SVG (feImage, animate, …): all URL-bearing
+    // attributes are stripped wholesale. None of them is load-bearing in a local
+    // reading surface (media/embed elements are already forbidden in pass 1), so
+    // blanket removal is the strictest correct policy — no external fetch can
+    // survive on any element.
+    stripUrlAttributesExcept(el, []);
   }
 
   // No element may retain a srcset/style attribute — belt-and-braces after pass 1.

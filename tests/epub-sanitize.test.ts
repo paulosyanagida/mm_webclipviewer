@@ -123,3 +123,46 @@ describe('sanitizeChapterHtml — network zero-fetch (REQ-DUAL-02)', () => {
     expect(out).not.toContain('../');
   });
 });
+
+describe('SVG + all-element external resource blocking (P2 5117659058)', () => {
+  it('strips external hrefs from svg <use> but keeps same-document fragments', () => {
+    const out = sanitize(
+      `<svg><use href="https://evil.example/sprite.svg#x"/><use href="#local-icon"/><use xlink:href="//evil.example/p.svg#y"/></svg>`,
+    );
+    expect(out).not.toContain('evil.example');
+    // the fragment-only use survives sanitization with its href intact
+    expect(out).toContain('href="#local-icon"');
+  });
+
+  it('strips external href from svg <feImage>', () => {
+    const out = sanitize(`<svg><filter><feImage href="https://evil.example/fe.png"/></filter></svg>`);
+    expect(out).not.toContain('evil.example');
+  });
+
+  it('resolves in-archive svg <image> through href (never src), drops unresolvable ones', () => {
+    const out = sanitize(`<svg><image href="images/cover.png"/></svg>`, fakeResolve);
+    expect(out).toContain('blob:fake/OEBPS/images/cover.png');
+    expect(out).toContain('href="blob:fake/OEBPS/images/cover.png"');
+    expect(out).not.toContain('src=');
+    const gone = sanitize(`<svg><image href="images/missing.png"/></svg><p>stay</p>`, noImages);
+    expect(gone).not.toContain('<image');
+    expect(gone).toContain('stay');
+    const ext = sanitize(`<svg><image href="https://evil.example/x.png"/></svg><p>stay</p>`, fakeResolve);
+    expect(ext).not.toContain('evil.example');
+    expect(ext).not.toContain('<image');
+  });
+
+  it('strips URL-bearing attributes carrying external URLs on any element', () => {
+    const out = sanitize(
+      `<blockquote cite="https://evil.example/q">quote</blockquote>` +
+        `<a href="ch2.xhtml" ping="https://evil.example/t">link</a>` +
+        `<table background="https://evil.example/bg.png"><tr><td>cell</td></tr></table>` +
+        `<q cite="ch2.xhtml">in-archive cite stays inert but is metadata-only</q>`,
+    );
+    expect(out).not.toContain('evil.example');
+    expect(out).not.toContain('ping=');
+    expect(out).not.toContain('background=');
+    // relative fragment/chapter navigation on anchors survives
+    expect(out).toContain('href="ch2.xhtml"');
+  });
+});
