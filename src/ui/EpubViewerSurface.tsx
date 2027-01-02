@@ -9,10 +9,11 @@
  * (never a stuck loader, never a crash).
  *
  * Marker model: text selection → 12-color toolbar → deterministic `epubcfi(...)`
- * anchor → inline `--marker-<color>` highlight. Highlights wrap single text nodes
- * only — the CFI scheme deliberately addresses one text node — so `surroundContents`
- * never fails, and the DOM is normalized back to pristine before any new CFI
- * measurement so positions never drift across highlight mutations.
+ * anchor → inline `--marker-<color>` highlight. Multi-text-node selections ride the
+ * backward-compatible range form, overlapping ranges are split into atomic segments
+ * (structurally no IndexSizeError, nothing dropped), and every measurement passes
+ * through transparent highlight wrappers without mutating the live DOM — a cancelled
+ * selection never destroys existing highlights.
  */
 import {
   type MouseEvent as ReactMouseEvent,
@@ -24,10 +25,14 @@ import {
   useState,
 } from 'react';
 import { isEpubCfiAnchor, parseEpubCfi } from '../core/epub/epubCfi';
-import { prepareChapterHtml } from './epub/epubContent';
-import { cfiFromTextPosition, resolveEpubCfiTextPosition } from './epub/epubCfiDom';
-import { loadEpubDocument } from './epub/epubDocumentCache';
 import { type ClipItem, MARKER_COLORS, type Marker, type MarkerColor } from '../core/types/clip';
+import {
+  applyEpubHighlights,
+  cfiFromLiveEndpoints,
+  endpointToTextPosition,
+} from './epub/epubCfiDom';
+import { prepareChapterHtml } from './epub/epubContent';
+import { loadEpubDocument } from './epub/epubDocumentCache';
 import { COLOR_LABELS } from './LeftNav';
 
 export interface EpubJumpTarget {
@@ -239,63 +244,24 @@ export function EpubViewerSurface({
   useLayoutEffect(() => {
     const article = articleRef.current;
     if (!article || chapterHtml === null || loadState !== 'ready') return;
+    // Always restart from the pristine structure. React skips the innerHTML write
+    // when chapterHtml is unchanged, so without this unwrap a marker color-change
+    // or deletion would leave stale spans behind forever.
+    unwrapHighlights(article);
     const chapterIndex = currentChapter - 1;
-
-    interface WrapTarget {
-      readonly marker: Marker;
-      readonly textNode: Text;
-      readonly start: number;
-      readonly end: number;
-    }
-    const targets: WrapTarget[] = [];
-    const failedIds: string[] = [];
-    for (const marker of markers) {
-      const parsed = parseEpubCfi(marker.anchor);
-      if (!parsed || parsed.chapterIndex !== chapterIndex) continue;
-      const resolved = resolveEpubCfiTextPosition(article, marker.anchor);
-      if (!resolved) {
-        failedIds.push(marker.id);
-        continue;
-      }
-      targets.push({
-        marker,
-        textNode: resolved.textNode,
-        start: resolved.startOffset,
-        end: resolved.endOffset,
-      });
-    }
+    const failedIds = applyEpubHighlights(article, markers, chapterIndex);
     setUnresolvableIds((prev) => {
       if (prev.length === failedIds.length && prev.every((id, i) => id === failedIds[i]))
         return prev;
       return failedIds;
     });
 
-    // Same-node wraps run start-descending: an earlier wrap splits the node after the
-    // later ranges, so every offset stays valid against the original node object.
-    const byNode = new Map<Text, WrapTarget[]>();
-    for (const t of targets) {
-      const list = byNode.get(t.textNode) ?? [];
-      list.push(t);
-      byNode.set(t.textNode, list);
-    }
-    for (const list of byNode.values()) {
-      list.sort((a, b) => b.start - a.start);
-      for (const t of list) {
-        try {
-          const range = document.createRange();
-          range.setStart(t.textNode, t.start);
-          range.setEnd(t.textNode, t.end);
-          const span = document.createElement('span');
-          span.className = `vw-epub-hl c-${t.marker.color}`;
-          span.dataset.markerId = t.marker.id;
-          range.surroundContents(span);
-        } catch {
-          // A degraded edition can invalidate individual ranges — skip, never crash.
-        }
-      }
-    }
-
     performPendingScroll();
+    return () => {
+      // Defensive symmetry: any mutation this pass applied is reverted before the
+      // next pass (or unmount), so measurement never observes a half-stale tree.
+      unwrapHighlights(article);
+    };
   }, [chapterHtml, markers, currentChapter, loadState, performPendingScroll]);
 
   // ---- Selection → CFI toolbar ---------------------------------------------------
@@ -317,20 +283,21 @@ export function EpubViewerSurface({
       setPendingCreation(null);
       return;
     }
-    if (range.startContainer.nodeType !== Node.TEXT_NODE) {
-      // Element-level selection starts (rare for in-text drags) are not addressable
-      // by the single-text-node CFI subset — ignore rather than mis-anchor.
-      return;
-    }
-
-    // Measure against the PRISTINE structure — highlight mutations must never leak
-    // into fresh CFI positions.
-    unwrapHighlights(article);
-    const textNode = range.startContainer as Text;
-    const start = range.startOffset;
-    const end = range.endContainer === textNode ? range.endOffset : textNode.data.length;
-    if (end <= start) return;
-    const cfi = cfiFromTextPosition(article, textNode, start, end, currentChapter - 1);
+    // Non-destructive measurement: highlight spans are transparent wrappers, and
+    // logicalize/endpoint normalization never mutate the live DOM — cancelling
+    // this selection (Escape) must not destroy existing highlights or the Range.
+    const startEp = endpointToTextPosition(range.startContainer, range.startOffset, true);
+    const endEp = endpointToTextPosition(range.endContainer, range.endOffset, false);
+    if (!startEp || !endEp) return;
+    if (startEp.node === endEp.node && endEp.offset <= startEp.offset) return;
+    const cfi = cfiFromLiveEndpoints(
+      article,
+      startEp.node,
+      startEp.offset,
+      endEp.node,
+      endEp.offset,
+      currentChapter - 1,
+    );
     if (!cfi) return;
 
     if (reassignMarkerId) {
