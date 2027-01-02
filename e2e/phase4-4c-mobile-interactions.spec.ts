@@ -129,10 +129,9 @@ for (const target of TARGETS) {
       await expect(sheet).toHaveClass(/is-half/);
       const vh = NARROW.height;
       await expect
-        .poll(
-          async () => Math.abs(((await sheet.boundingBox())?.height ?? 0) - vh * 0.52),
-          { message: `half height settles to ≈ 52dvh (${vh * 0.52}px)` },
-        )
+        .poll(async () => Math.abs(((await sheet.boundingBox())?.height ?? 0) - vh * 0.52), {
+          message: `half height settles to ≈ 52dvh (${vh * 0.52}px)`,
+        })
         .toBeLessThanOrEqual(6);
       await expect(page.locator('.vw-sheet-scrim')).toHaveCount(0);
       // The article behind remains visible — the sheet does not cover the topbar.
@@ -143,10 +142,9 @@ for (const target of TARGETS) {
       await expect(sheet).toHaveClass(/is-full/);
       // Height animates over 200ms — poll the settled value.
       await expect
-        .poll(
-          async () => Math.abs(((await sheet.boundingBox())?.height ?? 0) - vh * 0.88),
-          { message: `full height settles to ≈ 88dvh (${vh * 0.88}px)` },
-        )
+        .poll(async () => Math.abs(((await sheet.boundingBox())?.height ?? 0) - vh * 0.88), {
+          message: `full height settles to ≈ 88dvh (${vh * 0.88}px)`,
+        })
         .toBeLessThanOrEqual(6);
       await expect(page.locator('.vw-sheet-scrim')).toBeVisible();
       await expect(sheet).toHaveAttribute('role', 'dialog');
@@ -345,7 +343,9 @@ for (const target of TARGETS) {
       await page.getByRole('option').first().click();
       await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
       // SQLite seed article — single-page html rendered as direct-DOM markdown.
-      await expect(page.locator('.vw-doc-md-pane')).toContainText('日本語は語の区切りが空白で表れないため');
+      await expect(page.locator('.vw-doc-md-pane')).toContainText(
+        '日本語は語の区切りが空白で表れないため',
+      );
 
       // Right swipe = prev direction at the list head → edge-end card, no navigation.
       const cdp3 = await page.context().newCDPSession(page);

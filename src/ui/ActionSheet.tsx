@@ -8,7 +8,7 @@
  * - focus trap with wrap-around Tab, Escape close that respects IME composition
  *   and propagation isolation, and focus restoration to the trigger element.
  */
-import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useRef } from 'react';
+import { type KeyboardEvent, type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react';
 import { handleFocusTrapKey, isComposingEscape } from './focusTrap';
 
 export interface ActionSheetItem {
@@ -44,25 +44,21 @@ export function ActionSheet({
   const sheetRef = useRef<HTMLDivElement>(null);
   // Backdrop-close arming — see the backdrop handlers below.
   const backdropArmedRef = useRef(false);
-  // Captured once per open — the element to receive focus back on close.
-  const restoreRef = useRef<HTMLElement | null>(null);
-  const wasOpenRef = useRef(false);
 
-  useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      restoreRef.current =
-        triggerRef?.current ?? (document.activeElement as HTMLElement | null) ?? null;
-      // Initial focus lands on the first action row (cancel when empty).
-      requestAnimationFrame(() => {
-        sheetRef.current?.querySelector<HTMLElement>('.vw-action-item, .vw-action-cancel')?.focus();
-      });
-    }
-    if (!open && wasOpenRef.current) {
-      const target = restoreRef.current;
-      restoreRef.current = null;
+  // Trigger capture + synchronous initial focus + cleanup-based restoration in one
+  // layout effect (not rAF): backgrounded or heavily parallel pages can defer
+  // animation frames indefinitely, stranding keyboard users outside the modal.
+  // The capture must happen before focus moves, or the restore target becomes the
+  // sheet's own first row. Restoration lives in the effect CLEANUP so it fires on
+  // every close path — including hosts that unmount the sheet instead of flipping
+  // `open` (effect bodies never re-run on unmount).
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    const target = triggerRef?.current ?? (document.activeElement as HTMLElement | null) ?? null;
+    sheetRef.current?.querySelector<HTMLElement>('.vw-action-item, .vw-action-cancel')?.focus();
+    return () => {
       if (target && document.contains(target)) target.focus();
-    }
-    wasOpenRef.current = open;
+    };
   }, [open, triggerRef]);
 
   if (!open) return null;
