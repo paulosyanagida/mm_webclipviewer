@@ -271,7 +271,17 @@ describe('EPUB in-chapter link routing (P2 5117659062)', () => {
     URL.createObjectURL = vi.fn(() => 'blob:mock');
     URL.revokeObjectURL = vi.fn();
     Range.prototype.getBoundingClientRect = () =>
-      ({ top: 0, bottom: 10, left: 0, right: 10, width: 10, height: 10, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      ({
+        top: 0,
+        bottom: 10,
+        left: 0,
+        right: 10,
+        width: 10,
+        height: 10,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) as DOMRect;
   });
 
   it('fragment-only href jumps inside the current chapter without host navigation', async () => {

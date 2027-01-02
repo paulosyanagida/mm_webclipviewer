@@ -38,7 +38,8 @@ export interface EpubCfiLocation {
 }
 
 const CFI_PATTERN = /^epubcfi\(\/6\/(\d+)!\/((?:\d+\/)*\d+):(\d+)-(\d+)\)$/;
-const CFI_RANGE_PATTERN = /^epubcfi\(\/6\/(\d+)!,\/((?:\d+\/)*\d+):(\d+),\/((?:\d+\/)*\d+):(\d+)\)$/;
+const CFI_RANGE_PATTERN =
+  /^epubcfi\(\/6\/(\d+)!,\/((?:\d+\/)*\d+):(\d+),\/((?:\d+\/)*\d+):(\d+)\)$/;
 
 function pathStepsValid(path: readonly number[]): boolean {
   if (path.length === 0) return false;

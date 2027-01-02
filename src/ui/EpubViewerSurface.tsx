@@ -25,11 +25,7 @@ import {
   useState,
 } from 'react';
 import { isEpubCfiAnchor, parseEpubCfi } from '../core/epub/epubCfi';
-import {
-  decodePathComponent,
-  resolveArchivePath,
-  splitFragment,
-} from '../core/epub/epubPath';
+import { decodePathComponent, resolveArchivePath, splitFragment } from '../core/epub/epubPath';
 import { type ClipItem, MARKER_COLORS, type Marker, type MarkerColor } from '../core/types/clip';
 import {
   applyEpubHighlights,
@@ -453,7 +449,9 @@ export function EpubViewerSurface({
 
             // In-chapter links route inside the viewer — never to the host page
             // (in the Single-HTML runtime a real navigation would abandon the app).
-            const anchor = (e.target as Element | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+            const anchor = (e.target as Element | null)?.closest?.(
+              'a[href]',
+            ) as HTMLAnchorElement | null;
             if (!anchor) return;
             e.preventDefault();
             const href = anchor.getAttribute('href') ?? '';

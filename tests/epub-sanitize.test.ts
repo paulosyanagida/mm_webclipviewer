@@ -135,7 +135,9 @@ describe('SVG + all-element external resource blocking (P2 5117659058)', () => {
   });
 
   it('strips external href from svg <feImage>', () => {
-    const out = sanitize(`<svg><filter><feImage href="https://evil.example/fe.png"/></filter></svg>`);
+    const out = sanitize(
+      `<svg><filter><feImage href="https://evil.example/fe.png"/></filter></svg>`,
+    );
     expect(out).not.toContain('evil.example');
   });
 
@@ -147,7 +149,10 @@ describe('SVG + all-element external resource blocking (P2 5117659058)', () => {
     const gone = sanitize(`<svg><image href="images/missing.png"/></svg><p>stay</p>`, noImages);
     expect(gone).not.toContain('<image');
     expect(gone).toContain('stay');
-    const ext = sanitize(`<svg><image href="https://evil.example/x.png"/></svg><p>stay</p>`, fakeResolve);
+    const ext = sanitize(
+      `<svg><image href="https://evil.example/x.png"/></svg><p>stay</p>`,
+      fakeResolve,
+    );
     expect(ext).not.toContain('evil.example');
     expect(ext).not.toContain('<image');
   });

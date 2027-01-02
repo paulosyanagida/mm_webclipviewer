@@ -7,9 +7,9 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearEpubDocumentCacheForTests } from '../src/ui/epub/epubDocumentCache';
 import type { ClipItem } from '../src/core/types/clip';
 import { EpubViewerSurface } from '../src/ui/EpubViewerSurface';
+import { clearEpubDocumentCacheForTests } from '../src/ui/epub/epubDocumentCache';
 import { generateCorruptEpub, generateEpubFixture } from './helpers/epubFixture';
 
 function makeItem(body = '抽出済みテキスト本文 — フォールバック表示されるべき内容'): ClipItem {
@@ -45,7 +45,7 @@ function renderSurface(item: ClipItem, binary: () => Promise<Uint8Array | null>)
       onCreateCfiMarker={() => {}}
       onFocusMarker={() => {}}
       onReassignAnchor={() => {}}
-        onJumpToChapter={() => {}}
+      onJumpToChapter={() => {}}
     />,
   );
 }

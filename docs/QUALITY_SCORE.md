@@ -75,3 +75,13 @@
 - Rust：`read_clip_binary` 回帰テストに EPUB バイト往復一致を追加（`begin_ingest_asset`+raw chunk 経路、`ClipFormat::Epub`→`original.epub`）。両マニフェストで `cargo fmt --check`・`cargo clippy --all-targets -- -D warnings`・`cargo test` 終了コード 0（core は変更なしで既存 221/221・tauri shell 5/5）
 - 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **436/436**・E2E **145/145**（EPUB スペック 10/10 両ランタイム含む）・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**。Single-HTML バンドル実測 **2978.6 KiB**・外部資産 0（5 MiB 予算内、`verify-singlehtml.mjs` 無変更）
 - 未検収のまま維持：macOS 実機 `.app` での EPUB 描画・スクリーンリーダー実機読み上げ・狭幅実タッチ。グレードは **B+** 維持
+
+## 2026-01-02 Phase 4 Slice 4B 修正ラウンド（Codex Review 8 スレッド＋独立監査 3 件）
+
+- **core/epub 純粋化**（P1）：DOM 依存 5 モジュールを `src/ui/epub/` へ分離し core は `zipReader`・CFI 文字列コーデック・純粋パス helper の 3 件のみ — 機械的純粋性スキャンテスト（DOM グローバル 8 形状の catch 実証済み）で regression 防止
+- **ハイライトライフサイクル**（独立 #1＋P2×2）：useLayoutEffect 冒頭＋クリーンアップの unwrap 徹底で色変更・削除が即時反映（React innerHTML スキップ起因の残留を解消）。`inspectSelection` は透過ラッパー論理化によりライブ DOM 完全不変 — 選択キャンセルで既存ハイライトが消えないことを実証。重複範囲は境界分割ラップで IndexSizeError 構造的不可能化（[0..10]+[5..15] が 3 セグメント 15 文字完全描画）。CFI は標準範囲形式を後方互換拡張し `<em>` 跨ぎ選択で引用＝ハイライト完全一致を実証
+- **ZIP リアルタイム上限**（P2）：chunk 逐次読取で宣言サイズ 1 バイト超過即 cancel — 無限ストリームテストが旧実装でハングする RED 実測つき
+- **SVG/全要素遮断**（P2）：URL 属性 12 種を要素別ホワイトリスト化 — `<use>` は `#fragment` のみ・`<image>` は href 経由 in-archive のみ・`ping` 無条件除去・他要素は包括除去。evil.example ペイロード両ランタイム 0 リクエスト実証
+- **章内リンクルーティング**（P2）：`preventDefault` 徹底＋相対解決でビューアー内遷移 — ホスト URL byte-identical を E2E 4b-6 で実証
+- **アンマウント世代無効化**（P2）・**コンテンツ指紋キャッシュ**（P2・FNV-1a）・**Light モード非空虚化**（独立 #2・実テーマトグル＋dataset.theme 表明）・**未定義トークン修正＋chevron title**（独立 #3）
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **471/471**・E2E **147/147**・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy/test 全緑。Single-HTML **2983.7 KiB**・外部資産 0（5 MiB 予算内）

@@ -4,12 +4,9 @@
  * Red phase: src/core/epub/epubContent.ts does not exist yet.
  */
 import { describe, expect, it } from 'vitest';
-import { prepareChapterHtml } from '../src/ui/epub/epubContent';
-import {
-  clearEpubDocumentCacheForTests,
-  loadEpubDocument,
-} from '../src/ui/epub/epubDocumentCache';
 import { openZipArchive } from '../src/core/epub/zipReader';
+import { prepareChapterHtml } from '../src/ui/epub/epubContent';
+import { clearEpubDocumentCacheForTests, loadEpubDocument } from '../src/ui/epub/epubDocumentCache';
 import { generateEpubFixture } from './helpers/epubFixture';
 
 async function fixtureArchive() {
