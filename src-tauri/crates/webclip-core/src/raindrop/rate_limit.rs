@@ -265,6 +265,40 @@ pub fn parse_retry_after(value: &str, now_unix_secs: u64) -> Option<u64> {
     parse_http_date_unix(trimmed).map(|then| then.saturating_sub(now_unix_secs))
 }
 
+/// `X-RateLimit-Reset` per the Raindrop docs is a UTC **epoch-seconds timestamp** (not a
+/// delta like `Retry-After`). The retry delay is the remaining span from now; a reset
+/// already in the past clamps to zero (retry immediately). HTTP-date form is tolerated
+/// defensively even though the upstream contract uses epoch seconds.
+pub fn parse_ratelimit_reset(value: &str, now_unix_secs: u64) -> Option<u64> {
+    let trimmed = value.trim();
+    if let Ok(epoch) = trimmed.parse::<u64>() {
+        return Some(epoch.saturating_sub(now_unix_secs));
+    }
+    parse_http_date_unix(trimmed).map(|then| then.saturating_sub(now_unix_secs))
+}
+
+/// Leap-year-aware month length — shared civil-date validation for both the HTTP-date
+/// parser and the sync-store ISO arithmetic (rejecting impossible dates like Feb 30
+/// instead of silently normalizing them into wrong epochs).
+pub(crate) fn days_in_month(year: u64, month: u64) -> Option<u64> {
+    if !(1..=12).contains(&month) {
+        return None;
+    }
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => unreachable!(),
+    };
+    Some(days)
+}
+
 /// Minimal IMF-fixdate parser (`Sun, 06 Nov 1994 08:49:37 GMT`) — sufficient for
 /// `Retry-After` HTTP-dates without pulling in a date crate.
 fn parse_http_date_unix(value: &str) -> Option<u64> {
@@ -305,7 +339,20 @@ fn parse_http_date_unix(value: &str) -> Option<u64> {
     let hour: u64 = hms[0].parse().ok()?;
     let minute: u64 = hms[1].parse().ok()?;
     let second: u64 = hms[2].parse().ok()?;
+    // Strict validation — pre-epoch years both underflow the u64 subtraction below and
+    // are meaningless for retry scheduling; impossible civil dates must never normalize
+    // into wrong epochs silently.
+    if year < 1970
+        || day == 0
+        || day > days_in_month(year, month)?
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
     // Days-from-civil (Howard Hinnant's algorithm) — no external date crate needed.
+    // With year >= 1970 the u64 subtraction cannot underflow; conversions stay checked.
     let y = if month <= 2 { year - 1 } else { year } as i64;
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400;
@@ -313,5 +360,9 @@ fn parse_http_date_unix(value: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + i64::try_from(day).ok()? - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second)
+    let days = u64::try_from(days).ok()?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }

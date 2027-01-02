@@ -2289,10 +2289,23 @@ impl LibraryWorkspace {
                 continue;
             };
 
+            // REQ-SYNC-04: a patch is a user-authored mutation vector — every syncable
+            // field lands in the outbox inside the same transaction as the state write,
+            // exactly as if the user had clicked it in the UI. `unread` stays local-only.
             if let Some(fav) = change.fav
                 && fav != current.fav
             {
-                self.state.toggle_item_fav(&current.id)?;
+                self.state.with_transaction(|tx| {
+                    if crate::state::toggle_item_fav_tx(tx, &current.id)? {
+                        crate::sync_store::enqueue_item_outbox_tx(
+                            tx,
+                            &current.id,
+                            crate::sync_store::OutboxOp::Upsert,
+                            now_iso,
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(unread) = change.unread
                 && unread != current.unread
@@ -2303,21 +2316,79 @@ impl LibraryWorkspace {
                 self.move_items_to_collection(std::slice::from_ref(&current.id), col)?;
             }
             if let Some(ref tags_add) = change.tags_add {
-                for tag in tags_add {
-                    self.state
-                        .bulk_add_tag(std::slice::from_ref(&current.id), tag)?;
-                }
+                self.state.with_transaction(|tx| {
+                    let mut any = false;
+                    for tag in tags_add {
+                        let cleaned = tag.trim();
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        crate::state::bulk_add_tag_tx(
+                            tx,
+                            std::slice::from_ref(&current.id),
+                            cleaned,
+                        )?;
+                        any = true;
+                    }
+                    if any {
+                        crate::sync_store::enqueue_item_outbox_tx(
+                            tx,
+                            &current.id,
+                            crate::sync_store::OutboxOp::Upsert,
+                            now_iso,
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(ref tags_rem) = change.tags_remove {
-                for tag in tags_rem {
-                    self.state
-                        .bulk_remove_tag(std::slice::from_ref(&current.id), tag)?;
-                }
+                self.state.with_transaction(|tx| {
+                    let mut any = false;
+                    for tag in tags_rem {
+                        let cleaned = tag.trim();
+                        if cleaned.is_empty() {
+                            continue;
+                        }
+                        crate::state::bulk_remove_tag_tx(
+                            tx,
+                            std::slice::from_ref(&current.id),
+                            cleaned,
+                        )?;
+                        any = true;
+                    }
+                    if any {
+                        crate::sync_store::enqueue_item_outbox_tx(
+                            tx,
+                            &current.id,
+                            crate::sync_store::OutboxOp::Upsert,
+                            now_iso,
+                        )?;
+                    }
+                    Ok(())
+                })?;
             }
             if let Some(ref trash_opt) = change.trashed_at {
                 match trash_opt {
-                    Some(ts) => self.state.soft_delete_item(&current.id, ts, "patch")?,
-                    None => self.state.restore_item(&current.id)?,
+                    Some(ts) => self.state.with_transaction(|tx| {
+                        crate::state::soft_delete_item_tx(tx, &current.id, ts, "patch")?;
+                        crate::sync_store::enqueue_item_outbox_tx(
+                            tx,
+                            &current.id,
+                            crate::sync_store::OutboxOp::Trash,
+                            now_iso,
+                        )?;
+                        Ok(())
+                    })?,
+                    None => self.state.with_transaction(|tx| {
+                        crate::state::restore_item_tx(tx, &current.id)?;
+                        crate::sync_store::enqueue_item_outbox_tx(
+                            tx,
+                            &current.id,
+                            crate::sync_store::OutboxOp::Restore,
+                            now_iso,
+                        )?;
+                        Ok(())
+                    })?,
                 }
             }
 
@@ -4239,7 +4310,12 @@ impl LibraryWorkspace {
                     // projection/index failure can never resurrect pre-update bytes
                     // underneath the committed-new catalog meta (Slice 2A).
                     backup_guard.commit();
-                    self.state.project_catalog(std::slice::from_ref(&rec))?;
+                    // REQ-SYNC-04: a duplicate-update is user-authored content mutation —
+                    // the upsert signal rides the same transaction as the projection.
+                    self.state.project_catalog_with_item_outbox(
+                        std::slice::from_ref(&rec),
+                        std::slice::from_ref(&existing.id),
+                    )?;
                     if let Some(ref journal) = promotion_journal {
                         let projected_journal =
                             self.record_link_only_promotion_projected(journal, now_iso)?;
@@ -4247,10 +4323,30 @@ impl LibraryWorkspace {
                     }
 
                     if let Some(ref tags) = input.tags {
-                        for tag in tags {
-                            self.state
-                                .bulk_add_tag(std::slice::from_ref(&existing.id), tag)?;
-                        }
+                        self.state.with_transaction(|tx| {
+                            let mut any = false;
+                            for tag in tags {
+                                let cleaned = tag.trim();
+                                if cleaned.is_empty() {
+                                    continue;
+                                }
+                                crate::state::bulk_add_tag_tx(
+                                    tx,
+                                    std::slice::from_ref(&existing.id),
+                                    cleaned,
+                                )?;
+                                any = true;
+                            }
+                            if any {
+                                crate::sync_store::enqueue_item_outbox_tx(
+                                    tx,
+                                    &existing.id,
+                                    crate::sync_store::OutboxOp::Upsert,
+                                    now_iso,
+                                )?;
+                            }
+                            Ok(())
+                        })?;
                     }
                     self.sync_item_index(&existing.id)?;
                     if let Some(ref journal) = promotion_journal {
@@ -4409,7 +4505,10 @@ impl LibraryWorkspace {
         // Point of no return: a projection/index failure after this line must not
         // delete the freshly committed originals (Slice 2A).
         create_guard.commit();
-        self.state.project_catalog(&[rec])?;
+        // REQ-SYNC-04: interactive ingest is the primary creation vector — the upsert
+        // signal commits atomically with the projection itself.
+        self.state
+            .project_catalog_with_item_outbox(&[rec], std::slice::from_ref(&id))?;
 
         if let Some(ref col) = input.collection
             && !col.trim().is_empty()
@@ -4417,9 +4516,26 @@ impl LibraryWorkspace {
             self.move_items_to_collection(std::slice::from_ref(&id), col)?;
         }
         if let Some(ref tags) = input.tags {
-            for tag in tags {
-                self.state.bulk_add_tag(std::slice::from_ref(&id), tag)?;
-            }
+            self.state.with_transaction(|tx| {
+                let mut any = false;
+                for tag in tags {
+                    let cleaned = tag.trim();
+                    if cleaned.is_empty() {
+                        continue;
+                    }
+                    crate::state::bulk_add_tag_tx(tx, std::slice::from_ref(&id), cleaned)?;
+                    any = true;
+                }
+                if any {
+                    crate::sync_store::enqueue_item_outbox_tx(
+                        tx,
+                        &id,
+                        crate::sync_store::OutboxOp::Upsert,
+                        now_iso,
+                    )?;
+                }
+                Ok(())
+            })?;
         }
 
         self.sync_item_index(&id)?;
@@ -4780,6 +4896,23 @@ impl LibraryWorkspace {
             .map(|item| item.url)
             .unwrap_or_default();
         self.state.with_transaction(|tx| {
+            // Capture remote ids of ALL pre-existing markers inside the transaction
+            // before replacement: dropped rows cannot supply their purge payload after
+            // deletion, and the remote highlight id is what upstream deletion needs.
+            let mut pre_remote: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, raindrop_highlight_id FROM markers WHERE item_id = ?1 AND raindrop_highlight_id IS NOT NULL AND raindrop_highlight_id != ''",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![item_id], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?;
+                for row in rows {
+                    let (id, remote) = row?;
+                    pre_remote.insert(id, remote);
+                }
+            }
             crate::state::replace_markers_tx(tx, item_id, &normalized)?;
             let after_ids: HashSet<String> = normalized.iter().map(|m| m.id.clone()).collect();
             for m in &normalized {
@@ -4792,7 +4925,12 @@ impl LibraryWorkspace {
             }
             for dropped in before_ids.difference(&after_ids) {
                 crate::sync_store::enqueue_marker_purge_tx(
-                    tx, dropped, item_id, &item_url, None, "",
+                    tx,
+                    dropped,
+                    item_id,
+                    &item_url,
+                    pre_remote.get(dropped).map(String::as_str),
+                    "",
                 )?;
             }
             Ok(())

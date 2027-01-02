@@ -3317,6 +3317,24 @@ pub fn delete_marker_tx(conn: &Connection, item_id: &str, marker_id: &str) -> Co
 }
 
 pub fn replace_markers_tx(conn: &Connection, item_id: &str, markers: &[Marker]) -> CoreResult<()> {
+    // Capture remote highlight identities BEFORE the delete+reinsert cycle: the remote
+    // id is sync-internal state the domain model does not carry, so a naive rewrite
+    // would strip it — subsequent pushes would then duplicate highlights upstream
+    // instead of updating them (Slice 5A final-fix Block 2).
+    let mut remote_ids: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, raindrop_highlight_id FROM markers WHERE item_id = ?1 AND raindrop_highlight_id IS NOT NULL AND raindrop_highlight_id != ''",
+        )?;
+        let rows = stmt.query_map(params![item_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, remote) = row?;
+            remote_ids.insert(id, remote);
+        }
+    }
     conn.execute("DELETE FROM markers WHERE item_id = ?1", params![item_id])?;
     {
         let mut stmt = conn.prepare_cached(
@@ -3324,9 +3342,9 @@ pub fn replace_markers_tx(conn: &Connection, item_id: &str, markers: &[Marker]) 
             INSERT INTO markers (
                 id, item_id, child_id, sort_order, color, quote, note,
                 anchor_kind, anchor_json, anchor_label, manual, anchor_linked,
-                created_at, updated_at
+                created_at, updated_at, raindrop_highlight_id
             )
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'))
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '{}', ?9, ?10, 1, ?11, datetime('now'), ?12)
             ",
         )?;
         for m in markers {
@@ -3350,6 +3368,7 @@ pub fn replace_markers_tx(conn: &Connection, item_id: &str, markers: &[Marker]) 
                 } else {
                     m.created.as_str()
                 },
+                remote_ids.get(&m.id),
             ])?;
         }
     }

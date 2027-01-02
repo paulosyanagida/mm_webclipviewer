@@ -31,6 +31,12 @@ impl SecretToken {
         if trimmed.is_empty() {
             return Err(SecretTokenError::Empty);
         }
+        // ASCII control characters are a header-injection vector: CR/LF bytes inside
+        // the bearer value would smuggle attacker-controlled headers into every request.
+        // The error is static by design — it must never echo the offending content.
+        if trimmed.chars().any(char::is_control) {
+            return Err(SecretTokenError::InvalidCharacters);
+        }
         Ok(Self {
             inner: trimmed.to_string(),
         })
@@ -78,6 +84,8 @@ impl fmt::Display for SecretToken {
 pub enum SecretTokenError {
     #[error("token must not be empty")]
     Empty,
+    #[error("token contains control characters")]
+    InvalidCharacters,
 }
 
 /// Token custody boundary (ADR-04). Implementations: OS Keychain in the desktop

@@ -14,11 +14,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::rate_limit::{
-    Clock, RaindropHttpError, SystemClock, TokenBucket, parse_retry_after, truncate_excerpt,
+    Clock, RaindropHttpError, SystemClock, TokenBucket, parse_ratelimit_reset, parse_retry_after,
+    truncate_excerpt,
 };
 use super::token::SecretToken;
 use super::types::{
-    ItemEnvelope, ItemsEnvelope, RaindropBookmark, RaindropCollection, RaindropUser, UserEnvelope,
+    EnvelopeResult, ItemEnvelope, ItemsEnvelope, RaindropBookmark, RaindropCollection,
+    RaindropUser, ResultOnlyEnvelope, UserEnvelope,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.raindrop.io/rest/v1";
@@ -111,10 +113,13 @@ impl RaindropClient {
     ) -> Result<ureq::http::Response<ureq::Body>, RaindropHttpError> {
         self.throttle();
         let response = send().map_err(|err| {
-            RaindropHttpError::transport(Self::scrub_secret(
-                &truncate_excerpt(&err.to_string()),
+            // scrub BEFORE truncating: a secret straddling the truncation boundary would
+            // otherwise survive as a leading fragment the full-token replace can no
+            // longer match (REQ-SYNC-01 — not one byte, not even a partial one).
+            RaindropHttpError::transport(truncate_excerpt(&Self::scrub_secret(
+                &err.to_string(),
                 token,
-            ))
+            )))
         })?;
         let status = response.status().as_u16();
         if (200..300).contains(&status) {
@@ -129,7 +134,7 @@ impl RaindropClient {
             .headers()
             .get("x-ratelimit-reset")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| parse_retry_after(v, unix_now_secs()));
+            .and_then(|v| parse_ratelimit_reset(v, unix_now_secs()));
         let body_excerpt = {
             let mut resp = response;
             resp.body_mut().read_to_string().unwrap_or_default()
@@ -150,7 +155,7 @@ impl RaindropClient {
         let url = self.url("/user");
         let response =
             self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
-        decode_envelope(response, |env: UserEnvelope| env.user)
+        decode_envelope(response, token, |env: UserEnvelope| env.user)
     }
 
     /// `GET /collections` — top-level collections.
@@ -161,7 +166,7 @@ impl RaindropClient {
         let url = self.url("/collections");
         let response =
             self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| {
+        decode_envelope(response, token, |env: ItemsEnvelope<RaindropCollection>| {
             Some(env.items)
         })
     }
@@ -174,7 +179,7 @@ impl RaindropClient {
         let url = self.url("/collections/childrens");
         let response =
             self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| {
+        decode_envelope(response, token, |env: ItemsEnvelope<RaindropCollection>| {
             Some(env.items)
         })
     }
@@ -201,7 +206,9 @@ impl RaindropClient {
             self.authorize(self.agent.post(&url), token)
                 .send_json(&payload)
         })?;
-        decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
+        decode_envelope(response, token, |env: ItemEnvelope<RaindropCollection>| {
+            env.item
+        })
     }
 
     /// `PUT /collection/{id}` — rename/reparent.
@@ -227,16 +234,18 @@ impl RaindropClient {
             self.authorize(self.agent.put(&url), token)
                 .send_json(&payload)
         })?;
-        decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
+        decode_envelope(response, token, |env: ItemEnvelope<RaindropCollection>| {
+            env.item
+        })
     }
 
     /// `DELETE /collection/{id}` — removal; bookmarks fall back to Unsorted upstream.
     pub fn delete_collection(&self, token: &SecretToken, id: i64) -> Result<(), RaindropHttpError> {
         let url = self.url(&format!("/collection/{id}"));
-        self.execute(token, || {
+        let response = self.execute(token, || {
             self.authorize(self.agent.delete(&url), token).call()
         })?;
-        Ok(())
+        validate_delete_response(response, token)
     }
 
     /// `GET /raindrops/{collection_id}` — paged listing. `sort` is typically
@@ -264,7 +273,7 @@ impl RaindropClient {
         }
         let response =
             self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropBookmark>| {
+        decode_envelope(response, token, |env: ItemsEnvelope<RaindropBookmark>| {
             Some(env.items)
         })
     }
@@ -280,7 +289,9 @@ impl RaindropClient {
             self.authorize(self.agent.post(&url), token)
                 .send_json(bookmark)
         })?;
-        decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
+        decode_envelope(response, token, |env: ItemEnvelope<RaindropBookmark>| {
+            env.item
+        })
     }
 
     /// `PUT /raindrop/{id}` — update fields, restore-from-trash, or rewrite highlights.
@@ -295,7 +306,9 @@ impl RaindropClient {
             self.authorize(self.agent.put(&url), token)
                 .send_json(bookmark)
         })?;
-        decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
+        decode_envelope(response, token, |env: ItemEnvelope<RaindropBookmark>| {
+            env.item
+        })
     }
 
     /// `DELETE /raindrop/{id}` — moves the bookmark to Trash (`-99`). When invoked on a
@@ -303,10 +316,10 @@ impl RaindropClient {
     /// distinction is the caller's responsibility, not hidden here.
     pub fn delete_raindrop(&self, token: &SecretToken, id: i64) -> Result<(), RaindropHttpError> {
         let url = self.url(&format!("/raindrop/{id}"));
-        self.execute(token, || {
+        let response = self.execute(token, || {
             self.authorize(self.agent.delete(&url), token).call()
         })?;
-        Ok(())
+        validate_delete_response(response, token)
     }
 }
 
@@ -326,22 +339,65 @@ impl<Scope> Authorizable for ureq::RequestBuilder<Scope> {
 /// JSON errors and `result: false`/`item: null` as boundary validation failures.
 fn decode_envelope<T, E, F>(
     mut response: ureq::http::Response<ureq::Body>,
+    token: &SecretToken,
     extract: F,
 ) -> Result<T, RaindropHttpError>
 where
-    E: serde::de::DeserializeOwned,
+    E: serde::de::DeserializeOwned + EnvelopeResult,
     F: FnOnce(E) -> Option<T>,
 {
-    let env: E =
-        response
-            .body_mut()
-            .read_json()
-            .map_err(|err| RaindropHttpError::InvalidPayload {
-                message: truncate_excerpt(&err.to_string()),
-            })?;
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    // Parse-error text is upstream-influenced input territory: scrub before truncate so
+    // neither the whole secret nor a truncation fragment can escape through it.
+    let env: E = serde_json::from_str(&body).map_err(|err| RaindropHttpError::InvalidPayload {
+        message: truncate_excerpt(&scrub_secret_free(&err.to_string(), token)),
+    })?;
+    // `result: false` on HTTP 200 is an upstream failure signal — never a success,
+    // even when the payload itself would otherwise deserialize cleanly.
+    if !env.envelope_result() {
+        return Err(RaindropHttpError::InvalidPayload {
+            message: "envelope carried result=false".to_string(),
+        });
+    }
     extract(env).ok_or_else(|| RaindropHttpError::InvalidPayload {
-        message: "envelope carried result=false or missing payload".to_string(),
+        message: "envelope missing expected payload".to_string(),
     })
+}
+
+/// Free-function sibling of the client method so module-level helpers share one
+/// implementation of the scrub invariant.
+fn scrub_secret_free(raw: &str, token: &SecretToken) -> String {
+    let secret = token.expose_secret();
+    if secret.is_empty() || !raw.contains(secret) {
+        return raw.to_string();
+    }
+    raw.replace(secret, "[REDACTED]")
+}
+
+/// Validates a delete response: 204/empty means clean success; a JSON body must carry
+/// `result: true` — upstream failure flags or malformed JSON are never a deletion.
+fn validate_delete_response(
+    mut response: ureq::http::Response<ureq::Body>,
+    token: &SecretToken,
+) -> Result<(), RaindropHttpError> {
+    if response.status().as_u16() == 204 {
+        return Ok(());
+    }
+    let body = response.body_mut().read_to_string().unwrap_or_default();
+    if body.trim().is_empty() {
+        return Ok(());
+    }
+    let probe: ResultOnlyEnvelope =
+        serde_json::from_str(&body).map_err(|err| RaindropHttpError::InvalidPayload {
+            message: truncate_excerpt(&scrub_secret_free(&err.to_string(), token)),
+        })?;
+    if probe.result {
+        Ok(())
+    } else {
+        Err(RaindropHttpError::InvalidPayload {
+            message: "delete response carried result=false".to_string(),
+        })
+    }
 }
 
 fn unix_now_secs() -> u64 {

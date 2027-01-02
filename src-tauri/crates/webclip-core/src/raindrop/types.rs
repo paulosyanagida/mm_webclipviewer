@@ -83,10 +83,16 @@ pub struct RaindropRef {
 /// A bookmark ("raindrop") as exchanged over the wire. Unknown inbound fields are ignored;
 /// known fields are strictly typed so malformed payloads fail at the boundary instead of
 /// propagating half-parsed state into the merge engine.
+/// Serialization helper: zero is never a real upstream id — it marks a not-yet-created
+/// bookmark, and `POST /raindrop` must omit the key entirely rather than send `"_id": 0`.
+fn id_is_zero(id: &i64) -> bool {
+    *id == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RaindropBookmark {
-    #[serde(rename = "_id")]
+    #[serde(rename = "_id", skip_serializing_if = "id_is_zero")]
     pub id: i64,
     #[serde(default)]
     pub title: String,
@@ -167,4 +173,35 @@ pub struct UserEnvelope {
     pub result: bool,
     #[serde(default)]
     pub user: Option<RaindropUser>,
+}
+
+/// Uniform access to the envelope-level success flag so the decode boundary can
+/// reject `result: false` on every endpoint without per-shape duplication.
+pub trait EnvelopeResult {
+    fn envelope_result(&self) -> bool;
+}
+
+impl EnvelopeResult for UserEnvelope {
+    fn envelope_result(&self) -> bool {
+        self.result
+    }
+}
+
+impl<T> EnvelopeResult for ItemsEnvelope<T> {
+    fn envelope_result(&self) -> bool {
+        self.result
+    }
+}
+
+impl<T> EnvelopeResult for ItemEnvelope<T> {
+    fn envelope_result(&self) -> bool {
+        self.result
+    }
+}
+
+/// Minimal probe for bodied delete responses: only the success flag matters.
+#[derive(Debug, Deserialize)]
+pub struct ResultOnlyEnvelope {
+    #[serde(default)]
+    pub result: bool,
 }

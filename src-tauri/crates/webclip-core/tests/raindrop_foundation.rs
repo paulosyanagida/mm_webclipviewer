@@ -720,3 +720,262 @@ fn throttle_defers_requests_through_injected_sleeper() {
         "every request eventually fired"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Final-fix-round Block 1: envelope rigor, rate-reset parsing, scrub ordering, create payload
+// ---------------------------------------------------------------------------
+
+/// HTTP 200 with `result: false` is an upstream failure signal, never a success —
+/// every endpoint must reject it as InvalidPayload even when the payload itself
+/// would otherwise deserialize cleanly.
+#[test]
+fn result_false_is_rejected_on_every_endpoint() {
+    // list endpoints: result:false WITH otherwise-valid items present
+    let server = MockServer::start(|method, path| {
+        if method == "GET" && path.starts_with("/raindrops/") {
+            Some(MockResponse::json(
+                200,
+                r#"{"result":false,"items":[{"_id":1,"title":"t","link":"https://a/"}],"count":1}"#,
+            ))
+        } else if method == "GET" && path == "/collections" {
+            Some(MockResponse::json(
+                200,
+                r#"{"result":false,"items":[{"_id":1,"title":"c"}],"count":1}"#,
+            ))
+        } else if method == "GET" && path == "/user" {
+            Some(MockResponse::json(
+                200,
+                r#"{"result":false,"user":{"_id":1,"email":"e@x.com","fullName":"F"}}"#,
+            ))
+        } else if method == "POST" && path == "/raindrop" {
+            Some(MockResponse::json(
+                200,
+                r#"{"result":false,"item":{"_id":1,"title":"t","link":"https://a/"}}"#,
+            ))
+        } else if method == "DELETE" {
+            Some(MockResponse::json(200, r#"{"result":false}"#))
+        } else {
+            None
+        }
+    });
+    let client = client_for(&server);
+    let token = test_token();
+
+    let err = client
+        .list_raindrops(&token, 0, 0, 50, None, None)
+        .expect_err("raindrops result:false must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "list_raindrops: {err:?}"
+    );
+    let err = client
+        .list_collections(&token)
+        .expect_err("collections result:false must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "list_collections: {err:?}"
+    );
+    let err = client
+        .get_user(&token)
+        .expect_err("user result:false must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "get_user: {err:?}"
+    );
+    let bookmark = RaindropBookmark {
+        id: 0,
+        title: "t".into(),
+        link: "https://a/".into(),
+        excerpt: String::new(),
+        note: String::new(),
+        important: false,
+        tags: vec![],
+        collection: None,
+        highlights: vec![],
+        created: None,
+        last_update: None,
+    };
+    let err = client
+        .create_raindrop(&token, &bookmark)
+        .expect_err("create result:false must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "create_raindrop: {err:?}"
+    );
+    let err = client
+        .delete_raindrop(&token, 1)
+        .expect_err("delete result:false must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "delete_raindrop: {err:?}"
+    );
+}
+
+/// `X-RateLimit-Reset` is a UTC epoch-seconds timestamp per Raindrop docs — the retry
+/// delay is the delta from now, never the raw epoch value (~1.7 billion seconds).
+#[test]
+fn ratelimit_reset_epoch_is_converted_to_delta_seconds() {
+    let now = unix_now_secs_for_test();
+    let server = MockServer::start(move |_method, _path| {
+        Some(
+            MockResponse::json(429, r#"{"result":false}"#)
+                .with_header("x-ratelimit-reset", &format!("{}", now + 45)),
+        )
+    });
+    let client = client_for(&server);
+    let err = client.get_user(&test_token()).expect_err("429 must fail");
+    let delay = err.retry_after_secs().expect("retryable delay");
+    assert!(
+        (5..=60).contains(&delay),
+        "epoch reset must become a delta in a sane range, not the raw epoch: {delay}"
+    );
+}
+
+fn unix_now_secs_for_test() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// When truncation happens BEFORE scrubbing, a token straddling the 240-char cut is
+/// clipped mid-secret: the full-token replace then misses and the leading fragment
+/// leaks. Scrubbing must run on the untruncated text first.
+#[test]
+fn truncation_boundary_never_leaks_a_token_fragment() {
+    // pad so the token starts at 236 — the 240-char cut slices it after 4 chars
+    let pad = "A".repeat(236);
+    let body = format!(r#"{{"result":false,"errorMessage":"{pad}{TEST_TOKEN}"}}"#);
+    let server = MockServer::start(move |_method, _path| Some(MockResponse::json(500, &body)));
+    let client = client_for(&server);
+    let err = client.get_user(&test_token()).expect_err("500 must fail");
+    let rendered = format!("{err}{err:?}");
+    assert!(
+        !rendered.contains(TEST_TOKEN),
+        "full token absent: {rendered}"
+    );
+    // the leading fragment of the token must not survive either — check prefixes
+    // of increasing length that would straddle the cut
+    for prefix_len in [4usize, 8, 12] {
+        let prefix = &TEST_TOKEN[..prefix_len];
+        assert!(
+            !rendered.contains(prefix),
+            "token fragment of len {prefix_len} must not survive truncation: {rendered}"
+        );
+    }
+}
+
+/// Serde/ureq parse errors can echo the offending input. A 2xx response whose body
+/// is broken JSON embedding the token must not leak it through the parse error text.
+#[test]
+fn invalid_json_body_never_leaks_token_through_parse_errors() {
+    let body = format!(r#"{{"result":true,"user":{{{{ broken {TEST_TOKEN} "#);
+    let server = MockServer::start(move |_method, _path| Some(MockResponse::json(200, &body)));
+    let client = client_for(&server);
+    let err = client
+        .get_user(&test_token())
+        .expect_err("broken json must fail");
+    assert!(
+        matches!(err, RaindropHttpError::InvalidPayload { .. }),
+        "broken json classifies as InvalidPayload: {err:?}"
+    );
+    let rendered = format!("{err}{err:?}");
+    assert!(
+        !rendered.contains(TEST_TOKEN),
+        "parse error text must never carry the token: {rendered}"
+    );
+}
+
+/// `POST /raindrop` creates server-side ids — sending `"_id": 0` is at best ignored
+/// and at worst rejected/misinterpreted upstream. The create payload must omit it.
+#[test]
+fn create_raindrop_omits_the_id_key() {
+    let server = MockServer::start(|method, path| {
+        if method == "POST" && path == "/raindrop" {
+            Some(MockResponse::json(
+                200,
+                r#"{"result":true,"item":{"_id":42,"title":"t","link":"https://a/"}}"#,
+            ))
+        } else {
+            None
+        }
+    });
+    let client = client_for(&server);
+    let bookmark = RaindropBookmark {
+        id: 0,
+        title: "t".into(),
+        link: "https://a/".into(),
+        excerpt: String::new(),
+        note: String::new(),
+        important: false,
+        tags: vec![],
+        collection: None,
+        highlights: vec![],
+        created: None,
+        last_update: None,
+    };
+    client
+        .create_raindrop(&test_token(), &bookmark)
+        .expect("create succeeds");
+    let recorded = server.recorded();
+    let create = recorded
+        .iter()
+        .find(|r| r.method == "POST")
+        .expect("create request recorded");
+    let body: serde_json::Value = serde_json::from_str(&create.body).expect("request json");
+    assert!(
+        body.get("_id").is_none(),
+        "create payload must not carry _id: {}",
+        create.body
+    );
+}
+
+/// delete endpoints accept 204/empty-body success but must validate JSON bodies when
+/// present — a result:false body is an upstream failure, not a deletion.
+#[test]
+fn delete_accepts_empty_success_but_rejects_result_false() {
+    let server = MockServer::start(|method, _path| {
+        if method == "DELETE" {
+            Some(MockResponse::json(200, r#"{"result":true}"#))
+        } else {
+            None
+        }
+    });
+    let client = client_for(&server);
+    client
+        .delete_raindrop(&test_token(), 7)
+        .expect("result:true delete succeeds");
+
+    let server204 = MockServer::start(|method, _path| {
+        if method == "DELETE" {
+            Some(MockResponse {
+                status: 204,
+                headers: vec![],
+                body: String::new(),
+            })
+        } else {
+            None
+        }
+    });
+    let client204 = client_for(&server204);
+    client204
+        .delete_raindrop(&test_token(), 7)
+        .expect("204 empty delete succeeds");
+}
+
+/// Control characters in a token are a header-injection vector: `\r\n` inside the
+/// bearer value would let a hostile clipboard smuggle extra headers into every
+/// request. Construction rejects them with a content-free static error.
+#[test]
+fn secret_token_rejects_control_characters_without_echoing() {
+    for hostile in ["abc\ndef", "abc\r\nX-Inject: 1", "abc\0def", "abc\x0Bdef"] {
+        let err = SecretToken::new(hostile).expect_err("control chars rejected");
+        let rendered = format!("{err}{err:?}");
+        assert!(
+            !rendered.contains("abc"),
+            "error never carries token content: {rendered}"
+        );
+    }
+    // control: ordinary bearer characters still construct fine
+    assert!(SecretToken::new("valid-token-0123456789").is_ok());
+}

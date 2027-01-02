@@ -180,7 +180,7 @@ fn due_listing_honors_next_retry_at_and_orders_by_id() {
     assert_eq!(due[0].entity_id, "first", "insertion order by id");
     // push the first entry into the future — it must drop out of the due set
     store
-        .mark_outbox_retry(due[0].id, "test failure", now)
+        .mark_outbox_retry(due[0].id, "test failure", now, None)
         .expect("retry");
     let due_after = store.list_due_outbox(now, 100).expect("due after");
     assert_eq!(due_after.len(), 1);
@@ -204,19 +204,25 @@ fn retry_backoff_progression_is_exponential_and_capped() {
     let base_now = "2026-01-01T00:00:00Z";
     let id = store.list_due_outbox("9999", 1).expect("due")[0].id;
     // attempt 1 → +30s
-    store.mark_outbox_retry(id, "e1", base_now).expect("retry1");
+    store
+        .mark_outbox_retry(id, "e1", base_now, None)
+        .expect("retry1");
     let row = store.outbox_entry(id).expect("row").expect("present");
     assert_eq!(row.attempts, 1);
     assert_eq!(row.next_retry_at.as_deref(), Some("2026-01-01T00:00:30Z"));
     assert_eq!(row.last_error.as_deref(), Some("e1"));
     // attempt 2 → +60s
-    store.mark_outbox_retry(id, "e2", base_now).expect("retry2");
+    store
+        .mark_outbox_retry(id, "e2", base_now, None)
+        .expect("retry2");
     let row = store.outbox_entry(id).expect("row").expect("present");
     assert_eq!(row.attempts, 2);
     assert_eq!(row.next_retry_at.as_deref(), Some("2026-01-01T00:01:00Z"));
     // attempts climb toward the 1-hour cap
     for n in 3..=9 {
-        store.mark_outbox_retry(id, "ex", base_now).expect("retryN");
+        store
+            .mark_outbox_retry(id, "ex", base_now, None)
+            .expect("retryN");
         let row = store.outbox_entry(id).expect("row").expect("present");
         assert_eq!(row.attempts, n);
     }
@@ -329,11 +335,16 @@ fn trash_restore_purge_enqueue_item_ops_and_file_scheme_is_excluded() {
     let web_item = ingest_one(&mut ws, "https://example.com/article-a");
     let file_item = ingest_one(&mut ws, "file:///Users/test/local.pdf");
 
-    // ingest itself does not enqueue (outbox covers post-ingest mutations only)
+    // Block 3 design separation: interactive `ingest_clip` IS a user creation vector
+    // and enqueues upserts (verified in ingest_clip_creation_and_update_enqueue_upsert);
+    // the raw `project_catalog` projection path shared by startup/30k seeds never does
+    // (verified in catalog_projection_never_enqueues). Drain the ingest entries so the
+    // mutation assertions below keep their exact-match strength.
+    drain_outbox(&mut ws);
     assert_eq!(
         ws.state().count_pending_outbox().expect("count"),
         0,
-        "ingest must not enqueue — catalog projections and bulk seeds share the path"
+        "drained baseline — mutation assertions below are exact-match"
     );
 
     ws.trash_items(
@@ -478,6 +489,7 @@ fn collection_creation_enqueues_but_unsorted_is_never_queued() {
 fn unread_only_changes_never_enqueue() {
     let (_dir, mut ws) = boot_workspace();
     let item = ingest_one(&mut ws, "https://example.com/article-c");
+    drain_outbox(&mut ws);
     ws.toggle_read(&item).expect("read");
     ws.set_items_read(std::slice::from_ref(&item), true)
         .expect("bulk read");
@@ -553,7 +565,12 @@ fn canary_token_never_appears_in_persisted_artifacts() {
         // simulate a retry error path — error text must never carry secrets either
         let id = ws.state().list_due_outbox("9999", 1).expect("due")[0].id;
         ws.state_mut()
-            .mark_outbox_retry(id, "upstream failure status 429", "2026-01-02T00:00:01Z")
+            .mark_outbox_retry(
+                id,
+                "upstream failure status 429",
+                "2026-01-02T00:00:01Z",
+                None,
+            )
             .expect("retry");
         item
     };
@@ -593,6 +610,7 @@ fn canary_token_never_appears_in_persisted_artifacts() {
 fn rollback_never_strands_outbox_rows_or_state_writes() {
     let (_dir, mut ws) = boot_workspace();
     let id = ingest_one(&mut ws, "https://example.com/rollback");
+    drain_outbox(&mut ws);
     let store = ws.state_mut();
 
     // baseline: fav is false, outbox empty
@@ -675,5 +693,501 @@ fn marker_without_note_enqueues_cleanly() {
         rows.iter()
             .any(|e| e.entity_type == OutboxEntityType::Marker && e.entity_id == "mk-no-note"),
         "marker outbox entry exists even without a note"
+    );
+}
+
+/// Block 2 regression lock: `replace_markers` is the write path for companion-MD
+/// round-trips, patch application, and undo restoration. It must neither strip the
+/// remote highlight identity off survivors nor lose the identity a dropped marker
+/// needs for its remote purge — otherwise the next push either duplicates highlights
+/// upstream or fails to delete them.
+#[test]
+fn replace_markers_preserves_remote_ids_and_hands_them_to_purge() {
+    let (_dir, mut ws) = boot_workspace();
+    let item = ingest_one(&mut ws, "https://example.com/marker-remote-ids");
+    for (id, quote) in [("mk-keep", "残す引用"), ("mk-drop", "消す引用")] {
+        ws.upsert_marker(&Marker {
+            id: id.into(),
+            item_id: item.clone(),
+            child_id: None,
+            order: if id == "mk-keep" { 1.0 } else { 2.0 },
+            color: webclip_core::model::MarkerColor::Indigo,
+            quote: quote.into(),
+            note: None,
+            anchor: String::new(),
+            manual: None,
+            created: "2026-01-02T00:00:00Z".into(),
+        })
+        .expect("seed marker");
+    }
+    // simulate a previously-pushed state: both markers carry remote highlight ids
+    ws.state_mut()
+        .with_transaction(|tx| {
+            tx.execute(
+                "UPDATE markers SET raindrop_highlight_id = ?2 WHERE id = ?1",
+                rusqlite::params!["mk-keep", "remote-hl-keep"],
+            )?;
+            tx.execute(
+                "UPDATE markers SET raindrop_highlight_id = ?2 WHERE id = ?1",
+                rusqlite::params!["mk-drop", "remote-hl-drop"],
+            )?;
+            Ok(())
+        })
+        .expect("seed remote ids");
+
+    // replace with only the survivor — the drop must be purged with its remote id
+    let survivor = ws
+        .state()
+        .get_markers(&item)
+        .expect("markers")
+        .into_iter()
+        .find(|m| m.id == "mk-keep")
+        .expect("survivor present");
+    ws.replace_markers(&item, std::slice::from_ref(&survivor))
+        .expect("replace");
+
+    // (a) the survivor keeps its remote identity through the delete+reinsert cycle
+    let kept_remote: Option<String> = ws
+        .state_mut()
+        .with_transaction(|tx| {
+            Ok(tx.query_row(
+                "SELECT raindrop_highlight_id FROM markers WHERE id = 'mk-keep'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .expect("query");
+    assert_eq!(
+        kept_remote.as_deref(),
+        Some("remote-hl-keep"),
+        "survivor remote id must survive replace_markers"
+    );
+
+    // (b) the dropped marker's purge payload carries the remote id for upstream deletion
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    let purge = rows
+        .iter()
+        .find(|e| {
+            e.entity_type == OutboxEntityType::Marker
+                && e.entity_id == "mk-drop"
+                && e.op == OutboxOp::Purge
+        })
+        .expect("purge entry exists");
+    let payload: serde_json::Value =
+        serde_json::from_str(&purge.payload_json).expect("purge payload json");
+    assert_eq!(
+        payload["raindropHighlightId"].as_str(),
+        Some("remote-hl-drop"),
+        "purge payload must carry the dropped remote highlight id: {}",
+        purge.payload_json
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Block 3: apply_patch / ingest_clip wiring parity with interactive mutations
+// ---------------------------------------------------------------------------
+
+fn drain_outbox(ws: &mut LibraryWorkspace) {
+    ws.state_mut()
+        .with_transaction(|tx| {
+            tx.execute("DELETE FROM sync_outbox", [])?;
+            Ok(())
+        })
+        .expect("drain outbox");
+}
+
+fn patch_change(item_id: &str) -> webclip_core::patch::WebclipPatchItemChange {
+    webclip_core::patch::WebclipPatchItemChange {
+        item_id: item_id.into(),
+        updated_at: "2026-01-03T00:00:00Z".into(),
+        fav: None,
+        unread: None,
+        collection: None,
+        tags_add: None,
+        tags_remove: None,
+        trashed_at: None,
+        markers: None,
+        note: None,
+        base_note_hash: None,
+    }
+}
+
+fn wrap_patch(
+    items: Vec<webclip_core::patch::WebclipPatchItemChange>,
+) -> webclip_core::patch::WebclipPatch {
+    webclip_core::patch::WebclipPatch {
+        schema: 1,
+        exported_at: "2026-01-03T00:00:00Z".into(),
+        base_snapshot_at: "2026-01-02T00:00:00Z".into(),
+        source_runtime: "test".into(),
+        items,
+        out_of_scope: None,
+    }
+}
+
+/// A patch is a user-authored mutation vector: every syncable field it applies must
+/// reach the outbox exactly as if the user had clicked it in the UI — otherwise
+/// Single-HTML round-trips silently desynchronize upstream (REQ-SYNC-04).
+#[test]
+fn apply_patch_syncable_changes_enqueue_and_unread_only_does_not() {
+    let (_dir, mut ws) = boot_workspace();
+    let item = ingest_one(&mut ws, "https://example.com/patch-syncable");
+    drain_outbox(&mut ws);
+
+    // trash via patch → Trash entry
+    let mut change = patch_change(&item);
+    change.trashed_at = Some(Some("2026-01-03T01:00:00Z".into()));
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:01Z")
+        .expect("trash patch");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        rows.iter()
+            .any(|e| e.entity_id == item && e.op == OutboxOp::Trash),
+        "patch trash must enqueue Trash: {rows:?}"
+    );
+
+    // restore via patch → coalesces away the trash (upsert semantics per merge table)
+    let mut change = patch_change(&item);
+    change.trashed_at = Some(None);
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:02Z")
+        .expect("restore patch");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        !rows
+            .iter()
+            .any(|e| e.entity_id == item && e.op == OutboxOp::Trash),
+        "restore must not leave a Trash op behind: {rows:?}"
+    );
+    assert!(
+        rows.iter().any(|e| e.entity_id == item),
+        "restore path must be recorded: {rows:?}"
+    );
+
+    drain_outbox(&mut ws);
+
+    // fav + tags via patch → upsert entry
+    let mut change = patch_change(&item);
+    change.fav = Some(true);
+    change.tags_add = Some(vec!["patch-tag".into()]);
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:03Z")
+        .expect("fav/tags patch");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        rows.iter()
+            .any(|e| e.entity_id == item && e.op == OutboxOp::Upsert),
+        "patch fav/tags must enqueue upsert: {rows:?}"
+    );
+
+    drain_outbox(&mut ws);
+
+    // tag removal via patch → upsert entry
+    let mut change = patch_change(&item);
+    change.tags_remove = Some(vec!["patch-tag".into()]);
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:04Z")
+        .expect("tag removal patch");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        rows.iter()
+            .any(|e| e.entity_id == item && e.op == OutboxOp::Upsert),
+        "patch tag removal must enqueue upsert: {rows:?}"
+    );
+
+    drain_outbox(&mut ws);
+
+    // unread-only patch → local-only, zero entries
+    let mut change = patch_change(&item);
+    change.unread = Some(false);
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:05Z")
+        .expect("unread patch");
+    assert_eq!(
+        ws.state().count_pending_outbox().expect("count"),
+        0,
+        "unread-only patches stay local"
+    );
+}
+
+/// file:// items patched through the same vector stay out of the queue entirely.
+#[test]
+fn apply_patch_on_file_items_never_enqueues() {
+    let (_dir, mut ws) = boot_workspace();
+    let item = ingest_one(&mut ws, "file:///Users/test/patch-local.pdf");
+    drain_outbox(&mut ws);
+    let mut change = patch_change(&item);
+    change.fav = Some(true);
+    change.tags_add = Some(vec!["x".into()]);
+    change.trashed_at = Some(Some("2026-01-03T01:00:00Z".into()));
+    ws.apply_patch(&wrap_patch(vec![change]), "2026-01-03T01:00:01Z")
+        .expect("patch");
+    assert_eq!(
+        ws.state().count_pending_outbox().expect("count"),
+        0,
+        "file:// items never enqueue regardless of mutation vector"
+    );
+}
+
+/// Interactive ingest is the primary creation vector: a new web clip must reach the
+/// outbox as one upsert (tags included), a duplicate-update likewise, and a file://
+/// ingest never — while the raw projection path (startup/30k seed) stays silent.
+#[test]
+fn ingest_clip_creation_and_update_enqueue_upsert() {
+    let (_dir, mut ws) = boot_workspace();
+
+    // new web clip without tags — one upsert
+    let input = article_input(
+        "https://example.com/fresh-clip",
+        "本文",
+        "<html><body>本文</body></html>",
+        DuplicatePolicy::Detect,
+    );
+    let created = ws
+        .ingest_clip(&input, "2026-01-01T00:00:00Z")
+        .expect("ingest");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    let upserts: Vec<_> = rows
+        .iter()
+        .filter(|e| e.entity_id == created.item.id && e.op == OutboxOp::Upsert)
+        .collect();
+    assert_eq!(
+        upserts.len(),
+        1,
+        "fresh ingest enqueues exactly one upsert: {rows:?}"
+    );
+
+    // tags-carrying ingest — entry count stays one coalesced upsert
+    drain_outbox(&mut ws);
+    let mut tagged = article_input(
+        "https://example.com/tagged-clip",
+        "本文",
+        "<html><body>本文</body></html>",
+        DuplicatePolicy::Detect,
+    );
+    tagged.tags = Some(vec!["alpha".into(), "beta".into()]);
+    let created = ws
+        .ingest_clip(&tagged, "2026-01-01T00:00:01Z")
+        .expect("ingest tagged");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    let upsert_count = rows
+        .iter()
+        .filter(|e| e.entity_id == created.item.id && e.op == OutboxOp::Upsert)
+        .count();
+    assert_eq!(
+        upsert_count, 1,
+        "tagged ingest coalesces to one upsert: {rows:?}"
+    );
+    // and the tags genuinely landed (push will read them from current state)
+    let item = ws
+        .state()
+        .get_item(&created.item.id)
+        .expect("item")
+        .expect("present");
+    assert!(
+        item.tags.iter().any(|t| t == "alpha"),
+        "tags applied: {:?}",
+        item.tags
+    );
+
+    // file:// ingest — zero entries
+    drain_outbox(&mut ws);
+    let file_input = article_input(
+        "file:///Users/test/ingested.pdf",
+        "本文",
+        "<html><body>本文</body></html>",
+        DuplicatePolicy::Detect,
+    );
+    ws.ingest_clip(&file_input, "2026-01-01T00:00:02Z")
+        .expect("ingest file");
+    assert_eq!(
+        ws.state().count_pending_outbox().expect("count"),
+        0,
+        "file:// ingest never enqueues"
+    );
+
+    // duplicate-update of a web clip — upsert present (coalesced single row)
+    drain_outbox(&mut ws);
+    let update_input = article_input(
+        "https://example.com/fresh-clip",
+        "更新本文",
+        "<html><body>更新本文</body></html>",
+        DuplicatePolicy::Update,
+    );
+    let updated = ws
+        .ingest_clip(&update_input, "2026-01-01T00:00:03Z")
+        .expect("update ingest");
+    assert_eq!(updated.status, "updated");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        rows.iter()
+            .any(|e| e.entity_id == updated.item.id && e.op == OutboxOp::Upsert),
+        "duplicate-update enqueues upsert: {rows:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Block 5: retry-after honoring, hostile date inputs, scheme case, canonical timestamps
+// ---------------------------------------------------------------------------
+
+/// A server-specified `Retry-After` is a floor, not a suggestion: when upstream says
+/// 120s, the first failure must schedule +120s — not the local 30s base backoff — and
+/// absurd server values clamp to the local cap instead of scheduling for weeks.
+#[test]
+fn mark_outbox_retry_respects_retry_after_floor_and_cap() {
+    let (_dir, mut ws) = boot_workspace();
+    let item = ingest_one(&mut ws, "https://example.com/retry-after");
+    ws.toggle_fav(&item).expect("fav");
+    let rows = ws.state().list_due_outbox("9999", 10).expect("due");
+    let id = rows[0].id;
+    let base_now = "2026-01-02T00:00:00Z";
+
+    ws.state_mut()
+        .mark_outbox_retry(id, "e", base_now, Some(120))
+        .expect("retry with server hint");
+    let entry = ws
+        .state()
+        .outbox_entry(id)
+        .expect("entry")
+        .expect("present");
+    assert_eq!(
+        entry.next_retry_at.as_deref(),
+        Some("2026-01-02T00:02:00Z"),
+        "server 120s floor overrides the 30s first-attempt backoff: {entry:?}"
+    );
+
+    // an absurd server hint clamps to the local cap (3600s)
+    ws.state_mut()
+        .mark_outbox_retry(id, "e", base_now, Some(u64::MAX))
+        .expect("retry with absurd hint");
+    let entry = ws
+        .state()
+        .outbox_entry(id)
+        .expect("entry")
+        .expect("present");
+    assert_eq!(
+        entry.next_retry_at.as_deref(),
+        Some("2026-01-02T01:00:00Z"),
+        "server hint clamps to OUTBOX_RETRY_MAX_SECS: {entry:?}"
+    );
+
+    // without a hint the local backoff ladder still applies
+    ws.state_mut()
+        .mark_outbox_retry(id, "e", base_now, None)
+        .expect("retry without hint");
+    let entry = ws
+        .state()
+        .outbox_entry(id)
+        .expect("entry")
+        .expect("present");
+    assert!(
+        entry.next_retry_at.is_some(),
+        "local backoff still schedules: {entry:?}"
+    );
+}
+
+/// Hostile or degenerate civil dates must never panic the retry scheduler — a poisoned
+/// `next_retry_at` would otherwise crash every drain pass forever.
+#[test]
+fn date_arithmetic_rejects_hostile_inputs_without_panicking() {
+    use webclip_core::sync_store::iso8601_add_secs;
+    assert_eq!(
+        iso8601_add_secs("0000-01-01T00:00:00Z", 30),
+        None,
+        "pre-epoch year"
+    );
+    assert_eq!(
+        iso8601_add_secs("2026-01-01T00:00:00Z", u64::MAX),
+        None,
+        "overflow input"
+    );
+    assert_eq!(
+        iso8601_add_secs("2026-02-30T00:00:00Z", 30),
+        None,
+        "impossible civil date must not normalize silently"
+    );
+    assert_eq!(
+        iso8601_add_secs("2025-02-29T00:00:00Z", 30),
+        None,
+        "non-leap Feb 29 rejected"
+    );
+    // control: valid leap day and ordinary arithmetic still work
+    assert!(iso8601_add_secs("2024-02-29T00:00:00Z", 30).is_some());
+    assert_eq!(
+        iso8601_add_secs("2026-01-01T00:00:00Z", 90).as_deref(),
+        Some("2026-01-01T00:01:30Z")
+    );
+
+    use webclip_core::raindrop::rate_limit::parse_retry_after;
+    assert_eq!(
+        parse_retry_after("Sun, 01 Jan 0000 00:00:00 GMT", 1000),
+        None
+    );
+    assert_eq!(
+        parse_retry_after("Sun, 32 Jan 2026 99:99:99 GMT", 1000),
+        None
+    );
+    assert_eq!(
+        parse_retry_after("Sun, 31 Feb 2026 00:00:00 GMT", 1000),
+        None
+    );
+    // control: a valid HTTP-date still parses
+    assert!(parse_retry_after("Sun, 01 Feb 2026 00:00:30 GMT", 0).is_some());
+}
+
+/// `created_at` feeds conflict-resolution ordering downstream: it must be canonical
+/// UTC ISO-8601 like every other table — caller-supplied timestamps pass through,
+/// empty input falls back to SQLite clock in `...T...Z` form (not `datetime('now')`'s
+/// space-separated form).
+#[test]
+fn outbox_created_at_is_canonical_iso8601() {
+    let (_dir, mut ws) = boot_workspace();
+    ws.state_mut()
+        .with_transaction(|tx| {
+            webclip_core::sync_store::enqueue_outbox_tx(
+                tx,
+                &webclip_core::sync_store::NewOutboxEntry {
+                    entity_type: OutboxEntityType::Item,
+                    entity_id: "synthetic-1".into(),
+                    op: OutboxOp::Upsert,
+                    payload_json: "{}".into(),
+                },
+                "2026-03-01T10:20:30Z",
+            )
+        })
+        .expect("enqueue explicit");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    let explicit = rows
+        .iter()
+        .find(|e| e.entity_id == "synthetic-1")
+        .expect("row");
+    assert_eq!(
+        explicit.created_at, "2026-03-01T10:20:30Z",
+        "caller timestamp passes through: {explicit:?}"
+    );
+
+    ws.state_mut()
+        .with_transaction(|tx| {
+            webclip_core::sync_store::enqueue_outbox_tx(
+                tx,
+                &webclip_core::sync_store::NewOutboxEntry {
+                    entity_type: OutboxEntityType::Item,
+                    entity_id: "synthetic-2".into(),
+                    op: OutboxOp::Upsert,
+                    payload_json: "{}".into(),
+                },
+                "",
+            )
+        })
+        .expect("enqueue fallback");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    let fallback = rows
+        .iter()
+        .find(|e| e.entity_id == "synthetic-2")
+        .expect("row");
+    let canonical = fallback.created_at.len() == 20
+        && fallback.created_at.as_bytes()[10] == b'T'
+        && fallback.created_at.as_bytes()[19] == b'Z'
+        && fallback.created_at.as_bytes()[4] == b'-';
+    assert!(
+        canonical,
+        "fallback created_at must be canonical UTC ISO-8601, got {:?}",
+        fallback.created_at
     );
 }

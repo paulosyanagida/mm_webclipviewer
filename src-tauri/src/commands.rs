@@ -237,18 +237,14 @@ fn probe_raindrop_connection(token: &SecretToken) -> RaindropConnectionTestResul
     }
 }
 
-fn lock_workspace(
-    state: &WorkspaceState,
-) -> Result<std::sync::MutexGuard<'_, LibraryWorkspace>, String> {
-    state
-        .workspace
+fn compute_raindrop_sync_status_parts(
+    token_store: &Arc<dyn TokenStore>,
+    workspace: &Arc<Mutex<LibraryWorkspace>>,
+) -> Result<RaindropSyncStatus, String> {
+    let configured = token_store.has_token().map_err(|e| e.to_string())?;
+    let ws = workspace
         .lock()
-        .map_err(|_| "workspace lock poisoned".to_string())
-}
-
-fn compute_raindrop_sync_status(state: &WorkspaceState) -> Result<RaindropSyncStatus, String> {
-    let configured = state.token_store.has_token().map_err(|e| e.to_string())?;
-    let ws = lock_workspace(state)?;
+        .map_err(|_| "workspace lock poisoned".to_string())?;
     let store = ws.state();
     let history = store
         .list_sync_history(20)
@@ -273,60 +269,81 @@ fn compute_raindrop_sync_status(state: &WorkspaceState) -> Result<RaindropSyncSt
     })
 }
 
+// REQ-SYNC-04 / Slice 5A final-fix Block 4: every Raindrop IPC entry point is async and
+// runs its blocking work (ureq HTTP, OS keychain I/O, SQLite reads) inside
+// `spawn_blocking` — the UI thread never waits on network, keychain, or disk. HTTP
+// probing never holds the workspace lock: the probe path does not touch the workspace
+// at all, and the status snapshot locks it only for the brief SQLite read.
 #[tauri::command]
-pub fn get_raindrop_sync_status(
+pub async fn get_raindrop_sync_status(
     state: State<'_, WorkspaceState>,
 ) -> Result<RaindropSyncStatus, String> {
-    compute_raindrop_sync_status(&state)
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || {
+        compute_raindrop_sync_status_parts(&token_store, &workspace)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn set_raindrop_token(
+pub async fn set_raindrop_token(
     state: State<'_, WorkspaceState>,
     token: String,
     verify: Option<bool>,
 ) -> Result<SetRaindropTokenOutcome, String> {
     let secret = SecretToken::new(&token).map_err(|e| e.to_string())?;
-    state
-        .token_store
-        .set_token(&secret)
-        .map_err(|e| e.to_string())?;
-    let connection = if verify.unwrap_or(false) {
-        Some(probe_raindrop_connection(&secret))
-    } else {
-        None
-    };
-    Ok(SetRaindropTokenOutcome {
-        configured: true,
-        connection,
+    let token_store = Arc::clone(&state.token_store);
+    tauri::async_runtime::spawn_blocking(move || -> Result<SetRaindropTokenOutcome, String> {
+        token_store.set_token(&secret).map_err(|e| e.to_string())?;
+        let connection = if verify.unwrap_or(false) {
+            Some(probe_raindrop_connection(&secret))
+        } else {
+            None
+        };
+        Ok(SetRaindropTokenOutcome {
+            configured: true,
+            connection,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn clear_raindrop_token(
+pub async fn clear_raindrop_token(
     state: State<'_, WorkspaceState>,
 ) -> Result<RaindropSyncStatus, String> {
-    state
-        .token_store
-        .delete_token()
-        .map_err(|e| e.to_string())?;
-    compute_raindrop_sync_status(&state)
+    let token_store = Arc::clone(&state.token_store);
+    let workspace = Arc::clone(&state.workspace);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RaindropSyncStatus, String> {
+        token_store.delete_token().map_err(|e| e.to_string())?;
+        compute_raindrop_sync_status_parts(&token_store, &workspace)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn test_raindrop_connection(
+pub async fn test_raindrop_connection(
     state: State<'_, WorkspaceState>,
 ) -> Result<RaindropConnectionTestResult, String> {
-    let token = state.token_store.get_token().map_err(|e| e.to_string())?;
-    match token {
-        Some(secret) => Ok(probe_raindrop_connection(&secret)),
-        None => Ok(RaindropConnectionTestResult {
-            ok: false,
-            user_display_name: None,
-            error_kind: Some("not_configured".to_string()),
-            error_message: None,
-        }),
-    }
+    let token_store = Arc::clone(&state.token_store);
+    tauri::async_runtime::spawn_blocking(move || -> Result<RaindropConnectionTestResult, String> {
+        let token = token_store.get_token().map_err(|e| e.to_string())?;
+        Ok(match token {
+            Some(secret) => probe_raindrop_connection(&secret),
+            None => RaindropConnectionTestResult {
+                ok: false,
+                user_display_name: None,
+                error_kind: Some("not_configured".to_string()),
+                error_message: None,
+            },
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

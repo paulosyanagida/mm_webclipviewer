@@ -17,7 +17,7 @@
 use rusqlite::{Connection, Transaction, params};
 use serde::{Deserialize, Serialize};
 
-use crate::raindrop::rate_limit::outbox_backoff_secs;
+use crate::raindrop::rate_limit::{OUTBOX_RETRY_MAX_SECS, days_in_month, outbox_backoff_secs};
 use crate::state::StateStore;
 use crate::{CoreError, CoreResult};
 
@@ -185,14 +185,23 @@ pub fn enqueue_outbox_tx(
             params![id, merged.as_str(), entry.payload_json],
         )?;
     } else {
+        // canonical UTC ISO-8601 (`...T...Z`) like every other table: the caller's
+        // timestamp passes through when present, otherwise SQLite's own clock in
+        // strftime form — never `datetime('now')`'s space-separated variant.
+        let explicit: Option<&str> = if _now_iso.is_empty() {
+            None
+        } else {
+            Some(_now_iso)
+        };
         tx.execute(
             "INSERT INTO sync_outbox (entity_type, entity_id, op, payload_json, attempts, next_retry_at, last_error, created_at)
-             VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, datetime('now'))",
+             VALUES (?1, ?2, ?3, ?4, 0, NULL, NULL, COALESCE(?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')))",
             params![
                 entry.entity_type.as_str(),
                 entry.entity_id,
                 entry.op.as_str(),
-                entry.payload_json
+                entry.payload_json,
+                explicit,
             ],
         )?;
     }
@@ -205,7 +214,9 @@ use rusqlite::OptionalExtension;
 /// local-only items and empty URLs (03-raindrop-sync-spec.md §3).
 fn url_is_syncable(url: &str) -> bool {
     let trimmed = url.trim();
-    !trimmed.is_empty() && !trimmed.starts_with("file://")
+    // ASCII case-insensitive scheme check: `FILE://` is as local-only as `file://`,
+    // and bare `file:` relative forms are excluded alike.
+    !trimmed.is_empty() && !trimmed.to_ascii_lowercase().starts_with("file:")
 }
 
 struct ItemSyncSnapshot {
@@ -521,7 +532,15 @@ pub fn iso8601_add_secs(iso: &str, secs: u64) -> Option<String> {
     let hour: u64 = iso[11..13].parse().ok()?;
     let minute: u64 = iso[14..16].parse().ok()?;
     let second: u64 = iso[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60
+    // Strict civil validation — pre-epoch years underflow the u64 subtraction in
+    // days-from-civil, impossible dates must never normalize silently, and a poisoned
+    // input must degrade to None rather than panic the retry scheduler forever.
+    if year < 1970
+        || day == 0
+        || day > days_in_month(year, month)?
+        || hour > 23
+        || minute > 59
+        || second > 60
     {
         return None;
     }
@@ -533,11 +552,15 @@ pub fn iso8601_add_secs(iso: &str, secs: u64) -> Option<String> {
     let doy = (153 * mp + 2) / 5 + i64::try_from(day).ok()? - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    let unix = u64::try_from(days).ok()?.saturating_mul(86_400)
-        + hour * 3600
-        + minute * 60
-        + second
-        + secs;
+    // checked throughout: `secs` is caller-controlled (a clamped-but-still-large retry
+    // hint) and must never overflow-wrap into a timestamp in the past.
+    let unix = u64::try_from(days)
+        .ok()?
+        .checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)?
+        .checked_add(secs)?;
     // civil-from-days (inverse transform)
     let unix = i64::try_from(unix).ok()?;
     let z = unix / 86_400 + 719468;
@@ -642,13 +665,24 @@ impl StateStore {
     /// the next retry with deterministic capped exponential backoff. `error` must never
     /// contain token material — callers pass classified error text only (client errors
     /// are already structurally token-free).
-    pub fn mark_outbox_retry(&mut self, id: i64, error: &str, now_iso: &str) -> CoreResult<()> {
+    /// Records a failed delivery attempt. `retry_after_secs` carries the server's own
+    /// pacing demand (429 `Retry-After` / rate-reset): it acts as a FLOOR under the
+    /// local exponential ladder — never a reduction of it — and clamps to
+    /// `OUTBOX_RETRY_MAX_SECS` so absurd upstream values cannot schedule weeks out.
+    pub fn mark_outbox_retry(
+        &mut self,
+        id: i64,
+        error: &str,
+        now_iso: &str,
+        retry_after_secs: Option<u64>,
+    ) -> CoreResult<()> {
         let attempts = self
             .outbox_entry(id)?
             .map(|entry| entry.attempts)
             .unwrap_or(0)
             .saturating_add(1);
-        let backoff = outbox_backoff_secs(attempts);
+        let server_floor = retry_after_secs.unwrap_or(0).min(OUTBOX_RETRY_MAX_SECS);
+        let backoff = outbox_backoff_secs(attempts).max(server_floor);
         let next = iso8601_add_secs(now_iso, backoff).ok_or_else(|| {
             CoreError::InvalidInput(format!(
                 "non-canonical ISO timestamp for retry base: {now_iso}"
@@ -814,5 +848,35 @@ impl StateStore {
 
     pub fn set_last_reconcile_at(&mut self, at: &str) -> CoreResult<()> {
         self.set_setting_text("raindrop_last_reconcile_at", at)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_is_syncable;
+
+    /// Scheme matching is ASCII case-insensitive: `FILE://` is as local-only as
+    /// `file://` — a case-sensitive check would let uppercase-scheme locals leak
+    /// upstream (Slice 5A final-fix Block 5).
+    #[test]
+    fn file_scheme_is_excluded_regardless_of_ascii_case() {
+        for local in [
+            "file:///Users/test/local.pdf",
+            "FILE:///Users/test/local.pdf",
+            "File:///Users/test/local.pdf",
+            "file:relative-path",
+            "FILE:relative",
+        ] {
+            assert!(!url_is_syncable(local), "must exclude: {local}");
+        }
+        for remote in [
+            "https://example.com/a",
+            "http://example.com",
+            "https://example.com/file-is-in-the-path",
+        ] {
+            assert!(url_is_syncable(remote), "must include: {remote}");
+        }
+        assert!(!url_is_syncable(""), "empty is never syncable");
+        assert!(!url_is_syncable("   "), "blank is never syncable");
     }
 }
