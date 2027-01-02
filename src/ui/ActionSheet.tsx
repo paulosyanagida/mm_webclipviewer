@@ -1,0 +1,155 @@
+/**
+ * REQ-SHELL-05b / REQ-KBD-03 — shared ActionSheet (mm_2.0_ui `.nw-action-sheet`).
+ *
+ * Bottom-anchored modal action menu for narrow/touch contexts:
+ * - `role="dialog" aria-modal="true"` over a full-screen backdrop (tap closes);
+ * - one action-group card (optional title, row height ≥ 44px, destructive rows
+ *   separated at the bottom with `.is-danger`) plus an independent cancel card;
+ * - focus trap with wrap-around Tab, Escape close that respects IME composition
+ *   and propagation isolation, and focus restoration to the trigger element.
+ */
+import { type KeyboardEvent, type ReactNode, type RefObject, useEffect, useRef } from 'react';
+import { handleFocusTrapKey, isComposingEscape } from './focusTrap';
+
+export interface ActionSheetItem {
+  readonly id: string;
+  readonly label: string;
+  readonly icon?: ReactNode;
+  /** Destructive rows render last, visually separated, in `--status-error`. */
+  readonly danger?: boolean;
+  readonly checked?: boolean;
+  readonly onSelect: () => void;
+}
+
+export interface ActionSheetProps {
+  readonly open: boolean;
+  readonly title?: string;
+  readonly items: readonly ActionSheetItem[];
+  readonly cancelLabel?: string;
+  readonly onClose: () => void;
+  /** Focus restoration target — falls back to the element focused at open time. */
+  readonly triggerRef?: RefObject<HTMLElement | null>;
+  readonly ariaLabel?: string;
+}
+
+export function ActionSheet({
+  open,
+  title,
+  items,
+  cancelLabel = 'キャンセル',
+  onClose,
+  triggerRef,
+  ariaLabel,
+}: ActionSheetProps) {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  // Captured once per open — the element to receive focus back on close.
+  const restoreRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      restoreRef.current =
+        triggerRef?.current ?? (document.activeElement as HTMLElement | null) ?? null;
+      // Initial focus lands on the first action row (cancel when empty).
+      requestAnimationFrame(() => {
+        sheetRef.current?.querySelector<HTMLElement>('.vw-action-item, .vw-action-cancel')?.focus();
+      });
+    }
+    if (!open && wasOpenRef.current) {
+      const target = restoreRef.current;
+      restoreRef.current = null;
+      if (target && document.contains(target)) target.focus();
+    }
+    wasOpenRef.current = open;
+  }, [open, triggerRef]);
+
+  if (!open) return null;
+
+  // Danger rows always render last, separated from normal actions.
+  const ordered = [...items.filter((i) => !i.danger), ...items.filter((i) => i.danger)];
+
+  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === 'Escape') {
+      if (isComposingEscape(e.nativeEvent.keyCode, e.nativeEvent.isComposing)) return;
+      e.preventDefault();
+      // The sheet owns this Escape — the App-level global handler must not race it.
+      e.stopPropagation();
+      onClose();
+      return;
+    }
+    if (e.key === 'Tab' && sheetRef.current) {
+      if (handleFocusTrapKey(sheetRef.current, e.key, e.shiftKey)) e.preventDefault();
+      return;
+    }
+    // Arrow-key row navigation matching the mm_2.0_ui reference contract.
+    const rows = [
+      ...(sheetRef.current?.querySelectorAll<HTMLElement>('.vw-action-item, .vw-action-cancel') ??
+        []),
+    ];
+    if (rows.length === 0) return;
+    const idx = rows.indexOf(document.activeElement as HTMLElement);
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      rows[(idx + 1) % rows.length]?.focus();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      rows[(idx - 1 + rows.length) % rows.length]?.focus();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      rows[0]?.focus();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      rows[rows.length - 1]?.focus();
+    }
+  };
+
+  return (
+    // Backdrop is a plain div — clicks on the backdrop itself (not the card) close.
+    // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: keyboard dismissal is handled inside the sheet; the backdrop is a pointer-only affordance
+    <div
+      className="vw-action-backdrop"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={sheetRef}
+        className="vw-action-sheet"
+        role="dialog"
+        aria-modal="true"
+        aria-label={ariaLabel ?? title ?? '操作メニュー'}
+        onKeyDown={onKeyDown}
+      >
+        <div className="vw-action-group">
+          {title && <div className="vw-action-title">{title}</div>}
+          <div className="vw-action-list">
+            {ordered.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={`vw-action-item${item.danger ? ' is-danger' : ''}`}
+                onClick={() => {
+                  onClose();
+                  item.onSelect();
+                }}
+              >
+                {item.icon}
+                <span className="vw-action-item-label">{item.label}</span>
+                {item.checked && (
+                  <span className="vw-action-check" aria-hidden="true">
+                    ✓
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="vw-action-cancel-wrap">
+          <button type="button" className="vw-action-cancel" onClick={onClose}>
+            {cancelLabel}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

@@ -51,12 +51,21 @@ export interface FloatingPagePillProps {
    * bundles and PDF pages keep the default page wording byte-identically.
    */
   readonly labels?: FloatingPagePillLabels;
+  /**
+   * Narrow/touch tap-HUD override (REQ-DOC-05): while true the pill stays visible
+   * regardless of the idle-fade timer. Mouse-driven 2.5 s fade behavior is
+   * completely unchanged when the flag is off.
+   */
+  readonly forceVisible?: boolean;
 }
 
 const FADE_IDLE_MS = 2500;
 
 export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPagePillProps>(
-  function FloatingPagePill({ currentPage, totalPages, onJump, scrollFocusRef, labels }, ref) {
+  function FloatingPagePill(
+    { currentPage, totalPages, onJump, scrollFocusRef, labels, forceVisible },
+    ref,
+  ) {
     const navLabel = labels?.nav ?? 'ページ送り';
     const prevLabel = labels?.prev ?? '前のページ';
     const nextLabel = labels?.next ?? '次のページ';
@@ -125,7 +134,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
 
     return (
       <nav
-        className={`vw-page-pill${visible || pinned ? ' is-visible' : ''}`}
+        className={`vw-page-pill${visible || pinned || forceVisible ? ' is-visible' : ''}`}
         aria-label={navLabel}
         onMouseEnter={() => {
           setPinned(true);
