@@ -30,6 +30,7 @@ import {
   type RuntimeCapabilities,
   type ThemeMode,
 } from '../core/types/clip';
+import { EpubViewerSurface } from './EpubViewerSurface';
 import { FloatingPagePill, type FloatingPagePillHandle } from './FloatingPagePill';
 import {
   ArrowLeftIcon,
@@ -99,6 +100,16 @@ export interface DocViewerPaneProps {
   readonly pdfJumpTarget: { readonly page: number; readonly seq: number } | null;
   readonly onPdfCurrentPageChange: (page: number) => void;
   readonly onJumpToPdfPage: (page: number) => void;
+  /** EPUB chapter state (Slice 4B, REQ-DOC-04). */
+  readonly epubCurrentChapter: number;
+  readonly epubJumpTarget: {
+    readonly chapter: number;
+    readonly seq: number;
+    readonly fragment?: string | null;
+    readonly focusMarkerId?: string | null;
+  } | null;
+  readonly onEpubCurrentChapterChange: (chapter: number) => void;
+  readonly onJumpToEpubChapter: (chapter: number) => void;
   readonly onUndo: () => void;
   readonly onCopyUrl: (url: string) => void;
   readonly onRevealInFinder?: (itemId: string) => void;
@@ -283,6 +294,10 @@ function DocViewerPaneImpl({
   pdfJumpTarget,
   onPdfCurrentPageChange,
   onJumpToPdfPage,
+  epubCurrentChapter,
+  epubJumpTarget,
+  onEpubCurrentChapterChange,
+  onJumpToEpubChapter,
   onUndo,
   onCopyUrl,
   onRevealInFinder,
@@ -292,6 +307,7 @@ function DocViewerPaneImpl({
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
   const [pdfZoom, setPdfZoom] = useState(100);
   const [pdfNumPages, setPdfNumPages] = useState(1);
+  const [epubNumChapters, setEpubNumChapters] = useState(1);
   const moreRef = useRef<HTMLDivElement>(null);
   const articleRef = useRef<HTMLElement>(null);
   const docScrollRef = useRef<HTMLDivElement>(null);
@@ -306,6 +322,7 @@ function DocViewerPaneImpl({
     if (selectionPopover) setSelectionPopover(null);
     if (pdfZoom !== 100) setPdfZoom(100);
     if (pdfNumPages !== 1) setPdfNumPages(1);
+    if (epubNumChapters !== 1) setEpubNumChapters(1);
   }
 
   const [menuAlignStart, setMenuAlignStart] = useState(false);
@@ -341,6 +358,7 @@ function DocViewerPaneImpl({
 
   const isBundle = item?.format === 'bundle' && bundleChildren.length > 0;
   const isPdf = item?.format === 'pdf';
+  const isEpub = item?.format === 'epub';
   const activeBundleIdx = useMemo(() => {
     if (!isBundle) return 0;
     const idx = bundleChildren.findIndex((c) => c.id === activeBundleChildId);
@@ -385,6 +403,13 @@ function DocViewerPaneImpl({
     !activeBundleChild?.originalHtml;
 
   const pokePill = () => pillRef.current?.poke();
+
+  const handleEpubChapterInfo = (currentChapter: number, totalChapters: number) => {
+    setEpubNumChapters((prev) => (prev === totalChapters ? prev : totalChapters));
+    onEpubCurrentChapterChange(currentChapter);
+    // Chapter interaction keeps the pill alive for coarse-pointer users (REQ-DOC-04).
+    pokePill();
+  };
 
   const handlePdfViewportInfo = (currentPage: number, totalPages: number) => {
     setPdfNumPages((prev) => (prev === totalPages ? prev : totalPages));
@@ -670,6 +695,23 @@ function DocViewerPaneImpl({
         />
       );
     }
+    if (item.format === 'epub') {
+      return (
+        <EpubViewerSurface
+          key={item.id}
+          item={item}
+          markers={markers}
+          jumpTarget={epubJumpTarget}
+          scrollRef={docScrollRef}
+          getOriginalBinary={getOriginalBinary}
+          onChapterInfoChange={handleEpubChapterInfo}
+          onCreateCfiMarker={onCreatePdfRectMarker}
+          onFocusMarker={onFocusMarker}
+          onReassignAnchor={onReassignPdfAnchor}
+          onJumpToChapter={onJumpToEpubChapter}
+        />
+      );
+    }
     if (isHtmlCapable && effectiveDocViewMode === 'html') {
       return <div className="vw-doc-html-wrap">{renderIsolatedHtmlFrame()}</div>;
     }
@@ -688,7 +730,7 @@ function DocViewerPaneImpl({
     <section
       className="vw-pane vw-doc-pane"
       aria-label="本文"
-      onMouseMove={isBundle || isPdf ? pokePill : undefined}
+      onMouseMove={isBundle || isPdf || isEpub ? pokePill : undefined}
     >
       <div className="vw-doc-topbar" role="toolbar" aria-label="文書操作">
         {isNarrow && (
@@ -1057,6 +1099,22 @@ function DocViewerPaneImpl({
               totalPages={pdfNumPages}
               scrollFocusRef={docScrollRef}
               onJump={(page) => onJumpToPdfPage(page)}
+            />
+          )}
+          {isEpub && epubNumChapters > 1 && (
+            <FloatingPagePill
+              key={`epub-pill-${item?.id ?? ''}`}
+              ref={pillRef}
+              currentPage={epubCurrentChapter}
+              totalPages={epubNumChapters}
+              scrollFocusRef={docScrollRef}
+              labels={{
+                nav: '章の移動',
+                prev: '前の章',
+                next: '次の章',
+                input: '章番号',
+              }}
+              onJump={(chapter) => onJumpToEpubChapter(chapter)}
             />
           )}
         </div>

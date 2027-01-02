@@ -27,6 +27,17 @@ export interface FloatingPagePillHandle {
   poke: () => void;
 }
 
+export interface FloatingPagePillLabels {
+  /** nav landmark label — default `ページ送り`. */
+  readonly nav?: string;
+  /** Previous-unit button aria-label/title — default `前のページ`. */
+  readonly prev?: string;
+  /** Next-unit button aria-label/title — default `次のページ`. */
+  readonly next?: string;
+  /** Direct-input aria-label — default `ページ番号`. */
+  readonly input?: string;
+}
+
 export interface FloatingPagePillProps {
   /** 1-based current page, kept in sync with the scroll position by the host. */
   readonly currentPage: number;
@@ -35,12 +46,21 @@ export interface FloatingPagePillProps {
   readonly onJump: (oneBasedPage: number, restoreScrollFocus: boolean) => void;
   /** `.vw-doc-scroll` element receiving focus back after keyboard commits. */
   readonly scrollFocusRef: RefObject<HTMLElement | null>;
+  /**
+   * Unit wording overrides (REQ-DOC-04) — EPUB chapters pass 「前の章」etc. while
+   * bundles and PDF pages keep the default page wording byte-identically.
+   */
+  readonly labels?: FloatingPagePillLabels;
 }
 
 const FADE_IDLE_MS = 2500;
 
 export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPagePillProps>(
-  function FloatingPagePill({ currentPage, totalPages, onJump, scrollFocusRef }, ref) {
+  function FloatingPagePill({ currentPage, totalPages, onJump, scrollFocusRef, labels }, ref) {
+    const navLabel = labels?.nav ?? 'ページ送り';
+    const prevLabel = labels?.prev ?? '前のページ';
+    const nextLabel = labels?.next ?? '次のページ';
+    const inputLabel = labels?.input ?? 'ページ番号';
     const [visible, setVisible] = useState(true);
     const [pinned, setPinned] = useState(false);
     const [pageDraft, setPageDraft] = useState<string | null>(null);
@@ -106,7 +126,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
     return (
       <nav
         className={`vw-page-pill${visible || pinned ? ' is-visible' : ''}`}
-        aria-label="ページ送り"
+        aria-label={navLabel}
         onMouseEnter={() => {
           setPinned(true);
           setVisible(true);
@@ -123,8 +143,8 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
           type="button"
           className="vw-ib"
           disabled={currentPage <= 1}
-          aria-label="前のページ"
-          title="前のページ"
+          aria-label={prevLabel}
+          title={prevLabel}
           onClick={() => onJump(clampPageNumber(currentPage - 1, totalPages), false)}
         >
           <ChevronLeftIcon size={12} />
@@ -133,7 +153,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
           type="text"
           inputMode="numeric"
           className="vw-page-input"
-          aria-label="ページ番号"
+          aria-label={inputLabel}
           value={pageDraft ?? String(currentPage)}
           onFocus={() => {
             setPinned(true);
@@ -156,8 +176,8 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
           type="button"
           className="vw-ib"
           disabled={currentPage >= totalPages}
-          aria-label="次のページ"
-          title="次のページ"
+          aria-label={nextLabel}
+          title={nextLabel}
           onClick={() => onJump(clampPageNumber(currentPage + 1, totalPages), false)}
         >
           <ChevronRightIcon size={12} />

@@ -1,5 +1,7 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { isEpubCfiAnchor } from '../core/epub/epubCfi';
+import type { EpubTocNode } from '../core/epub/epubPath';
 import {
   serializeQuotationMarkdown,
   stripQuotationMetaForClipboard,
@@ -24,6 +26,7 @@ import type {
   ExternalNoteConflict,
   SaveNoteOptions,
 } from '../state/useViewerController';
+import { loadEpubDocument } from './epub/epubDocumentCache';
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -116,6 +119,11 @@ export interface InspectorPaneProps {
   readonly getOriginalBinary?: (itemId: string) => Promise<Uint8Array | null>;
   readonly pdfCurrentPage?: number;
   readonly onJumpToPdfPage?: (page: number) => void;
+  /** EPUB 3-level TOC wiring (REQ-INSP-02 outline-tab integration, Slice 4B). */
+  readonly epubCurrentChapter?: number;
+  readonly onJumpToEpubChapter?: (chapter: number, opts?: { fragment?: string | null }) => void;
+  /** Quote-click anchor jump dispatch (EPUB CFI cross-chapter jumps, Slice 4B). */
+  readonly onQuoteAnchorJump?: (marker: Marker) => void;
   readonly onCheckExternalNoteChange: (
     itemId: string,
     viewerDraft: string,
@@ -134,6 +142,8 @@ interface QuoteCardProps {
   readonly onChangeColor: (color: MarkerColor) => void;
   readonly onSaveQuoteNote: (note: string) => Promise<boolean> | boolean;
   readonly onDelete: () => void;
+  /** Jump to the in-document anchor (PDF rect / EPUB CFI) — absent for plain quotes. */
+  readonly onJumpToAnchor?: (() => void) | undefined;
 }
 
 function QuoteCard({
@@ -143,6 +153,7 @@ function QuoteCard({
   onChangeColor,
   onSaveQuoteNote,
   onDelete,
+  onJumpToAnchor,
 }: QuoteCardProps) {
   const [showAllColors, setShowAllColors] = useState(false);
   const [editingNote, setEditingNote] = useState(false);
@@ -337,7 +348,19 @@ function QuoteCard({
           </div>
         </div>
 
-        <blockquote className="vw-qquote">{marker.quote}</blockquote>
+        {onJumpToAnchor ? (
+          <button
+            type="button"
+            className="vw-qquote vw-qquote-jump"
+            aria-label="本文内の引用位置へ移動"
+            title="本文内の引用位置へ移動"
+            onClick={onJumpToAnchor}
+          >
+            {marker.quote}
+          </button>
+        ) : (
+          <blockquote className="vw-qquote">{marker.quote}</blockquote>
+        )}
 
         {/* Restored inline Quote Note UI (ADR-02): silent when empty, understated when populated */}
         {editingNote ? (
@@ -427,6 +450,9 @@ export function InspectorPane({
   getOriginalBinary,
   pdfCurrentPage,
   onJumpToPdfPage,
+  epubCurrentChapter,
+  onJumpToEpubChapter,
+  onQuoteAnchorJump,
   onCheckExternalNoteChange,
   onResolveExternalConflict,
   onOpenExternalEditor,
@@ -451,6 +477,24 @@ export function InspectorPane({
   const [collapsedOutlineIds, setCollapsedOutlineIds] = useState<Readonly<Record<string, boolean>>>(
     {},
   );
+
+  // EPUB TOC (REQ-INSP-02, Slice 4B): the outline tab shares the parsed package with the
+  // reader surface through the document cache — no double parse, no double binary read.
+  const [epubToc, setEpubToc] = useState<readonly EpubTocNode[] | null>(null);
+  useEffect(() => {
+    setEpubToc(null);
+    if (item.format !== 'epub' || !getOriginalBinary) return;
+    let cancelled = false;
+    void (async () => {
+      const bytes = await getOriginalBinary(item.id);
+      if (cancelled || !bytes) return;
+      const result = await loadEpubDocument(item.id, bytes);
+      if (!cancelled && result.ok) setEpubToc(result.document.pkg.toc);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [item.id, item.format, getOriginalBinary]);
 
   // Links tab combobox state (REQ-INSP-05)
   const [linkPickerOpen, setLinkPickerOpen] = useState(false);
@@ -688,6 +732,7 @@ export function InspectorPane({
                 className="vw-toc-chevron"
                 aria-expanded={isExpanded}
                 aria-label={`${node.text}を${isExpanded ? '折りたたむ' : '展開'}`}
+                title={`${node.text}を${isExpanded ? '折りたたむ' : '展開'}`}
                 onClick={() => toggleOutlineCollapse(node.id)}
               >
                 {isExpanded ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
@@ -705,6 +750,65 @@ export function InspectorPane({
           </div>
           {hasChildren && isExpanded && (
             <div className="vw-indent-guides">{renderOutlineNodes(node.children)}</div>
+          )}
+        </Fragment>
+      );
+    });
+
+  // First preorder node pointing at the current chapter carries aria-current — the
+  // contract is singular even when several entries address the same chapter.
+  const epubAriaCurrentKey = (() => {
+    if (!epubToc || epubCurrentChapter === undefined) return null;
+    let found: string | null = null;
+    const walk = (nodes: readonly EpubTocNode[], prefix: string) => {
+      for (let i = 0; i < nodes.length; i++) {
+        const node = nodes[i];
+        if (!node) continue;
+        const key = `${prefix}-${i}`;
+        if (found === null && node.chapterIndex + 1 === epubCurrentChapter) found = key;
+        walk(node.children, key);
+      }
+    };
+    walk(epubToc, 'epub-toc');
+    return found;
+  })();
+
+  const renderEpubTocNodes = (nodes: readonly EpubTocNode[], prefix: string) =>
+    nodes.map((node, i) => {
+      const key = `${prefix}-${i}`;
+      const hasChildren = node.children.length > 0;
+      const isExpanded = !collapsedOutlineIds[key];
+      const isCurrent = key === epubAriaCurrentKey;
+      return (
+        <Fragment key={key}>
+          <div className={`vw-toc-row is-l${node.level}`}>
+            {hasChildren ? (
+              <button
+                type="button"
+                className="vw-toc-chevron"
+                aria-expanded={isExpanded}
+                aria-label={`${node.label}を${isExpanded ? '折りたたむ' : '展開'}`}
+                title={`${node.label}を${isExpanded ? '折りたたむ' : '展開'}`}
+                onClick={() => toggleOutlineCollapse(key)}
+              >
+                {isExpanded ? <ChevronDownIcon size={11} /> : <ChevronRightIcon size={11} />}
+              </button>
+            ) : (
+              <span className="vw-toc-spacer" aria-hidden="true" />
+            )}
+            <button
+              type="button"
+              className={`vw-toc-item is-l${node.level}`}
+              aria-current={isCurrent ? 'location' : undefined}
+              onClick={() =>
+                onJumpToEpubChapter?.(node.chapterIndex + 1, { fragment: node.fragment })
+              }
+            >
+              {node.label}
+            </button>
+          </div>
+          {hasChildren && isExpanded && (
+            <div className="vw-indent-guides">{renderEpubTocNodes(node.children, key)}</div>
           )}
         </Fragment>
       );
@@ -998,6 +1102,11 @@ export function InspectorPane({
               onChangeColor={(color) => void onUpdateMarkerColor(item.id, marker.id, color)}
               onSaveQuoteNote={(nextNote) => onUpdateMarkerNote(item.id, marker.id, nextNote)}
               onDelete={() => void onDeleteMarker(item.id, marker.id)}
+              onJumpToAnchor={
+                onQuoteAnchorJump && isEpubCfiAnchor(marker.anchor)
+                  ? () => onQuoteAnchorJump(marker)
+                  : undefined
+              }
             />
           ))}
         </div>
@@ -1272,6 +1381,14 @@ export function InspectorPane({
               getOriginalBinary={getOriginalBinary}
               onJumpToPage={onJumpToPdfPage}
             />
+          ) : item.format === 'epub' && epubToc ? (
+            <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン">
+              {renderEpubTocNodes(epubToc, 'epub-toc')}
+            </div>
+          ) : item.format === 'epub' ? (
+            // Parse in flight or degraded book — the tree appears when ready and the
+            // markdown outline never masquerades as the EPUB navigation.
+            <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン" />
           ) : (
             <div className="vw-toc-tree" role="tree" aria-label="文書アウトライン">
               {renderOutlineNodes(outlineTree)}
