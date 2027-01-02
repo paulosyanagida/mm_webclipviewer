@@ -8,7 +8,7 @@
  * else (media, documents, external anything) is removed.
  */
 import DOMPurify from 'dompurify';
-import { resolveArchivePath } from './epubParser';
+import { resolveArchivePath } from '../../core/epub/epubPath';
 
 const FORBIDDEN_TAGS = [
   'script',

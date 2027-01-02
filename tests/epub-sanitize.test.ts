@@ -3,7 +3,7 @@
  * Red phase: src/core/epub/epubSanitize.ts does not exist yet.
  */
 import { describe, expect, it } from 'vitest';
-import { sanitizeChapterHtml } from '../src/core/epub/epubSanitize';
+import { sanitizeChapterHtml } from '../src/ui/epub/epubSanitize';
 
 /** Resolver that maps any in-archive path to a deterministic fake blob URL. */
 const fakeResolve = (archivePath: string) => `blob:fake/${archivePath}`;

@@ -1,8 +1,8 @@
 import type { KeyboardEvent, ReactNode } from 'react';
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { isEpubCfiAnchor } from '../core/epub/epubCfi';
-import { loadEpubDocument } from '../core/epub/epubDocumentCache';
-import type { EpubTocNode } from '../core/epub/epubParser';
+import { loadEpubDocument } from './epub/epubDocumentCache';
+import type { EpubTocNode } from '../core/epub/epubPath';
 import {
   serializeQuotationMarkdown,
   stripQuotationMetaForClipboard,

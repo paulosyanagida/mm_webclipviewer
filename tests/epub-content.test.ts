@@ -4,7 +4,7 @@
  * Red phase: src/core/epub/epubContent.ts does not exist yet.
  */
 import { describe, expect, it } from 'vitest';
-import { prepareChapterHtml } from '../src/core/epub/epubContent';
+import { prepareChapterHtml } from '../src/ui/epub/epubContent';
 import { openZipArchive } from '../src/core/epub/zipReader';
 import { generateEpubFixture } from './helpers/epubFixture';
 

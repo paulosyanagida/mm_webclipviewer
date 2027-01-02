@@ -7,7 +7,7 @@
 import { render, screen, waitFor } from '@testing-library/react';
 import { createRef } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { clearEpubDocumentCacheForTests } from '../src/core/epub/epubDocumentCache';
+import { clearEpubDocumentCacheForTests } from '../src/ui/epub/epubDocumentCache';
 import type { ClipItem } from '../src/core/types/clip';
 import { EpubViewerSurface } from '../src/ui/EpubViewerSurface';
 import { generateCorruptEpub, generateEpubFixture } from './helpers/epubFixture';

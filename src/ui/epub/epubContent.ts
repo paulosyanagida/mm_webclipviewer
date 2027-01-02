@@ -7,9 +7,9 @@
  * owns the returned object URLs and revokes them on chapter/item switch and
  * unmount — nothing here retains global state.
  */
-import { resolveArchivePath } from './epubParser';
+import { resolveArchivePath } from '../../core/epub/epubPath';
+import type { ZipArchive } from '../../core/epub/zipReader';
 import { sanitizeChapterHtml } from './epubSanitize';
-import type { ZipArchive } from './zipReader';
 
 export interface PreparedChapter {
   /** Sanitized body HTML with in-archive images pointing at object URLs. */

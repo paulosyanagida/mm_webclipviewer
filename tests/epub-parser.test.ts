@@ -3,7 +3,7 @@
  * Red phase: src/core/epub/epubParser.ts does not exist yet.
  */
 import { describe, expect, it } from 'vitest';
-import { parseEpubPackage } from '../src/core/epub/epubParser';
+import { parseEpubPackage } from '../src/ui/epub/epubParser';
 import { openZipArchive } from '../src/core/epub/zipReader';
 import { generateCorruptEpub, generateEpubFixture } from './helpers/epubFixture';
 

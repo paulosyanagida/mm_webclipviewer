@@ -4,14 +4,9 @@
  * Red phase: src/core/epub/epubCfi.ts does not exist yet.
  */
 import { describe, expect, it } from 'vitest';
-import {
-  cfiFromTextPosition,
-  encodeEpubCfi,
-  isEpubCfiAnchor,
-  parseEpubCfi,
-  resolveEpubCfiTextPosition,
-} from '../src/core/epub/epubCfi';
+import { encodeEpubCfi, isEpubCfiAnchor, parseEpubCfi } from '../src/core/epub/epubCfi';
 import { parseQuotationMarkdown, serializeQuotationMarkdown } from '../src/core/markdown/companion';
+import { cfiFromTextPosition, resolveEpubCfiTextPosition } from '../src/ui/epub/epubCfiDom';
 
 describe('epubCfi — encode/parse round-trip', () => {
   it('round-trips a structured location', () => {

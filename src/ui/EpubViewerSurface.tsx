@@ -23,14 +23,10 @@ import {
   useRef,
   useState,
 } from 'react';
-import {
-  cfiFromTextPosition,
-  isEpubCfiAnchor,
-  parseEpubCfi,
-  resolveEpubCfiTextPosition,
-} from '../core/epub/epubCfi';
-import { prepareChapterHtml } from '../core/epub/epubContent';
-import { loadEpubDocument } from '../core/epub/epubDocumentCache';
+import { isEpubCfiAnchor, parseEpubCfi } from '../core/epub/epubCfi';
+import { prepareChapterHtml } from './epub/epubContent';
+import { cfiFromTextPosition, resolveEpubCfiTextPosition } from './epub/epubCfiDom';
+import { loadEpubDocument } from './epub/epubDocumentCache';
 import { type ClipItem, MARKER_COLORS, type Marker, type MarkerColor } from '../core/types/clip';
 import { COLOR_LABELS } from './LeftNav';
 

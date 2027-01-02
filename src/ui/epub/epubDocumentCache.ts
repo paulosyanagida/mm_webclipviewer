@@ -8,8 +8,9 @@
  * engine, nothing here owns a worker). Capacity is deliberately small so memory
  * pressure from large books stays bounded.
  */
-import { type EpubPackage, parseEpubPackage } from './epubParser';
-import { openZipArchive, type ZipArchive } from './zipReader';
+import type { EpubPackage } from '../../core/epub/epubPath';
+import { openZipArchive, type ZipArchive } from '../../core/epub/zipReader';
+import { parseEpubPackage } from './epubParser';
 
 export interface LoadedEpub {
   readonly pkg: EpubPackage;

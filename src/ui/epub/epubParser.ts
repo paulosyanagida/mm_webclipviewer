@@ -7,30 +7,18 @@
  * fail-closed — corrupt or non-EPUB archives return null rather than throwing so the
  * viewer can degrade to extracted text (REQ-INGEST-03).
  */
-import type { ZipArchive } from './zipReader';
 
-export interface EpubTocNode {
-  readonly label: string;
-  /** Spine index of the chapter this node points at. */
-  readonly chapterIndex: number;
-  /** Fragment within the chapter document, without the leading '#'. */
-  readonly fragment: string | null;
-  readonly level: 1 | 2 | 3;
-  readonly children: readonly EpubTocNode[];
-}
+import {
+  decodePathComponent,
+  type EpubChapter,
+  type EpubPackage,
+  type EpubTocNode,
+  resolveArchivePath,
+  splitFragment,
+} from '../../core/epub/epubPath';
+import type { ZipArchive } from '../../core/epub/zipReader';
 
-export interface EpubChapter {
-  readonly index: number;
-  /** Resolved path inside the archive, e.g. `OEBPS/ch1.xhtml`. */
-  readonly href: string;
-  readonly title: string;
-}
-
-export interface EpubPackage {
-  readonly title: string;
-  readonly chapters: readonly EpubChapter[];
-  readonly toc: readonly EpubTocNode[];
-}
+export type { EpubChapter, EpubPackage, EpubTocNode } from '../../core/epub/epubPath';
 
 function parseXml(text: string): Document | null {
   try {
@@ -46,38 +34,6 @@ function parseXml(text: string): Document | null {
 function dirOf(path: string): string {
   const idx = path.lastIndexOf('/');
   return idx < 0 ? '' : path.slice(0, idx);
-}
-
-/** Resolves a relative reference against an archive-internal base directory. */
-export function resolveArchivePath(baseDir: string, href: string): string {
-  const joined = baseDir ? `${baseDir}/${href}` : href;
-  const parts = joined.split('/');
-  const out: string[] = [];
-  for (const part of parts) {
-    if (part === '' || part === '.') continue;
-    if (part === '..') {
-      // Clamping at the archive root — a reference escaping the package is simply
-      // unresolvable and never matches a chapter.
-      out.pop();
-      continue;
-    }
-    out.push(part);
-  }
-  return out.join('/');
-}
-
-function splitFragment(ref: string): { path: string; fragment: string | null } {
-  const idx = ref.indexOf('#');
-  if (idx < 0) return { path: ref, fragment: null };
-  return { path: ref.slice(0, idx), fragment: ref.slice(idx + 1) || null };
-}
-
-function decodePathComponent(path: string): string {
-  try {
-    return decodeURIComponent(path);
-  } catch {
-    return path;
-  }
 }
 
 function findTocNavElement(doc: Document): Element | null {
