@@ -5,6 +5,7 @@ import { normalizeCanonicalUrl } from '../core/ingest/ingestLogic';
 import { hashTextDeterministic, parseWebclipPatch } from '../core/patch/patchMerge';
 import type { BackendPort } from '../core/ports/backend';
 import { parseSearchQuery, removeSearchOperatorToken } from '../core/query/search';
+import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import {
   type AppSettings,
   type BackupResult,
@@ -42,7 +43,6 @@ import {
   type ThemeMode,
   type WebclipPatch,
 } from '../core/types/clip';
-import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import {
   clearUndoStack,
   createUndoStack,
@@ -1864,7 +1864,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     async (itemId: string) => {
       if (!backend) return;
       const item = await backend.getItem(itemId);
-      if (!item || !item.unread || item.trashedAt) return;
+      if (!item?.unread || item.trashedAt) return;
       await backend.setItemsRead([itemId], false);
       await refreshList();
     },

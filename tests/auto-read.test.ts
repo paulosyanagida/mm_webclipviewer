@@ -19,15 +19,13 @@ describe('core/reading purity (ADR-06)', () => {
     for (const file of files) {
       const src = readFileSync(`src/core/reading/${file}`, 'utf8');
       // Strip comments before scanning (epub-core-purity pattern).
-      const stripped = src
-        .replace(/\/\*[\s\S]*?\*\//g, '')
-        .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+      const stripped = src.replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:])\/\/[^\n]*/g, '$1');
       for (const pattern of [
         /\bdocument\b/,
         /\bwindow\b/,
         /\blocalStorage\b/,
         /HTMLElement/,
-        /\@tauri-apps/,
+        /@tauri-apps/,
       ]) {
         expect(pattern.test(stripped), `${file} must not reference ${pattern}`).toBe(false);
       }

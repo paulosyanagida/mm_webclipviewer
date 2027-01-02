@@ -43,7 +43,7 @@ function findTocNavElement(doc: Document): Element | null {
   for (const nav of Array.from(doc.getElementsByTagName('nav'))) {
     const type =
       nav.getAttribute('epub:type') ?? nav.getAttributeNS?.('http://www.idpf.org/2007/ops', 'type');
-    if (type && type.split(/\s+/).includes('toc')) return nav;
+    if (type?.split(/\s+/).includes('toc')) return nav;
   }
   // Single-nav documents are the toc by construction.
   const navs = doc.getElementsByTagName('nav');

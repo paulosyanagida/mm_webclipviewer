@@ -86,13 +86,11 @@ export interface AutoReadSettingsPatch {
  * (pre-4D payloads), non-boolean, and out-of-range values. Defaults are always the
  * safe direction: master OFF, delay 3s, scroll-end ON (inert while master is OFF).
  */
-export function normalizeAutoReadSettings(
-  raw: {
-    readonly autoMarkRead?: unknown;
-    readonly autoMarkReadDelaySec?: unknown;
-    readonly autoMarkReadOnScrollEnd?: unknown;
-  },
-): AutoReadSettingsPatch {
+export function normalizeAutoReadSettings(raw: {
+  readonly autoMarkRead?: unknown;
+  readonly autoMarkReadDelaySec?: unknown;
+  readonly autoMarkReadOnScrollEnd?: unknown;
+}): AutoReadSettingsPatch {
   return {
     autoMarkRead: raw.autoMarkRead === true || raw.autoMarkRead === 'yes',
     autoMarkReadDelaySec: clampAutoMarkReadDelaySec(

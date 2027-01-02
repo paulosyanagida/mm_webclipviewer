@@ -1,4 +1,5 @@
 import { Channel, type InvokeArgs, type InvokeOptions, invoke } from '@tauri-apps/api/core';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   type AppSettings,
   type BackupResult,
@@ -24,7 +25,6 @@ import {
   type PatchApplyReport,
   type WebclipPatch,
 } from '../../core/types/clip';
-import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 
 /**
  * Typed Tauri 2 Read/Write IPC bindings & runtime boundary validators (Phase 1A + 2A + 2B + 3).

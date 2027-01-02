@@ -1,5 +1,6 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { formatSizeLabel } from '../core/ingest/ingestLogic';
+import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import type {
   AppSettings,
   BackupResult,
@@ -9,7 +10,6 @@ import type {
   RuntimeCapabilities,
   ThemeMode,
 } from '../core/types/clip';
-import { clampAutoMarkReadDelaySec } from '../core/reading/autoRead';
 import { sanitizeReadingFontCustom } from '../core/types/clip';
 import { isReadingFontInstalled } from '../state/readingFont';
 import { CloseIcon, DownloadIcon } from './icons';

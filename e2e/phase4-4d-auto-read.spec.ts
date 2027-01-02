@@ -34,10 +34,7 @@ function rowOf(page: Page, title: string) {
 }
 
 async function unreadCount(page: Page): Promise<number> {
-  const count = page
-    .locator('.vw-nav-item', { hasText: '未読' })
-    .locator('.vw-count')
-    .first();
+  const count = page.locator('.vw-nav-item', { hasText: '未読' }).locator('.vw-count').first();
   if ((await count.count()) === 0) return 0;
   return Number.parseInt((await count.textContent()) ?? '0', 10);
 }
@@ -166,10 +163,9 @@ for (const target of TARGETS) {
       // Scroll to the bottom — scroll-end must fire within a few seconds, long
       // before the 30s dwell timer could possibly explain the transition.
       await scrollArticleToEnd(page);
-      await expect(row, 'scroll-end marks read far ahead of the 30s dwell').toHaveClass(
-        /is-read/,
-        { timeout: 5000 },
-      );
+      await expect(row, 'scroll-end marks read far ahead of the 30s dwell').toHaveClass(/is-read/, {
+        timeout: 5000,
+      });
     });
 
     test('4d-3: narrow 390px coarse hit targets + overflow matrix + list-only never fires', async ({
@@ -195,14 +191,10 @@ for (const target of TARGETS) {
         const label = page.locator(`label:has(${id})`);
         const box = await label.boundingBox();
         expect(box, `${id} label has a bounding box`).not.toBeNull();
-        expect(
-          box?.height ?? 0,
-          `${id} coarse hit target height ≥ 44px`,
-        ).toBeGreaterThanOrEqual(44);
-        expect(
-          box?.width ?? 0,
-          `${id} coarse hit target width ≥ 44px`,
-        ).toBeGreaterThanOrEqual(44);
+        expect(box?.height ?? 0, `${id} coarse hit target height ≥ 44px`).toBeGreaterThanOrEqual(
+          44,
+        );
+        expect(box?.width ?? 0, `${id} coarse hit target width ≥ 44px`).toBeGreaterThanOrEqual(44);
       }
 
       // Overflow matrix — real theme switching through the persisted settings.

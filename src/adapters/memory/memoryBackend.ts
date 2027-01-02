@@ -7,7 +7,6 @@ import {
   normalizeCanonicalUrl,
   sanitizeSvgContent,
 } from '../../core/ingest/ingestLogic';
-import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   buildWebclipPatch,
   hashTextDeterministic,
@@ -27,6 +26,7 @@ import {
   buildNormalizedSearchFields,
   type NormalizedClipSearchFields,
 } from '../../core/query/search';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   type AppSettings,
   type BackupResult,

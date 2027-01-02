@@ -129,6 +129,50 @@ describe('ADR-06 automatic read marking — controller integration', () => {
     expect(await unreadOf(backend, UNREAD_A)).toBe(false);
   }, 8000);
 
+  it('unread nav browsing: automatic marking behaves identically to manual marking (no blanking)', async () => {
+    // ADR-06 safety contract: firing inside the unread-only nav must follow the
+    // EXACT same selection-retention path as a manual mark — and the reading
+    // surface must never blank out. Proven by direct comparison of both paths.
+
+    // Path A — automatic fire in the unread nav.
+    const auto = boot();
+    await waitFor(() => expect(auto.result.current.state.selectedId).toBe(UNREAD_A));
+    act(() => auto.result.current.actions.setNav('unread'));
+    await act(async () => {
+      await auto.result.current.actions.updateSettings({
+        autoMarkRead: true,
+        autoMarkReadDelaySec: 1,
+      });
+    });
+    await waitFor(() => expect(unreadOf(auto.backend, UNREAD_A)).resolves.toBe(false), {
+      timeout: 3000,
+    });
+    await waitFor(() => expect(auto.result.current.state.selectionBusy).toBe(false));
+    const autoOutcome = {
+      selectedId: auto.result.current.state.selectedId,
+      selectedItemId: auto.result.current.state.selectedItem?.id ?? null,
+    };
+    auto.unmount();
+
+    // Path B — manual toggle in the identical scenario.
+    const manual = boot();
+    await waitFor(() => expect(manual.result.current.state.selectedId).toBe(UNREAD_A));
+    act(() => manual.result.current.actions.setNav('unread'));
+    await act(async () => {
+      await manual.result.current.actions.toggleRead(UNREAD_A);
+    });
+    await waitFor(() => expect(manual.result.current.state.selectionBusy).toBe(false));
+    const manualOutcome = {
+      selectedId: manual.result.current.state.selectedId,
+      selectedItemId: manual.result.current.state.selectedItem?.id ?? null,
+    };
+    manual.unmount();
+
+    // Identical outcomes — and neither path leaves a blank reader.
+    expect(autoOutcome).toEqual(manualOutcome);
+    expect(autoOutcome.selectedItemId, 'reading surface never blanks after auto-marking').not.toBeNull();
+  }, 14000);
+
   it('never fires for trash items', async () => {
     const { result, backend } = boot();
     await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_A));

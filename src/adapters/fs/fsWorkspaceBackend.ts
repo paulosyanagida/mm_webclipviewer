@@ -23,7 +23,6 @@ import {
   sanitizeSlug,
   sanitizeSvgContent,
 } from '../../core/ingest/ingestLogic';
-import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   formatNoteForDisk,
   parseQuotationMarkdown,
@@ -45,6 +44,7 @@ import {
   buildNormalizedSearchFields,
   type NormalizedClipSearchFields,
 } from '../../core/query/search';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   type AppSettings,
   type BackupResult,

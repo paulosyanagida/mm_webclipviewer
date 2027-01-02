@@ -4097,7 +4097,7 @@ dialog.vw-alert-dialog::backdrop {
   font-size: var(--typescale-ui-body-size, 13px);
 }
 
-.vw-settings-check input[type='checkbox'] {
+.vw-settings-check input[type="checkbox"] {
   width: 18px;
   height: 18px;
   margin: 0;
@@ -4105,7 +4105,7 @@ dialog.vw-alert-dialog::backdrop {
   flex-shrink: 0;
 }
 
-.vw-settings-check input[type='checkbox']:disabled {
+.vw-settings-check input[type="checkbox"]:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -4115,7 +4115,7 @@ dialog.vw-alert-dialog::backdrop {
     min-height: 44px;
   }
 
-  .vw-settings-check input[type='checkbox'] {
+  .vw-settings-check input[type="checkbox"] {
     width: 22px;
     height: 22px;
   }

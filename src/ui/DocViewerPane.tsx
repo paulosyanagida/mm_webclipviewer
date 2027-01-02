@@ -14,6 +14,7 @@ import {
   type RenderedDocBlock,
   splitTextByMarkers,
 } from '../core/markdown/renderMarkdown';
+import { isScrolledToEnd } from '../core/reading/autoRead';
 import {
   buildDesktopClipProtocolUrl,
   buildIsolatedHtmlSrcdoc,
@@ -58,7 +59,6 @@ import {
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { PdfViewerSurface } from './PdfViewerSurface';
-import { isScrolledToEnd } from '../core/reading/autoRead';
 import { useDocStageInteractions } from './useDocStageInteractions';
 
 const PRIMARY_PICKER_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
@@ -901,12 +901,15 @@ function DocViewerPaneImpl({
     const onScrollCapture = (event: Event) => {
       const el = event.target;
       if (!(el instanceof HTMLElement)) return;
-      if (!isScrolledToEnd({
-        scrollTop: el.scrollTop,
-        clientHeight: el.clientHeight,
-        scrollHeight: el.scrollHeight,
-        thresholdPx: 24,
-      })) return;
+      if (
+        !isScrolledToEnd({
+          scrollTop: el.scrollTop,
+          clientHeight: el.clientHeight,
+          scrollHeight: el.scrollHeight,
+          thresholdPx: 24,
+        })
+      )
+        return;
       if (isBundle) {
         const last = bundleChildren[bundleChildren.length - 1];
         if (last && activeBundleChild?.id !== last.id) return;
@@ -925,10 +928,14 @@ function DocViewerPaneImpl({
 
   // Reset multi-page position knowledge on article switch — a stale "last page"
   // report from the previous article must never satisfy the gate for the next one.
+  const autoReadPositionItemRef = useRef<string | null>(null);
   useEffect(() => {
+    const currentId = item?.id ?? null;
+    if (autoReadPositionItemRef.current === currentId) return;
+    autoReadPositionItemRef.current = currentId;
     pdfViewportInfoRef.current = { current: 0, total: 0 };
     epubChapterInfoRef.current = { current: 0, total: 0 };
-  }, [item?.id]);
+  }, [item]);
 
   // Edge arrows render in single-document contexts only (REQ-DOC-05):
   // wide fullscreen reader or narrow single-column detail.
