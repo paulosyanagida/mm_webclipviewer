@@ -516,7 +516,7 @@ export function SettingsDialog({
 
                 <div className="vw-settings-row">
                   <span className="vw-settings-label" id="vw-set-autoread-label">
-                    自動既読（ADR-06）
+                    自動既読
                   </span>
                   <label className="vw-settings-check" htmlFor="vw-set-autoread">
                     <input

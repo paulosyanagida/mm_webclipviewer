@@ -170,7 +170,10 @@ describe('ADR-06 automatic read marking — controller integration', () => {
 
     // Identical outcomes — and neither path leaves a blank reader.
     expect(autoOutcome).toEqual(manualOutcome);
-    expect(autoOutcome.selectedItemId, 'reading surface never blanks after auto-marking').not.toBeNull();
+    expect(
+      autoOutcome.selectedItemId,
+      'reading surface never blanks after auto-marking',
+    ).not.toBeNull();
   }, 14000);
 
   it('never fires for trash items', async () => {
