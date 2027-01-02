@@ -117,7 +117,8 @@ impl TokenBucket {
         let elapsed_ms = now_ms - self.last_refill_ms;
         // milli-tokens per millisecond = rate_per_minute * 1000 / 60_000 = rate / 60.
         // Truncation only ever under-mints, which is the safe direction for rate control.
-        let minted = i64::try_from(elapsed_ms).unwrap_or(i64::MAX)
+        let minted = i64::try_from(elapsed_ms)
+            .unwrap_or(i64::MAX)
             .saturating_mul(i64::from(self.rate_per_minute))
             / 60;
         self.available_milli = self
@@ -312,7 +313,5 @@ fn parse_http_date_unix(value: &str) -> Option<u64> {
     let doy = (153 * mp + 2) / 5 + i64::try_from(day).ok()? - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(
-        u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second,
-    )
+    Some(u64::try_from(days).ok()? * 86_400 + hour * 3600 + minute * 60 + second)
 }

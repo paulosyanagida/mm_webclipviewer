@@ -247,10 +247,7 @@ fn lock_workspace(
 }
 
 fn compute_raindrop_sync_status(state: &WorkspaceState) -> Result<RaindropSyncStatus, String> {
-    let configured = state
-        .token_store
-        .has_token()
-        .map_err(|e| e.to_string())?;
+    let configured = state.token_store.has_token().map_err(|e| e.to_string())?;
     let ws = lock_workspace(state)?;
     let store = ws.state();
     let history = store
@@ -320,10 +317,7 @@ pub fn clear_raindrop_token(
 pub fn test_raindrop_connection(
     state: State<'_, WorkspaceState>,
 ) -> Result<RaindropConnectionTestResult, String> {
-    let token = state
-        .token_store
-        .get_token()
-        .map_err(|e| e.to_string())?;
+    let token = state.token_store.get_token().map_err(|e| e.to_string())?;
     match token {
         Some(secret) => Ok(probe_raindrop_connection(&secret)),
         None => Ok(RaindropConnectionTestResult {
@@ -981,12 +975,11 @@ mod tests {
     use webclip_core::raindrop::token::InMemoryTokenStore;
 
     use super::{
-        LibraryWorkspace, RaindropSyncStatus, SetRaindropTokenOutcome, WorkspaceState,
-        append_ingest_asset_chunk, begin_ingest_asset, clear_raindrop_token,
-        collect_system_font_families, discard_ingest_asset, find_item_positions_in_query,
-        get_index_rebuild_status, get_raindrop_sync_status, get_items_by_ids, ingest_clip,
-        query_item_ids, query_items_page, read_clip_binary, search_link_candidates,
-        set_raindrop_token, start_index_rebuild, test_raindrop_connection,
+        LibraryWorkspace, WorkspaceState, append_ingest_asset_chunk, begin_ingest_asset,
+        clear_raindrop_token, collect_system_font_families, discard_ingest_asset,
+        find_item_positions_in_query, get_index_rebuild_status, get_items_by_ids,
+        get_raindrop_sync_status, ingest_clip, query_item_ids, query_items_page, read_clip_binary,
+        search_link_candidates, set_raindrop_token, start_index_rebuild, test_raindrop_connection,
     };
 
     fn ipc_request(cmd: &str, body: InvokeBody) -> InvokeRequest {
@@ -1769,7 +1762,10 @@ mod tests {
         // initially unconfigured
         let status: RaindropSyncStatusWire = get_ipc_response(
             &webview,
-            ipc_request("get_raindrop_sync_status", InvokeBody::Json(serde_json::json!({}))),
+            ipc_request(
+                "get_raindrop_sync_status",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
         )
         .expect("status response")
         .deserialize()
@@ -1805,7 +1801,10 @@ mod tests {
 
         let status: RaindropSyncStatusWire = get_ipc_response(
             &webview,
-            ipc_request("get_raindrop_sync_status", InvokeBody::Json(serde_json::json!({}))),
+            ipc_request(
+                "get_raindrop_sync_status",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
         )
         .expect("status response")
         .deserialize()
@@ -1820,7 +1819,10 @@ mod tests {
         // clearing returns to unconfigured — the store genuinely forgets
         let cleared: RaindropSyncStatusWire = get_ipc_response(
             &webview,
-            ipc_request("clear_raindrop_token", InvokeBody::Json(serde_json::json!({}))),
+            ipc_request(
+                "clear_raindrop_token",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
         )
         .expect("clear response")
         .deserialize()
@@ -1829,7 +1831,10 @@ mod tests {
 
         let probe: serde_json::Value = get_ipc_response(
             &webview,
-            ipc_request("test_raindrop_connection", InvokeBody::Json(serde_json::json!({}))),
+            ipc_request(
+                "test_raindrop_connection",
+                InvokeBody::Json(serde_json::json!({})),
+            ),
         )
         .expect("probe response")
         .deserialize()
@@ -1851,7 +1856,10 @@ mod tests {
         // client, and it sets the base-URL override before any probe runs.
         let (port, _server) = start_raindrop_loopback();
         unsafe {
-            std::env::set_var("WEBCLIP_RAINDROP_BASE_URL", format!("http://127.0.0.1:{port}"));
+            std::env::set_var(
+                "WEBCLIP_RAINDROP_BASE_URL",
+                format!("http://127.0.0.1:{port}"),
+            );
         }
 
         let root = unique_temp_root();
@@ -1933,4 +1941,3 @@ mod tests {
         connection: Option<serde_json::Value>,
     }
 }
-

@@ -7,8 +7,8 @@ pub mod query;
 pub mod raindrop;
 pub mod rebuild;
 pub mod state;
-pub mod sync_store;
 pub mod svg;
+pub mod sync_store;
 pub mod workspace;
 pub mod workspace_state;
 

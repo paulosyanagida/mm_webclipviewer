@@ -3125,7 +3125,6 @@ fn row_to_stored_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItemR
     })
 }
 
-
 // ---------------------------------------------------------------------------
 // transaction-composable mutation helpers (REQ-SYNC-04)
 //
@@ -3135,7 +3134,7 @@ fn row_to_stored_item_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredItemR
 // single atomic unit via `StateStore::with_transaction`.
 // ---------------------------------------------------------------------------
 
-pub(crate) fn toggle_item_fav_tx(conn: &Connection, item_id: &str) -> CoreResult<bool> {
+pub fn toggle_item_fav_tx(conn: &Connection, item_id: &str) -> CoreResult<bool> {
     let changed = conn.execute(
         "UPDATE items SET fav = CASE WHEN fav = 0 THEN 1 ELSE 0 END WHERE id = ?1",
         params![item_id],
@@ -3143,7 +3142,7 @@ pub(crate) fn toggle_item_fav_tx(conn: &Connection, item_id: &str) -> CoreResult
     Ok(changed > 0)
 }
 
-pub(crate) fn soft_delete_item_tx(
+pub fn soft_delete_item_tx(
     conn: &Connection,
     item_id: &str,
     trashed_at: &str,
@@ -3156,7 +3155,7 @@ pub(crate) fn soft_delete_item_tx(
     Ok(())
 }
 
-pub(crate) fn restore_item_tx(conn: &Connection, item_id: &str) -> CoreResult<()> {
+pub fn restore_item_tx(conn: &Connection, item_id: &str) -> CoreResult<()> {
     conn.execute(
         "UPDATE items SET trashed_at = NULL, trashed_by = NULL WHERE id = ?1",
         params![item_id],
@@ -3215,7 +3214,7 @@ pub(crate) fn bulk_move_collection_tx(
     Ok(())
 }
 
-pub(crate) fn create_collection_tx(
+pub fn create_collection_tx(
     conn: &Connection,
     id: &str,
     name: &str,
@@ -3243,7 +3242,7 @@ pub(crate) fn create_collection_tx(
     })
 }
 
-pub(crate) fn upsert_marker_tx(conn: &Connection, marker: &Marker) -> CoreResult<()> {
+pub fn upsert_marker_tx(conn: &Connection, marker: &Marker) -> CoreResult<()> {
     if let Some(owner_item_id) = conn
         .query_row(
             "SELECT item_id FROM markers WHERE id = ?1",
@@ -3305,7 +3304,7 @@ pub(crate) fn upsert_marker_tx(conn: &Connection, marker: &Marker) -> CoreResult
     Ok(())
 }
 
-pub(crate) fn delete_marker_tx(conn: &Connection, item_id: &str, marker_id: &str) -> CoreResult<()> {
+pub fn delete_marker_tx(conn: &Connection, item_id: &str, marker_id: &str) -> CoreResult<()> {
     conn.execute(
         "DELETE FROM markers WHERE item_id = ?1 AND id = ?2",
         params![item_id, marker_id],
@@ -3317,11 +3316,7 @@ pub(crate) fn delete_marker_tx(conn: &Connection, item_id: &str, marker_id: &str
     Ok(())
 }
 
-pub(crate) fn replace_markers_tx(
-    conn: &Connection,
-    item_id: &str,
-    markers: &[Marker],
-) -> CoreResult<()> {
+pub fn replace_markers_tx(conn: &Connection, item_id: &str, markers: &[Marker]) -> CoreResult<()> {
     conn.execute("DELETE FROM markers WHERE item_id = ?1", params![item_id])?;
     {
         let mut stmt = conn.prepare_cached(
@@ -3365,7 +3360,7 @@ pub(crate) fn replace_markers_tx(
     Ok(())
 }
 
-pub(crate) fn set_item_has_note_tx(conn: &Connection, item_id: &str, has_note: bool) -> CoreResult<()> {
+pub fn set_item_has_note_tx(conn: &Connection, item_id: &str, has_note: bool) -> CoreResult<()> {
     conn.execute(
         "UPDATE items SET has_note = ?2 WHERE id = ?1",
         params![item_id, i32::from(has_note)],
@@ -3373,7 +3368,7 @@ pub(crate) fn set_item_has_note_tx(conn: &Connection, item_id: &str, has_note: b
     Ok(())
 }
 
-pub(crate) fn set_item_note_meta_tx(
+pub fn set_item_note_meta_tx(
     conn: &Connection,
     item_id: &str,
     note_hash: &str,

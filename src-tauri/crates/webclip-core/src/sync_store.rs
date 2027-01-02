@@ -82,7 +82,9 @@ impl OutboxOp {
             "trash" => Ok(Self::Trash),
             "restore" => Ok(Self::Restore),
             "purge" => Ok(Self::Purge),
-            other => Err(CoreError::InvalidInput(format!("unknown outbox op {other}"))),
+            other => Err(CoreError::InvalidInput(format!(
+                "unknown outbox op {other}"
+            ))),
         }
     }
 }
@@ -216,8 +218,12 @@ struct ItemSyncSnapshot {
     trashed: bool,
 }
 
-fn read_item_snapshot_conn(conn: &Connection, item_id: &str) -> CoreResult<Option<ItemSyncSnapshot>> {
-    let row: Option<(Option<i64>, String, String, String, i64, Option<String>)> = conn
+fn read_item_snapshot_conn(
+    conn: &Connection,
+    item_id: &str,
+) -> CoreResult<Option<ItemSyncSnapshot>> {
+    type ItemIdentityRow = (Option<i64>, String, String, String, i64, Option<String>);
+    let row: Option<ItemIdentityRow> = conn
         .query_row(
             "SELECT raindrop_id, title, url, collection_id, fav, trashed_at FROM items WHERE id = ?1",
             params![item_id],
@@ -238,7 +244,9 @@ fn read_item_snapshot_conn(conn: &Connection, item_id: &str) -> CoreResult<Optio
     };
     let mut tags = Vec::new();
     {
-        let mut stmt = conn.prepare_cached("SELECT tag_name FROM item_tags WHERE item_id = ?1 ORDER BY tag_name")?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT tag_name FROM item_tags WHERE item_id = ?1 ORDER BY tag_name",
+        )?;
         let rows = stmt.query_map(params![item_id], |row| row.get::<_, String>(0))?;
         for tag in rows {
             tags.push(tag?);
@@ -497,8 +505,13 @@ pub fn enqueue_note_outbox_tx(
 /// the canonical shape rather than silently producing garbage retry instants.
 pub fn iso8601_add_secs(iso: &str, secs: u64) -> Option<String> {
     let bytes = iso.as_bytes();
-    if bytes.len() != 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T'
-        || bytes[13] != b':' || bytes[16] != b':' || bytes[19] != b'Z'
+    if bytes.len() != 20
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || bytes[10] != b'T'
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+        || bytes[19] != b'Z'
     {
         return None;
     }
@@ -508,7 +521,8 @@ pub fn iso8601_add_secs(iso: &str, secs: u64) -> Option<String> {
     let hour: u64 = iso[11..13].parse().ok()?;
     let minute: u64 = iso[14..16].parse().ok()?;
     let second: u64 = iso[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month) || day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60
+    {
         return None;
     }
     // days-from-civil (Howard Hinnant)
@@ -636,7 +650,9 @@ impl StateStore {
             .saturating_add(1);
         let backoff = outbox_backoff_secs(attempts);
         let next = iso8601_add_secs(now_iso, backoff).ok_or_else(|| {
-            CoreError::InvalidInput(format!("non-canonical ISO timestamp for retry base: {now_iso}"))
+            CoreError::InvalidInput(format!(
+                "non-canonical ISO timestamp for retry base: {now_iso}"
+            ))
         })?;
         self.connection().execute(
             "UPDATE sync_outbox SET attempts = ?2, last_error = ?3, next_retry_at = ?4 WHERE id = ?1",
@@ -646,11 +662,9 @@ impl StateStore {
     }
 
     pub fn count_pending_outbox(&self) -> CoreResult<u64> {
-        let count: i64 = self.connection().query_row(
-            "SELECT COUNT(*) FROM sync_outbox",
-            [],
-            |row| row.get(0),
-        )?;
+        let count: i64 =
+            self.connection()
+                .query_row("SELECT COUNT(*) FROM sync_outbox", [], |row| row.get(0))?;
         Ok(u64::try_from(count).unwrap_or(0))
     }
 
@@ -725,7 +739,12 @@ impl StateStore {
 
     // ——— history ———
 
-    pub fn append_sync_history(&mut self, status: &str, summary: &str, now_iso: &str) -> CoreResult<()> {
+    pub fn append_sync_history(
+        &mut self,
+        status: &str,
+        summary: &str,
+        now_iso: &str,
+    ) -> CoreResult<()> {
         self.connection().execute(
             "INSERT INTO sync_history (ran_at, status, summary) VALUES (?1, ?2, ?3)",
             params![now_iso, status, summary],
@@ -765,9 +784,8 @@ impl StateStore {
                 |row| row.get(0),
             )
             .optional()?;
-        raw.map(|json| {
-            serde_json::from_str::<String>(&json).map_err(Into::into)
-        }).transpose()
+        raw.map(|json| serde_json::from_str::<String>(&json).map_err(Into::into))
+            .transpose()
     }
 
     fn set_setting_text(&mut self, key: &str, value: &str) -> CoreResult<()> {

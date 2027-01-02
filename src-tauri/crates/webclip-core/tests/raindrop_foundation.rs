@@ -113,9 +113,7 @@ impl Drop for MockServer {
     fn drop(&mut self) {
         *self.shutdown.lock().expect("shutdown flag") = true;
         // Nudge the listener loop out of its accept wait.
-        let _ = std::net::TcpStream::connect(
-            self.base_url.trim_start_matches("http://"),
-        );
+        let _ = std::net::TcpStream::connect(self.base_url.trim_start_matches("http://"));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -178,7 +176,10 @@ fn handle_connection(
         authorization,
         body: String::from_utf8_lossy(&body_bytes).into_owned(),
     };
-    requests.lock().expect("requests log").push(recorded.clone());
+    requests
+        .lock()
+        .expect("requests log")
+        .push(recorded.clone());
     let response = router(&method, &path).unwrap_or(MockResponse {
         status: 404,
         headers: vec![],
@@ -262,7 +263,11 @@ fn in_memory_token_store_roundtrip() {
     store.set_token(&test_token()).expect("set");
     assert!(store.has_token().expect("has_token"));
     assert_eq!(
-        store.get_token().expect("get").expect("present").expose_secret(),
+        store
+            .get_token()
+            .expect("get")
+            .expect("present")
+            .expose_secret(),
         TEST_TOKEN
     );
     store.delete_token().expect("delete");
@@ -294,7 +299,10 @@ fn highlight_color_roundtrip_all_twelve() {
     for (wire, variant) in colors {
         let parsed: HighlightColor = serde_json::from_str(&format!("\"{wire}\"")).expect("parse");
         assert_eq!(parsed, variant);
-        assert_eq!(serde_json::to_string(&variant).expect("ser"), format!("\"{wire}\""));
+        assert_eq!(
+            serde_json::to_string(&variant).expect("ser"),
+            format!("\"{wire}\"")
+        );
         assert_eq!(variant.as_str(), wire);
     }
 }
@@ -354,7 +362,11 @@ fn token_bucket_allows_burst_then_throttles() {
     }
     // 11th request must wait half a second (120/min → 500ms per token)
     let wait = bucket.acquire(clock.now_ms());
-    assert_eq!(wait, Duration::from_millis(500), "one token deficit at 2/sec");
+    assert_eq!(
+        wait,
+        Duration::from_millis(500),
+        "one token deficit at 2/sec"
+    );
     // the waiting request fires once its token materializes; because the token was
     // borrowed in advance, the NEXT request must wait a full interval of its own —
     // the bucket never mints a free token for the successor.
@@ -391,7 +403,11 @@ fn outbox_backoff_is_exponential_and_capped() {
     assert_eq!(outbox_backoff_secs(7), 1920);
     assert_eq!(outbox_backoff_secs(8), 3600, "cap at one hour");
     assert_eq!(outbox_backoff_secs(20), 3600, "cap holds far out");
-    assert_eq!(outbox_backoff_secs(0), 30, "defensive: zero behaves as first attempt");
+    assert_eq!(
+        outbox_backoff_secs(0),
+        30,
+        "defensive: zero behaves as first attempt"
+    );
 }
 
 #[test]
@@ -403,7 +419,10 @@ fn retry_after_parses_seconds_and_http_date() {
         Some(77)
     );
     // a date in the past clamps to zero rather than underflowing
-    assert_eq!(parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 999_999_999), Some(0));
+    assert_eq!(
+        parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", 999_999_999),
+        Some(0)
+    );
     assert_eq!(parse_retry_after("garbage", 0), None);
 }
 
@@ -440,7 +459,10 @@ fn get_user_sends_bearer_and_decodes_profile() {
 #[test]
 fn auth_failure_is_classified_and_never_leaks_the_token() {
     let server = MockServer::start(|_method, _path| {
-        Some(MockResponse::json(401, r#"{"result":false,"errorMessage":"unauthorized"}"#))
+        Some(MockResponse::json(
+            401,
+            r#"{"result":false,"errorMessage":"unauthorized"}"#,
+        ))
     });
     let client = client_for(&server);
     let err = client.get_user(&test_token()).expect_err("must fail");
@@ -466,9 +488,7 @@ fn error_text_is_scrubbed_even_when_the_upstream_echoes_the_token() {
     let server = MockServer::start(|_method, _path| {
         Some(MockResponse::json(
             401,
-            &format!(
-                r#"{{"result":false,"errorMessage":"bad token: {TEST_TOKEN} in request"}}"#
-            ),
+            &format!(r#"{{"result":false,"errorMessage":"bad token: {TEST_TOKEN} in request"}}"#),
         ))
     });
     let client = client_for(&server);
@@ -520,7 +540,11 @@ fn server_error_503_is_retryable_and_404_is_not() {
     let client = client_for(&server);
     let err503 = client.get_user(&test_token()).expect_err("503");
     assert!(err503.is_retryable(), "5xx is retryable");
-    assert_eq!(err503.retry_after_secs(), None, "no Retry-After header → None");
+    assert_eq!(
+        err503.retry_after_secs(),
+        None,
+        "no Retry-After header → None"
+    );
     let err404 = client
         .delete_raindrop(&test_token(), 999_999)
         .expect_err("404");
@@ -576,7 +600,9 @@ fn highlights_roundtrip_through_wire_create_and_readback() {
         created: None,
         last_update: None,
     };
-    let created = client.create_raindrop(&test_token(), &outgoing).expect("created");
+    let created = client
+        .create_raindrop(&test_token(), &outgoing)
+        .expect("created");
     assert_eq!(created.id, 1001);
     assert_eq!(created.highlights[0].color, Some(HighlightColor::Indigo));
     assert_eq!(created.highlights[0].note.as_deref(), Some("hl-note"));
@@ -613,14 +639,24 @@ fn unknown_inbound_color_fails_validation_loudly() {
 fn list_raindrops_builds_paged_query() {
     let server = MockServer::start(|method, path| {
         if method == "GET" && path.starts_with("/raindrops/-99") {
-            Some(MockResponse::json(200, r#"{"result":true,"items":[],"count":0}"#))
+            Some(MockResponse::json(
+                200,
+                r#"{"result":true,"items":[],"count":0}"#,
+            ))
         } else {
             None
         }
     });
     let client = client_for(&server);
     let items = client
-        .list_raindrops(&test_token(), -99, 3, 50, Some("-lastUpdate"), Some("foo bar"))
+        .list_raindrops(
+            &test_token(),
+            -99,
+            3,
+            50,
+            Some("-lastUpdate"),
+            Some("foo bar"),
+        )
         .expect("items");
     assert!(items.is_empty());
     let recorded = server.recorded();
@@ -645,7 +681,10 @@ fn throttle_defers_requests_through_injected_sleeper() {
     let sleeps_injected = Arc::clone(&sleeps);
     let server = MockServer::start(|method, path| {
         if method == "GET" && path == "/user" {
-            Some(MockResponse::json(200, r#"{"result":true,"user":{"_id":1}}"#))
+            Some(MockResponse::json(
+                200,
+                r#"{"result":true,"user":{"_id":1}}"#,
+            ))
         } else {
             None
         }
@@ -664,10 +703,20 @@ fn throttle_defers_requests_through_injected_sleeper() {
         client.get_user(&test_token()).expect("user");
     }
     let recorded_sleeps = sleeps.lock().expect("sleeps");
-    assert_eq!(recorded_sleeps.len(), 2, "exactly the over-burst requests wait");
+    assert_eq!(
+        recorded_sleeps.len(),
+        2,
+        "exactly the over-burst requests wait"
+    );
     assert!(
-        recorded_sleeps.iter().all(|d| *d == Duration::from_millis(500)),
+        recorded_sleeps
+            .iter()
+            .all(|d| *d == Duration::from_millis(500)),
         "120/min → 500ms per token: {recorded_sleeps:?}"
     );
-    assert_eq!(server.recorded().len(), 12, "every request eventually fired");
+    assert_eq!(
+        server.recorded().len(),
+        12,
+        "every request eventually fired"
+    );
 }

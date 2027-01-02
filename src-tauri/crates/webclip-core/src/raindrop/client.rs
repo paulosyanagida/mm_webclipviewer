@@ -76,24 +76,27 @@ impl RaindropClient {
     }
 
     /// Replaces every occurrence of the secret value with the redaction marker. Applied
-/// to all upstream-controlled text before it can reach errors, logs, or persistent
-/// stores. Over-redaction of a pathologically short token is safe-direction; the
-/// reverse (under-redaction) is the failure mode this exists to prevent.
-fn scrub_secret(raw: &str, token: &SecretToken) -> String {
-    let secret = token.expose_secret();
-    if secret.is_empty() || !raw.contains(secret) {
-        return raw.to_string();
+    /// to all upstream-controlled text before it can reach errors, logs, or persistent
+    /// stores. Over-redaction of a pathologically short token is safe-direction; the
+    /// reverse (under-redaction) is the failure mode this exists to prevent.
+    fn scrub_secret(raw: &str, token: &SecretToken) -> String {
+        let secret = token.expose_secret();
+        if secret.is_empty() || !raw.contains(secret) {
+            return raw.to_string();
+        }
+        raw.replace(secret, "[REDACTED]")
     }
-    raw.replace(secret, "[REDACTED]")
-}
 
-/// The ONLY place the secret is exposed: building the per-request header value.
+    /// The ONLY place the secret is exposed: building the per-request header value.
     /// The constructed header value is never stored, logged, or returned.
     fn authorize<B>(&self, builder: B, token: &SecretToken) -> B
     where
         B: Authorizable,
     {
-        builder.with_header("Authorization", &format!("Bearer {}", token.expose_secret()))
+        builder.with_header(
+            "Authorization",
+            &format!("Bearer {}", token.expose_secret()),
+        )
     }
 
     /// Executes one request lifecycle: throttle → send → classify. Non-2xx responses
@@ -129,9 +132,7 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
             .and_then(|v| parse_retry_after(v, unix_now_secs()));
         let body_excerpt = {
             let mut resp = response;
-            resp.body_mut()
-                .read_to_string()
-                .unwrap_or_default()
+            resp.body_mut().read_to_string().unwrap_or_default()
         };
         let body_excerpt = Self::scrub_secret(&body_excerpt, token);
         Err(RaindropHttpError::from_status(
@@ -147,9 +148,8 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
     /// `GET /user` — connectivity check and minimal profile (never echoes credentials).
     pub fn get_user(&self, token: &SecretToken) -> Result<RaindropUser, RaindropHttpError> {
         let url = self.url("/user");
-        let response = self.execute(token, || {
-            self.authorize(self.agent.get(&url), token).call()
-        })?;
+        let response =
+            self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
         decode_envelope(response, |env: UserEnvelope| env.user)
     }
 
@@ -159,10 +159,11 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
         token: &SecretToken,
     ) -> Result<Vec<RaindropCollection>, RaindropHttpError> {
         let url = self.url("/collections");
-        let response = self.execute(token, || {
-            self.authorize(self.agent.get(&url), token).call()
-        })?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| Some(env.items))
+        let response =
+            self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
+        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| {
+            Some(env.items)
+        })
     }
 
     /// `GET /collections/childrens` — nested child collections.
@@ -171,10 +172,11 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
         token: &SecretToken,
     ) -> Result<Vec<RaindropCollection>, RaindropHttpError> {
         let url = self.url("/collections/childrens");
-        let response = self.execute(token, || {
-            self.authorize(self.agent.get(&url), token).call()
-        })?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| Some(env.items))
+        let response =
+            self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
+        decode_envelope(response, |env: ItemsEnvelope<RaindropCollection>| {
+            Some(env.items)
+        })
     }
 
     /// `POST /collection` — create; returns the created collection id.
@@ -196,7 +198,8 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
         };
         let url = self.url("/collection");
         let response = self.execute(token, || {
-            self.authorize(self.agent.post(&url), token).send_json(&payload)
+            self.authorize(self.agent.post(&url), token)
+                .send_json(&payload)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
     }
@@ -221,17 +224,14 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
         };
         let url = self.url(&format!("/collection/{id}"));
         let response = self.execute(token, || {
-            self.authorize(self.agent.put(&url), token).send_json(&payload)
+            self.authorize(self.agent.put(&url), token)
+                .send_json(&payload)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropCollection>| env.item)
     }
 
     /// `DELETE /collection/{id}` — removal; bookmarks fall back to Unsorted upstream.
-    pub fn delete_collection(
-        &self,
-        token: &SecretToken,
-        id: i64,
-    ) -> Result<(), RaindropHttpError> {
+    pub fn delete_collection(&self, token: &SecretToken, id: i64) -> Result<(), RaindropHttpError> {
         let url = self.url(&format!("/collection/{id}"));
         self.execute(token, || {
             self.authorize(self.agent.delete(&url), token).call()
@@ -262,10 +262,11 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
         if let Some(search) = search {
             url.push_str(&format!("&search={}", urlencoding_encode(search)));
         }
-        let response = self.execute(token, || {
-            self.authorize(self.agent.get(&url), token).call()
-        })?;
-        decode_envelope(response, |env: ItemsEnvelope<RaindropBookmark>| Some(env.items))
+        let response =
+            self.execute(token, || self.authorize(self.agent.get(&url), token).call())?;
+        decode_envelope(response, |env: ItemsEnvelope<RaindropBookmark>| {
+            Some(env.items)
+        })
     }
 
     /// `POST /raindrop` — create a bookmark.
@@ -276,7 +277,8 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
     ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url("/raindrop");
         let response = self.execute(token, || {
-            self.authorize(self.agent.post(&url), token).send_json(bookmark)
+            self.authorize(self.agent.post(&url), token)
+                .send_json(bookmark)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
     }
@@ -290,7 +292,8 @@ fn scrub_secret(raw: &str, token: &SecretToken) -> String {
     ) -> Result<RaindropBookmark, RaindropHttpError> {
         let url = self.url(&format!("/raindrop/{id}"));
         let response = self.execute(token, || {
-            self.authorize(self.agent.put(&url), token).send_json(bookmark)
+            self.authorize(self.agent.put(&url), token)
+                .send_json(bookmark)
         })?;
         decode_envelope(response, |env: ItemEnvelope<RaindropBookmark>| env.item)
     }
@@ -329,12 +332,13 @@ where
     E: serde::de::DeserializeOwned,
     F: FnOnce(E) -> Option<T>,
 {
-    let env: E = response
-        .body_mut()
-        .read_json()
-        .map_err(|err| RaindropHttpError::InvalidPayload {
-            message: truncate_excerpt(&err.to_string()),
-        })?;
+    let env: E =
+        response
+            .body_mut()
+            .read_json()
+            .map_err(|err| RaindropHttpError::InvalidPayload {
+                message: truncate_excerpt(&err.to_string()),
+            })?;
     extract(env).ok_or_else(|| RaindropHttpError::InvalidPayload {
         message: "envelope carried result=false or missing payload".to_string(),
     })

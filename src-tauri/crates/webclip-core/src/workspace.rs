@@ -2479,9 +2479,7 @@ impl LibraryWorkspace {
         rec.updated_at = now_iso.to_string();
         // REQ-SYNC-04: the content-authority projection (state.db write) and the
         // outbox entry commit inside one SQLite transaction.
-        self.write_catalog_upsert(&rec)?;
-        self.state
-            .project_catalog_with_item_outbox(&[rec], &[item_id.to_string()])?;
+        self.upsert_catalog_record_and_project(rec, &[item_id.to_string()])?;
 
         self.sync_item_index(item_id)?;
         let updated = self.get_item(item_id)?;
@@ -4794,12 +4792,7 @@ impl LibraryWorkspace {
             }
             for dropped in before_ids.difference(&after_ids) {
                 crate::sync_store::enqueue_marker_purge_tx(
-                    tx,
-                    dropped,
-                    item_id,
-                    &item_url,
-                    None,
-                    "",
+                    tx, dropped, item_id, &item_url, None, "",
                 )?;
             }
             Ok(())
@@ -4882,9 +4875,16 @@ impl LibraryWorkspace {
     }
 
     /// Writes the content authority first, then re-projects that same record into `state.db` (REQ-DATA-01/03).
-    fn upsert_catalog_record_and_project(&mut self, rec: CatalogRecord) -> CoreResult<()> {
+    /// `item_outbox_ids` ride inside the same SQLite transaction so the mutation and
+    /// its sync outbox entries commit or roll back together (REQ-SYNC-04).
+    fn upsert_catalog_record_and_project(
+        &mut self,
+        rec: CatalogRecord,
+        item_outbox_ids: &[String],
+    ) -> CoreResult<()> {
         self.write_catalog_upsert(&rec)?;
-        self.state.project_catalog(&[rec])?;
+        self.state
+            .project_catalog_with_item_outbox(&[rec], item_outbox_ids)?;
         Ok(())
     }
 

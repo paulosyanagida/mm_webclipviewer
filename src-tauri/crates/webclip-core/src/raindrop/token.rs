@@ -114,7 +114,11 @@ impl InMemoryTokenStore {
 
 impl TokenStore for InMemoryTokenStore {
     fn get_token(&self) -> CoreResult<Option<SecretToken>> {
-        Ok(self.inner.lock().expect("in-memory token store poisoned").clone())
+        Ok(self
+            .inner
+            .lock()
+            .expect("in-memory token store poisoned")
+            .clone())
     }
 
     fn set_token(&self, token: &SecretToken) -> CoreResult<()> {

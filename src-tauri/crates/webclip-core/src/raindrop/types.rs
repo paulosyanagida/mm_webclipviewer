@@ -61,11 +61,7 @@ impl HighlightColor {
 /// sending `{ "_id": ..., "text": "" }` — see the client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RaindropHighlight {
-    #[serde(
-        rename = "_id",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "_id", default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     #[serde(default)]
     pub text: String,

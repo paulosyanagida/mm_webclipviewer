@@ -16,10 +16,8 @@
 use std::fs;
 
 use tempfile::tempdir;
-use webclip_core::model::{ClipFormat, DuplicatePolicy, IngestClipInput, ListQuery, Marker, SortOption};
-use webclip_core::state::{
-    NewOutboxEntry, OutboxEntityType, OutboxOp, StateStore,
-};
+use webclip_core::model::{ClipFormat, DuplicatePolicy, IngestClipInput, Marker};
+use webclip_core::state::{NewOutboxEntry, OutboxEntityType, OutboxOp, StateStore};
 use webclip_core::workspace::LibraryWorkspace;
 
 fn article_input(url: &str, body: &str, html: &str, policy: DuplicatePolicy) -> IngestClipInput {
@@ -43,7 +41,12 @@ fn article_input(url: &str, body: &str, html: &str, policy: DuplicatePolicy) -> 
 
 fn ingest_one(ws: &mut LibraryWorkspace, url: &str) -> String {
     ws.ingest_clip(
-        &article_input(url, "本文テキスト", "<html><body>本文テキスト</body></html>", DuplicatePolicy::Detect),
+        &article_input(
+            url,
+            "本文テキスト",
+            "<html><body>本文テキスト</body></html>",
+            DuplicatePolicy::Detect,
+        ),
         "2026-01-01T00:00:00Z",
     )
     .expect("ingest")
@@ -56,7 +59,13 @@ fn outbox_rows(store: &StateStore) -> Vec<(String, String, String)> {
         .list_due_outbox("9999-12-31T00:00:00Z", 1000)
         .expect("due")
         .iter()
-        .map(|e| (e.entity_type.as_str().to_string(), e.entity_id.clone(), e.op.as_str().to_string()))
+        .map(|e| {
+            (
+                e.entity_type.as_str().to_string(),
+                e.entity_id.clone(),
+                e.op.as_str().to_string(),
+            )
+        })
         .collect()
 }
 
@@ -73,9 +82,15 @@ fn enqueue_merges_upsert_into_single_row_with_latest_payload() {
         op: OutboxOp::Upsert,
         payload_json: payload.into(),
     };
-    store.enqueue_outbox(&entry("{\"v\":1}"), "2026-01-01T00:00:00Z").expect("enqueue");
-    store.enqueue_outbox(&entry("{\"v\":2}"), "2026-01-01T00:00:01Z").expect("enqueue");
-    let rows = store.list_due_outbox("9999-12-31T00:00:00Z", 100).expect("due");
+    store
+        .enqueue_outbox(&entry("{\"v\":1}"), "2026-01-01T00:00:00Z")
+        .expect("enqueue");
+    store
+        .enqueue_outbox(&entry("{\"v\":2}"), "2026-01-01T00:00:01Z")
+        .expect("enqueue");
+    let rows = store
+        .list_due_outbox("9999-12-31T00:00:00Z", 100)
+        .expect("due");
     assert_eq!(rows.len(), 1, "same entity coalesces into one row");
     assert_eq!(rows[0].payload_json, "{\"v\":2}", "latest payload wins");
     assert_eq!(rows[0].op, OutboxOp::Upsert);
@@ -102,9 +117,15 @@ fn coalescing_transition_table() {
             op,
             payload_json: "{}".into(),
         };
-        store.enqueue_outbox(&entry(first), "2026-01-01T00:00:00Z").expect("first");
-        store.enqueue_outbox(&entry(second), "2026-01-01T00:00:01Z").expect("second");
-        let rows = store.list_due_outbox("9999-12-31T00:00:00Z", 100).expect("due");
+        store
+            .enqueue_outbox(&entry(first), "2026-01-01T00:00:00Z")
+            .expect("first");
+        store
+            .enqueue_outbox(&entry(second), "2026-01-01T00:00:01Z")
+            .expect("second");
+        let rows = store
+            .list_due_outbox("9999-12-31T00:00:00Z", 100)
+            .expect("due");
         assert_eq!(rows.len(), 1, "{first:?}+{second:?} must coalesce");
         assert_eq!(rows[0].op, expected, "{first:?} then {second:?}");
     }
@@ -260,7 +281,11 @@ fn sync_history_appends_and_limits_newest_first() {
     let mut store = StateStore::open_in_memory().expect("store");
     for i in 0..5 {
         store
-            .append_sync_history("ok", &format!("run {i}"), &format!("2026-01-01T00:00:0{i}Z"))
+            .append_sync_history(
+                "ok",
+                &format!("run {i}"),
+                &format!("2026-01-01T00:00:0{i}Z"),
+            )
             .expect("append");
     }
     let rows = store.list_sync_history(3).expect("list");
@@ -279,7 +304,9 @@ fn sync_cursor_roundtrip_and_never_accepts_token_material() {
         Some("2026-01-01T00:00:00Z")
     );
     assert!(store.get_last_reconcile_at().expect("get").is_none());
-    store.set_last_reconcile_at("2026-01-02T00:00:00Z").expect("set");
+    store
+        .set_last_reconcile_at("2026-01-02T00:00:00Z")
+        .expect("set");
     assert_eq!(
         store.get_last_reconcile_at().expect("get").as_deref(),
         Some("2026-01-02T00:00:00Z")
@@ -309,8 +336,12 @@ fn trash_restore_purge_enqueue_item_ops_and_file_scheme_is_excluded() {
         "ingest must not enqueue — catalog projections and bulk seeds share the path"
     );
 
-    ws.trash_items(&[web_item.clone(), file_item.clone()], "2026-01-02T00:00:00Z", "user")
-        .expect("trash");
+    ws.trash_items(
+        &[web_item.clone(), file_item.clone()],
+        "2026-01-02T00:00:00Z",
+        "user",
+    )
+    .expect("trash");
     let rows = outbox_rows(ws.state());
     assert_eq!(
         rows,
@@ -318,7 +349,8 @@ fn trash_restore_purge_enqueue_item_ops_and_file_scheme_is_excluded() {
         "only the non-file:// item enqueues a trash op"
     );
 
-    ws.restore_items(&[web_item.clone()]).expect("restore");
+    ws.restore_items(std::slice::from_ref(&web_item))
+        .expect("restore");
     let rows = outbox_rows(ws.state());
     assert_eq!(
         rows,
@@ -326,7 +358,8 @@ fn trash_restore_purge_enqueue_item_ops_and_file_scheme_is_excluded() {
         "trash→restore coalesces to upsert (remote never saw the trash)"
     );
 
-    ws.purge_items(&[web_item.clone()]).expect("purge");
+    ws.purge_items(std::slice::from_ref(&web_item))
+        .expect("purge");
     let rows = outbox_rows(ws.state());
     assert_eq!(
         rows,
@@ -349,10 +382,16 @@ fn fav_tag_collection_url_note_marker_mutations_enqueue() {
     let item = ingest_one(&mut ws, "https://example.com/article-b");
 
     ws.toggle_fav(&item).expect("fav");
-    assert_eq!(ws.state().count_pending_outbox().expect("count"), 1, "fav enqueues");
+    assert_eq!(
+        ws.state().count_pending_outbox().expect("count"),
+        1,
+        "fav enqueues"
+    );
 
-    ws.add_tag_to_items(std::slice::from_ref(&item), "タグA").expect("tag");
-    ws.move_items_to_collection(std::slice::from_ref(&item), "unsorted").expect("move");
+    ws.add_tag_to_items(std::slice::from_ref(&item), "タグA")
+        .expect("tag");
+    ws.move_items_to_collection(std::slice::from_ref(&item), "unsorted")
+        .expect("move");
     // still a single coalesced upsert for the same item
     let rows = outbox_rows(ws.state());
     assert_eq!(rows.len(), 1);
@@ -377,7 +416,10 @@ fn fav_tag_collection_url_note_marker_mutations_enqueue() {
         .iter()
         .map(|e| e.entity_type.as_str().to_string())
         .collect();
-    assert!(types.contains(&"note".to_string()), "note save enqueues note entity: {types:?}");
+    assert!(
+        types.contains(&"note".to_string()),
+        "note save enqueues note entity: {types:?}"
+    );
 
     let marker = Marker {
         id: "mk-1".into(),
@@ -399,23 +441,37 @@ fn fav_tag_collection_url_note_marker_mutations_enqueue() {
         .iter()
         .map(|e| e.entity_type.as_str().to_string())
         .collect();
-    assert!(types.contains(&"marker".to_string()), "marker upsert enqueues: {types:?}");
+    assert!(
+        types.contains(&"marker".to_string()),
+        "marker upsert enqueues: {types:?}"
+    );
 
     ws.delete_marker(&item, "mk-1").expect("delete marker");
     let rows = ws.state().list_due_outbox("9999", 100).expect("due");
-    let marker_row = rows.iter().find(|e| e.entity_type == OutboxEntityType::Marker).expect("marker row");
-    assert_eq!(marker_row.op, OutboxOp::Purge, "marker deletion maps to permanent removal");
+    let marker_row = rows
+        .iter()
+        .find(|e| e.entity_type == OutboxEntityType::Marker)
+        .expect("marker row");
+    assert_eq!(
+        marker_row.op,
+        OutboxOp::Purge,
+        "marker deletion maps to permanent removal"
+    );
 }
 
 #[test]
 fn collection_creation_enqueues_but_unsorted_is_never_queued() {
     let (_dir, mut ws) = boot_workspace();
-    ws.create_collection("テスト", None, "2026-01-01T00:00:00Z").expect("create");
+    ws.create_collection("テスト", None, "2026-01-01T00:00:00Z")
+        .expect("create");
     let rows = ws.state().list_due_outbox("9999", 100).expect("due");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].entity_type, OutboxEntityType::Collection);
     assert_eq!(rows[0].op, OutboxOp::Upsert);
-    assert_ne!(rows[0].entity_id, "unsorted", "system collection is never queued");
+    assert_ne!(
+        rows[0].entity_id, "unsorted",
+        "system collection is never queued"
+    );
 }
 
 #[test]
@@ -423,7 +479,8 @@ fn unread_only_changes_never_enqueue() {
     let (_dir, mut ws) = boot_workspace();
     let item = ingest_one(&mut ws, "https://example.com/article-c");
     ws.toggle_read(&item).expect("read");
-    ws.set_items_read(std::slice::from_ref(&item), true).expect("bulk read");
+    ws.set_items_read(std::slice::from_ref(&item), true)
+        .expect("bulk read");
     assert_eq!(
         ws.state().count_pending_outbox().expect("count"),
         0,
@@ -507,20 +564,116 @@ fn canary_token_never_appears_in_persisted_artifacts() {
             let path = entry.expect("entry").path();
             if path.is_dir() {
                 scan(&path, canary, hits);
-            } else if let Ok(bytes) = fs::read(&path) {
-                if bytes
+            } else if let Ok(bytes) = fs::read(&path)
+                && bytes
                     .windows(canary.len())
                     .any(|window| window == canary.as_bytes())
-                {
-                    hits.push(path);
-                }
+            {
+                hits.push(path);
             }
         }
     }
     let mut hits = Vec::new();
     scan(dir.path(), canary, &mut hits);
-    assert!(hits.is_empty(), "canary leaked into persisted artifacts: {hits:?}");
+    assert!(
+        hits.is_empty(),
+        "canary leaked into persisted artifacts: {hits:?}"
+    );
     // the canary was never configured anywhere in this test — the stronger structural
     // guarantee is type-level: SecretToken cannot be formatted, and the store API
     // accepts no token parameter. This scan proves no accidental persistence channel exists.
+}
+
+/// Fault injection (REQ-SYNC-04): when the transaction wrapping a mutation + its
+/// outbox entry fails and rolls back, the outbox row must roll back with it — an
+/// orphaned entry would re-push a change that never happened locally, and a missing
+/// entry would silently drop one that did. The wiring architecture (tx-composable
+/// helpers) exists precisely so both sides share one commit/rollback boundary.
+#[test]
+fn rollback_never_strands_outbox_rows_or_state_writes() {
+    let (_dir, mut ws) = boot_workspace();
+    let id = ingest_one(&mut ws, "https://example.com/rollback");
+    let store = ws.state_mut();
+
+    // baseline: fav is false, outbox empty
+    let item_before = store.get_item(&id).expect("item").expect("present");
+    assert!(!item_before.fav);
+
+    // inject a failure AFTER both writes inside one transaction: nothing may persist
+    let injected: webclip_core::CoreResult<()> = store.with_transaction(|tx| {
+        webclip_core::state::toggle_item_fav_tx(tx, &id)?;
+        webclip_core::sync_store::enqueue_item_outbox_tx(
+            tx,
+            &id,
+            webclip_core::sync_store::OutboxOp::Upsert,
+            "2026-02-15T10:00:00Z",
+        )?;
+        Err(webclip_core::CoreError::InvalidInput(
+            "injected failure".into(),
+        ))
+    });
+    assert!(injected.is_err(), "the injected failure surfaces");
+
+    let store = ws.state();
+    let item_after = store.get_item(&id).expect("item").expect("present");
+    assert!(
+        !item_after.fav,
+        "state write rolled back with the transaction"
+    );
+    assert_eq!(
+        store.count_pending_outbox().expect("count"),
+        0,
+        "no orphaned outbox row may survive the rollback"
+    );
+
+    // control: without the injected failure both sides commit together
+    ws.state_mut()
+        .with_transaction(|tx| {
+            webclip_core::state::toggle_item_fav_tx(tx, &id)?;
+            webclip_core::sync_store::enqueue_item_outbox_tx(
+                tx,
+                &id,
+                webclip_core::sync_store::OutboxOp::Upsert,
+                "2026-02-15T10:00:00Z",
+            )?;
+            Ok(())
+        })
+        .expect("commit");
+    assert!(
+        ws.state()
+            .get_item(&id)
+            .expect("item")
+            .expect("present")
+            .fav
+    );
+    assert_eq!(ws.state().count_pending_outbox().expect("count"), 1);
+}
+
+/// Boundary probe: markers without an optional note persist NULL, and the outbox
+/// payload builder must not choke on the NULL column mid-transaction — a type error
+/// there would abort the whole mutation and surface as a spurious user-facing failure.
+#[test]
+fn marker_without_note_enqueues_cleanly() {
+    let (_dir, mut ws) = boot_workspace();
+    let item = ingest_one(&mut ws, "https://example.com/no-note-marker");
+    let marker = Marker {
+        id: "mk-no-note".into(),
+        item_id: item.clone(),
+        child_id: None,
+        order: 1.0,
+        color: webclip_core::model::MarkerColor::Yellow,
+        quote: "引用".into(),
+        note: None,
+        anchor: String::new(),
+        manual: None,
+        created: "2026-01-02T00:00:00Z".into(),
+    };
+    ws.upsert_marker(&marker)
+        .expect("marker without note must upsert cleanly");
+    let rows = ws.state().list_due_outbox("9999", 100).expect("due");
+    assert!(
+        rows.iter()
+            .any(|e| e.entity_type == OutboxEntityType::Marker && e.entity_id == "mk-no-note"),
+        "marker outbox entry exists even without a note"
+    );
 }
