@@ -81,3 +81,59 @@ describe('zipReader — fail-closed rejection (REQ-INGEST-03)', () => {
     expect((await openZipArchive(zip)).ok).toBe(false);
   });
 });
+
+describe('zipReader — real-time streaming inflation cap (P2 5117659049)', () => {
+  it('readStreamWithCap cancels an infinite stream instead of buffering forever', async () => {
+    const { readStreamWithCap } = await import('../src/core/epub/zipReader');
+    // An endless zero-chunk producer — any implementation buffering the full
+    // stream (Response.arrayBuffer-style) hangs here forever and the test times out.
+    const infinite = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.enqueue(new Uint8Array(1024 * 1024).fill(0x61));
+      },
+    });
+    const result = await readStreamWithCap(infinite, 16);
+    expect(result).toBeNull();
+  });
+
+  it('readStreamWithCap returns bytes when the stream completes within the cap', async () => {
+    const { readStreamWithCap } = await import('../src/core/epub/zipReader');
+    const payload = enc('exactly sixteen!'); // 16 bytes
+    expect(payload.length).toBe(16);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(payload);
+        controller.close();
+      },
+    });
+    const result = await readStreamWithCap(stream, 16);
+    expect(result).not.toBeNull();
+    expect(Array.from(result ?? [])).toEqual(Array.from(payload));
+  });
+
+  it('dishonest zip — tiny declared size, huge real inflation — is cut mid-stream to null', async () => {
+    // Central directory lies: uncompressedSize says 16, but the deflate stream
+    // inflates to 8 MiB. The reader must cancel the stream in real time and fail
+    // closed — never buffering the bomb.
+    const big = new Uint8Array(8 * 1024 * 1024).fill(0x61);
+    const honest = await buildZip([{ name: 'bomb.txt', data: big, compress: 'deflate' as const }]);
+    // Tamper the central-directory uncompressedSize field down to 16. The field
+    // sits at +24 inside the central record (sig 0x02014b50); find the record and patch.
+    const tampered = new Uint8Array(honest);
+    const view = new DataView(tampered.buffer);
+    let cd = -1;
+    for (let i = 0; i + 4 < tampered.length; i += 1) {
+      if (view.getUint32(i, true) === 0x02014b50) {
+        cd = i;
+        break;
+      }
+    }
+    expect(cd).toBeGreaterThan(0);
+    view.setUint32(cd + 24, 16, true);
+    const result = await openZipArchive(tampered);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    const data = await result.archive.readFile('bomb.txt');
+    expect(data).toBeNull();
+  });
+});

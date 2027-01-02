@@ -63,14 +63,56 @@ function singleChunkStream(data: Uint8Array): ReadableStream<Uint8Array> {
   });
 }
 
-async function inflateRaw(data: Uint8Array): Promise<Uint8Array> {
+/**
+ * Reads a stream chunk-by-chunk with a hard real-time cap: the moment accumulated
+ * output would exceed `maxBytes` the reader is cancelled and null is returned —
+ * the buffered-forever `new Response(stream).arrayBuffer()` pattern would let a
+ * dishonest archive (tiny declared size, huge real inflation) exhaust memory
+ * before the post-inflation length check ever ran. A stream that completes
+ * naturally at or under the cap returns its bytes; cancellation always yields
+ * null because truncated output can never be trusted as the real entry.
+ */
+export async function readStreamWithCap(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number,
+): Promise<Uint8Array | null> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let cursor = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, cursor);
+    cursor += chunk.byteLength;
+  }
+  return out;
+}
+
+async function inflateRaw(data: Uint8Array, maxBytes: number): Promise<Uint8Array | null> {
   const ds = new DecompressionStream('deflate-raw') as unknown as ReadableWritablePair<
     Uint8Array,
     Uint8Array
   >;
   const stream = singleChunkStream(data).pipeThrough(ds);
-  const buf = await new Response(stream).arrayBuffer();
-  return new Uint8Array(buf);
+  return readStreamWithCap(stream, maxBytes);
 }
 
 /**
@@ -149,7 +191,9 @@ export async function openZipArchive(bytes: Uint8Array): Promise<ZipOpenResult> 
         const dataStart = local + 30 + localNameLength + localExtraLength;
         if (dataStart + entry.compressedSize > bytes.length) return null;
         const raw = bytes.slice(dataStart, dataStart + entry.compressedSize);
-        const data = entry.method === 8 ? await inflateRaw(raw) : raw;
+        const maxBytes = Math.min(entry.uncompressedSize, MAX_ENTRY_UNCOMPRESSED);
+        const data = entry.method === 8 ? await inflateRaw(raw, maxBytes) : raw;
+        if (!data) return null;
         if (data.length !== entry.uncompressedSize) return null;
         return data;
       } catch {
