@@ -42,6 +42,8 @@ export function ActionSheet({
   ariaLabel,
 }: ActionSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
+  // Backdrop-close arming — see the backdrop handlers below.
+  const backdropArmedRef = useRef(false);
   // Captured once per open — the element to receive focus back on close.
   const restoreRef = useRef<HTMLElement | null>(null);
   const wasOpenRef = useRef(false);
@@ -104,12 +106,19 @@ export function ActionSheet({
   };
 
   return (
-    // Backdrop is a plain div — clicks on the backdrop itself (not the card) close.
+    // Backdrop is a plain div — taps on the backdrop itself (not the card) close.
+    // The close is armed by pointerdown: a gesture that started BEFORE the sheet
+    // opened (the trailing click of the opening long-press) must never dismiss it.
     // biome-ignore lint/a11y/useKeyWithClickEvents lint/a11y/noStaticElementInteractions: keyboard dismissal is handled inside the sheet; the backdrop is a pointer-only affordance
     <div
       className="vw-action-backdrop"
+      onPointerDown={(e) => {
+        backdropArmedRef.current = e.target === e.currentTarget;
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        const armed = backdropArmedRef.current;
+        backdropArmedRef.current = false;
+        if (armed && e.target === e.currentTarget) onClose();
       }}
     >
       <div

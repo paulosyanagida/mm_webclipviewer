@@ -136,13 +136,9 @@ export function BottomSheet({
             dragRef.current = { startY: 0, active: false, dragged: false };
           }}
         >
-          <button
-            type="button"
-            className="vw-sheet-grabber"
-            aria-label={sizeToggleLabel}
-            title={sizeToggleLabel}
-            onClick={() => onSizeChange(isFull ? 'half' : 'full')}
-          />
+          {/* Drag-handle visuals are presentational — the pointer gesture is handled
+              on the head strip; keyboard/click users get the chevron toggle instead. */}
+          <span className="vw-sheet-grabber" aria-hidden="true" />
           <button
             type="button"
             className="vw-ib vw-sheet-size-toggle"

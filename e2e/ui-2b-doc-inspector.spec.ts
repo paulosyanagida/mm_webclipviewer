@@ -341,15 +341,16 @@ for (const target of TARGETS) {
         expect(b.h, 'doc topbar ib coarse height').toBeGreaterThanOrEqual(44);
       }
 
-      // Document menu popover stays inside the viewport and applies on click.
+      // REQ-SHELL-05b: in narrow the ⋯ document operations surface as a bottom
+      // ActionSheet (role=dialog) instead of the wide popover menu.
       const viewportWidth = 390;
       await tpage.getByRole('button', { name: 'その他の文書操作' }).click();
-      const docMenu = tpage.getByRole('menu', { name: '文書メニュー' });
+      const docMenu = tpage.getByRole('dialog', { name: '文書メニュー' });
       await expect(docMenu).toBeVisible();
       const docBox = await docMenu.boundingBox();
       expect(docBox?.x ?? -1).toBeGreaterThanOrEqual(0);
       expect((docBox?.x ?? 0) + (docBox?.width ?? 9999)).toBeLessThanOrEqual(viewportWidth);
-      await docMenu.getByRole('menuitem', { name: 'URL をコピー' }).click();
+      await docMenu.getByRole('button', { name: 'URL をコピー' }).click();
       await expect(docMenu).toBeHidden();
 
       // Inspector sheet menus (quotes & memo) stay inside the viewport and apply.
@@ -511,11 +512,11 @@ for (const target of TARGETS) {
       await expect(page.getByRole('button', { name: '一覧に戻る' })).toBeVisible();
 
       await page.getByRole('button', { name: 'その他の文書操作' }).click();
-      const menu = page.getByRole('menu', { name: '文書メニュー' });
+      const menu = page.getByRole('dialog', { name: '文書メニュー' });
       await expect(menu).toBeVisible();
       const m = await page.evaluate(() => {
-        const menuEl = document.querySelector('.vw-menu[aria-label="文書メニュー"]');
-        const item = [...(menuEl?.querySelectorAll('.vw-menu-row') ?? [])].find((el) =>
+        const menuEl = document.querySelector('.vw-action-sheet');
+        const item = [...(menuEl?.querySelectorAll('.vw-action-item') ?? [])].find((el) =>
           el.textContent?.includes('URL をコピー'),
         );
         const mr = menuEl?.getBoundingClientRect();
@@ -532,7 +533,7 @@ for (const target of TARGETS) {
       expect(m.menuRight, 'menu right inside viewport').toBeLessThanOrEqual(m.viewport);
       expect(m.itemX, 'item left inside viewport').toBeGreaterThanOrEqual(0);
       expect(m.itemRight, 'item right inside viewport').toBeLessThanOrEqual(m.viewport);
-      await menu.getByRole('menuitem', { name: 'URL をコピー' }).click();
+      await menu.getByRole('button', { name: 'URL をコピー' }).click();
       await expect(menu).toBeHidden();
       await context.close();
     });

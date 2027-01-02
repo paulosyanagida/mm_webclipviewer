@@ -88,8 +88,27 @@ describe('ActionSheet structure (REQ-SHELL-05b)', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     const backdrop = container.querySelector('.vw-action-backdrop');
     expect(backdrop).toBeTruthy();
+    // A real tap: pointerdown arms, click closes.
+    fireEvent.pointerDown(backdrop as Element);
     fireEvent.click(backdrop as Element);
     expect(onClose).toHaveBeenCalledTimes(2);
+  });
+
+  it('ignores the trailing click of the long-press that opened the sheet', () => {
+    // REQ-LIST-06 regression: the long-press opens the sheet while the finger is
+    // still down; when it lifts, the synthesized click lands on the backdrop. That
+    // gesture never pointerdowned ON the backdrop, so it must not dismiss the sheet.
+    const onClose = vi.fn();
+    const { container } = render(
+      <ActionSheet open title="t" items={makeItems()} onClose={onClose} />,
+    );
+    const backdrop = container.querySelector('.vw-action-backdrop') as Element;
+    fireEvent.click(backdrop);
+    expect(onClose, 'click without a backdrop pointerdown must not close').not.toHaveBeenCalled();
+    // The NEXT genuine tap (down+up on the backdrop) still closes.
+    fireEvent.pointerDown(backdrop);
+    fireEvent.click(backdrop);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it('does not close when clicking inside the sheet card itself', () => {

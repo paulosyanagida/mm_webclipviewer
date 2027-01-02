@@ -30,8 +30,12 @@ export const EDGE_HOVER_NARROW_PX = 44;
 const TAP_EXCLUDE_SELECTOR =
   'a, button, input, textarea, select, mark, .vw-epub-hl, .vw-pdf-rect-marker, [contenteditable="true"], .vw-page-pill, .vw-edge-nav, .vw-swipe-boundary-peek, [role="toolbar"], .vw-sel-popover';
 
+// Content-level inline buttons (`.vw-mark-btn` highlight spans) intentionally stay
+// swipe-transparent: a horizontal drag never conflicts with their tap action, and
+// the post-swipe click swallow guarantees no accidental activation. UI chrome
+// (pill, edge arrows, toolbars, form fields) still blocks swipe starts entirely.
 const SWIPE_START_EXCLUDE_SELECTOR =
-  '.vw-page-pill, .vw-edge-nav, input, button, textarea, select, [contenteditable="true"], .vw-sel-popover, [role="toolbar"]';
+  '.vw-page-pill, .vw-edge-nav, input, textarea, select, [contenteditable="true"], .vw-sel-popover, [role="toolbar"]';
 
 export interface StagePagingInput {
   /** The article has multiple pages at all (gates single-page fast flick). */
@@ -397,6 +401,14 @@ export function useDocStageInteractions({
       }
     };
 
+    const onClickCapture = (e: MouseEvent) => {
+      if (Date.now() < suppressClickUntilRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
+    stage.addEventListener('click', onClickCapture, true);
     stage.addEventListener('touchstart', onTouchStart, { passive: true });
     stage.addEventListener('touchmove', onTouchMove, { passive: false });
     stage.addEventListener('touchend', onTouchEnd, { passive: true });
@@ -408,6 +420,7 @@ export function useDocStageInteractions({
     stage.addEventListener('pointerleave', onPointerLeave);
     stage.addEventListener('click', onHudInteraction);
     return () => {
+      stage.removeEventListener('click', onClickCapture, true);
       stage.removeEventListener('touchstart', onTouchStart);
       stage.removeEventListener('touchmove', onTouchMove);
       stage.removeEventListener('touchend', onTouchEnd);

@@ -984,6 +984,17 @@ button {
 /* UI-2A: reference 2-col grid (mm_2.0_ui b1b86733 `.row`) — every row's title left
    edge sits on one straight line because the checkbox overlays the 44×32 thumbnail
    instead of consuming layout space. */
+/* REQ-LIST-06: rows are vertical-pan only for the browser — horizontal touch
+   drags must surface as pointer events for the swipe quick actions. */
+.vw-row,
+.vw-row-main,
+.vw-row-tile,
+.vw-row-body,
+.vw-thumb-open,
+.vw-thumb-bundle-btn {
+  touch-action: pan-y;
+}
+
 .vw-row {
   position: relative;
   width: 100%;
