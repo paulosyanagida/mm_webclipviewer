@@ -747,3 +747,105 @@ describe('Phase 1A & 2A: TauriBackend Read/Write IPC contract & boundary validat
     await expect(negativeCountBackend.startIndexRebuild()).rejects.toThrow('[IPC-CONTRACT]');
   });
 });
+
+describe('Phase 5A: Raindrop sync foundation IPC boundary (REQ-SYNC-04, ADR-04)', () => {
+  const STATUS_PAYLOAD = {
+    configured: true,
+    pendingOutbox: 3,
+    unresolvedConflicts: 1,
+    syncCursor: 'cursor-abc',
+    lastReconcileAt: '2026-02-15T10:00:00Z',
+    history: [{ status: 'ok', summary: 'push 3 entries', createdAt: '2026-02-15T10:00:00Z' }],
+  };
+
+  it('invokes exact Rust command names with camelCase payloads and validates the status shape', async () => {
+    const calls: { cmd: string; args?: unknown }[] = [];
+    const responses: Record<string, unknown> = {
+      get_raindrop_sync_status: STATUS_PAYLOAD,
+      set_raindrop_token: { configured: true, connection: null },
+      clear_raindrop_token: { ...STATUS_PAYLOAD, configured: false },
+    };
+    const invoker: IpcInvokeFn = async <T>(cmd: string, args?: unknown): Promise<T> => {
+      calls.push(args ? { cmd, args } : { cmd });
+      return responses[cmd] as T;
+    };
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+
+    const status = await backend.getRaindropSyncStatus();
+    expect(status.configured).toBe(true);
+    expect(status.pendingOutbox).toBe(3);
+    expect(status.history).toHaveLength(1);
+
+    const outcome = await backend.setRaindropToken('  secret-value  ', true);
+    expect(outcome.configured).toBe(true);
+
+    const cleared = await backend.clearRaindropToken();
+    expect(cleared.configured).toBe(false);
+
+    expect(calls).toEqual([
+      { cmd: 'get_raindrop_sync_status' },
+      { cmd: 'set_raindrop_token', args: { token: '  secret-value  ', verify: true } },
+      { cmd: 'clear_raindrop_token' },
+    ]);
+  });
+
+  it('validates the connection-test payload including error-kind enum membership', async () => {
+    const invoker: IpcInvokeFn = async <T>(): Promise<T> =>
+      ({
+        ok: false,
+        userDisplayName: null,
+        errorKind: 'auth',
+        errorMessage: 'raindrop authentication failed (status 401): unauthorized',
+      }) as T;
+    const backend = new TauriBackend({ invoker, strictIpc: true });
+    const result = await backend.testRaindropConnection();
+    expect(result.ok).toBe(false);
+    expect(result.errorKind).toBe('auth');
+
+    const success: IpcInvokeFn = async <T>(): Promise<T> =>
+      ({ ok: true, userDisplayName: 'Sync Tester', errorKind: null, errorMessage: null }) as T;
+    const okBackend = new TauriBackend({ invoker: success, strictIpc: true });
+    expect((await okBackend.testRaindropConnection()).userDisplayName).toBe('Sync Tester');
+  });
+
+  it('rejects malformed payloads with IPC-CONTRACT errors', async () => {
+    const malformed = [
+      { configured: 'yes' }, // wrong type
+      { ...STATUS_PAYLOAD, pendingOutbox: -1 }, // negative count
+      { ...STATUS_PAYLOAD, history: [{ status: 'ok' }] }, // incomplete history row
+    ];
+    for (const payload of malformed) {
+      const invoker: IpcInvokeFn = async <T>(): Promise<T> => payload as T;
+      const backend = new TauriBackend({ invoker, strictIpc: true });
+      await expect(backend.getRaindropSyncStatus()).rejects.toThrow('IPC-CONTRACT');
+    }
+    const badKind: IpcInvokeFn = async <T>(): Promise<T> =>
+      ({ ok: false, userDisplayName: null, errorKind: 'bogus', errorMessage: null }) as T;
+    const backend = new TauriBackend({ invoker: badKind, strictIpc: true });
+    await expect(backend.testRaindropConnection()).rejects.toThrow('IPC-CONTRACT');
+  });
+
+  it('structurally rejects any payload carrying token-shaped fields (ADR-04)', async () => {
+    // The IPC surface must never carry credential material. If the Rust side ever grows
+    // a field named token/secret/password — by accident or malicious patch — the
+    // boundary validator must refuse the payload rather than forward it to the UI.
+    const poisoned: IpcInvokeFn = async <T>(): Promise<T> =>
+      ({ ...STATUS_PAYLOAD, token: 'leaked-secret' }) as T;
+    const backend = new TauriBackend({ invoker: poisoned, strictIpc: true });
+    await expect(backend.getRaindropSyncStatus()).rejects.toThrow('IPC-CONTRACT');
+
+    const poisonedConnection: IpcInvokeFn = async <T>(): Promise<T> =>
+      ({ ok: true, userDisplayName: 'X', errorKind: null, errorMessage: null, secret: 'x' }) as T;
+    const connBackend = new TauriBackend({ invoker: poisonedConnection, strictIpc: true });
+    await expect(connBackend.testRaindropConnection()).rejects.toThrow('IPC-CONTRACT');
+  });
+
+  it('memory and fs backends keep the explicit canSyncRaindrop=false contract', async () => {
+    const { MemoryBackend } = await import('../src/adapters/memory/memoryBackend');
+    const memory: import('../src/core/ports/backend').BackendPort = new MemoryBackend();
+    expect(memory.capabilities().canSyncRaindrop).toBe(false);
+    expect(memory.getRaindropSyncStatus).toBeUndefined();
+    expect(memory.setRaindropToken).toBeUndefined();
+    expect(memory.testRaindropConnection).toBeUndefined();
+  });
+});

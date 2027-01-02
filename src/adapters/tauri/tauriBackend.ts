@@ -16,7 +16,10 @@ import type {
   Marker,
   NavCounts,
   PatchApplyReport,
+  RaindropConnectionTestResult,
+  RaindropSyncStatus,
   RuntimeCapabilities,
+  SetRaindropTokenOutcome,
   WebclipPatch,
 } from '../../core/types/clip';
 import { createTauriIpcBindings, type IpcInvokeFn, type TauriIpcBindings } from './bindings';
@@ -260,6 +263,22 @@ export class TauriBackend implements BackendPort {
 
   async revealInFileManager(itemId: string): Promise<string> {
     return this.callIpc(() => this.ipc.revealInFileManager(itemId));
+  }
+
+  getRaindropSyncStatus(): Promise<RaindropSyncStatus> {
+    return this.callIpc(() => this.ipc.getRaindropSyncStatus());
+  }
+
+  setRaindropToken(token: string, verify?: boolean): Promise<SetRaindropTokenOutcome> {
+    return this.callIpc(() => this.ipc.setRaindropToken(token, verify));
+  }
+
+  clearRaindropToken(): Promise<RaindropSyncStatus> {
+    return this.callIpc(() => this.ipc.clearRaindropToken());
+  }
+
+  testRaindropConnection(): Promise<RaindropConnectionTestResult> {
+    return this.callIpc(() => this.ipc.testRaindropConnection());
   }
 
   private async callIpc<T>(ipcFn: () => Promise<T>): Promise<T> {

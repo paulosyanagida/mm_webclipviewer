@@ -187,6 +187,45 @@ export interface RuntimeCapabilities {
   readonly canImportSnapshot: boolean;
 }
 
+/**
+ * Machine-consumable classification of a Raindrop connection failure (Phase 5A).
+ * `not_configured` means no token is stored; the other kinds mirror the core
+ * `RaindropHttpError` families. Never carries credential material.
+ */
+export type RaindropConnectionErrorKind =
+  'auth' | 'retryable' | 'client' | 'invalid_payload' | 'not_configured';
+
+export interface RaindropConnectionTestResult {
+  readonly ok: boolean;
+  readonly userDisplayName: string | null;
+  readonly errorKind: RaindropConnectionErrorKind | null;
+  readonly errorMessage: string | null;
+}
+
+export interface RaindropSyncHistoryEntry {
+  readonly status: string;
+  readonly summary: string;
+  readonly createdAt: string;
+}
+
+/**
+ * Raindrop sync status snapshot (Phase 5A, REQ-SYNC-04). By construction this shape
+ * has no field capable of carrying token material — the token never crosses IPC.
+ */
+export interface RaindropSyncStatus {
+  readonly configured: boolean;
+  readonly pendingOutbox: number;
+  readonly unresolvedConflicts: number;
+  readonly syncCursor: string | null;
+  readonly lastReconcileAt: string | null;
+  readonly history: readonly RaindropSyncHistoryEntry[];
+}
+
+export interface SetRaindropTokenOutcome {
+  readonly configured: boolean;
+  readonly connection: RaindropConnectionTestResult | null;
+}
+
 export interface BundleChild {
   readonly id: string;
   readonly bundleId: string;

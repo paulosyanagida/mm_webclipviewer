@@ -1,4 +1,5 @@
 mod commands;
+mod keychain_store;
 
 use commands::WorkspaceState;
 use tauri::Manager;
@@ -59,6 +60,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::ping,
+            commands::get_raindrop_sync_status,
+            commands::set_raindrop_token,
+            commands::clear_raindrop_token,
+            commands::test_raindrop_connection,
             commands::list_collections,
             commands::list_known_tags,
             commands::get_nav_counts,

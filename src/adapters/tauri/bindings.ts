@@ -23,6 +23,10 @@ import {
   type NavCounts,
   normalizeMarkerColor,
   type PatchApplyReport,
+  type RaindropConnectionErrorKind,
+  type RaindropConnectionTestResult,
+  type RaindropSyncStatus,
+  type SetRaindropTokenOutcome,
   type WebclipPatch,
 } from '../../core/types/clip';
 
@@ -141,6 +145,10 @@ export interface TauriIpcBindings {
   startIndexRebuild(): Promise<IndexRebuildStatus>;
   openInExternalEditor(itemId: string, kind: 'note' | 'quotation'): Promise<string>;
   revealInFileManager(itemId: string): Promise<string>;
+  getRaindropSyncStatus(): Promise<RaindropSyncStatus>;
+  setRaindropToken(token: string, verify?: boolean): Promise<SetRaindropTokenOutcome>;
+  clearRaindropToken(): Promise<RaindropSyncStatus>;
+  testRaindropConnection(): Promise<RaindropConnectionTestResult>;
 }
 
 /** @deprecated Alias kept for backward compatibility with Phase 1A imports. */
@@ -361,6 +369,87 @@ function normalizeMarker(val: unknown, label: string): Marker {
 function normalizeMarkers(val: unknown, label: string): readonly Marker[] {
   const arr = assertArray<unknown>(val, label);
   return arr.map((item) => normalizeMarker(item, label));
+}
+
+// ——— Raindrop sync foundation validators (Phase 5A, REQ-SYNC-04 / ADR-04) ———
+
+const RAINDROP_ERROR_KINDS: ReadonlySet<RaindropConnectionErrorKind> = new Set([
+  'auth',
+  'retryable',
+  'client',
+  'invalid_payload',
+  'not_configured',
+]);
+
+/**
+ * Field names that must never appear on this IPC surface. The token is write-only:
+ * any payload carrying credential-shaped fields is refused outright rather than
+ * forwarded into the renderer (ADR-04 defense in depth — the structural guarantee
+ * is primary, this scan is the tripwire).
+ */
+const CREDENTIAL_FIELD_NAMES: readonly string[] = ['token', 'secret', 'password', 'authorization'];
+
+function assertNoCredentialFields(obj: Record<string, unknown>, label: string): void {
+  for (const key of Object.keys(obj)) {
+    if (CREDENTIAL_FIELD_NAMES.includes(key.toLowerCase())) {
+      throw new Error(`[IPC-CONTRACT] Credential-shaped field '${key}' forbidden in ${label}`);
+    }
+  }
+}
+
+function assertNullableString(val: unknown): val is string | null {
+  return val === null || typeof val === 'string';
+}
+
+function assertRaindropConnectionTestResult(
+  val: unknown,
+  label: string,
+): RaindropConnectionTestResult {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected connection result object for ${label}`);
+  }
+  const obj = val as Record<string, unknown>;
+  assertNoCredentialFields(obj, label);
+  if (
+    typeof obj.ok !== 'boolean' ||
+    !assertNullableString(obj.userDisplayName) ||
+    !assertNullableString(obj.errorMessage) ||
+    !(obj.errorKind === null || RAINDROP_ERROR_KINDS.has(obj.errorKind as never))
+  ) {
+    throw new Error(`[IPC-CONTRACT] Malformed connection result payload for ${label}`);
+  }
+  return val as RaindropConnectionTestResult;
+}
+
+function assertRaindropSyncStatus(val: unknown, label: string): RaindropSyncStatus {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected sync status object for ${label}`);
+  }
+  const obj = val as Record<string, unknown>;
+  assertNoCredentialFields(obj, label);
+  if (
+    typeof obj.configured !== 'boolean' ||
+    typeof obj.pendingOutbox !== 'number' ||
+    !Number.isSafeInteger(obj.pendingOutbox) ||
+    (obj.pendingOutbox as number) < 0 ||
+    typeof obj.unresolvedConflicts !== 'number' ||
+    !Number.isSafeInteger(obj.unresolvedConflicts) ||
+    (obj.unresolvedConflicts as number) < 0 ||
+    !assertNullableString(obj.syncCursor) ||
+    !assertNullableString(obj.lastReconcileAt) ||
+    !Array.isArray(obj.history) ||
+    !obj.history.every(
+      (row) =>
+        row &&
+        typeof row === 'object' &&
+        typeof (row as Record<string, unknown>).status === 'string' &&
+        typeof (row as Record<string, unknown>).summary === 'string' &&
+        typeof (row as Record<string, unknown>).createdAt === 'string',
+    )
+  ) {
+    throw new Error(`[IPC-CONTRACT] Malformed sync status payload for ${label}`);
+  }
+  return val as RaindropSyncStatus;
 }
 
 export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcBindings {
@@ -682,6 +771,39 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       return assertString(
         await invoker<unknown>('reveal_in_file_manager', { itemId }),
         'reveal_in_file_manager',
+      );
+    },
+    async getRaindropSyncStatus() {
+      return assertRaindropSyncStatus(
+        await invoker<unknown>('get_raindrop_sync_status'),
+        'get_raindrop_sync_status',
+      );
+    },
+    async setRaindropToken(token: string, verify?: boolean) {
+      const res = await invoker<unknown>('set_raindrop_token', { token, verify: verify ?? false });
+      if (!res || typeof res !== 'object') {
+        throw new Error('[IPC-CONTRACT] Expected set-token outcome object');
+      }
+      const obj = res as Record<string, unknown>;
+      assertNoCredentialFields(obj, 'set_raindrop_token');
+      if (typeof obj.configured !== 'boolean') {
+        throw new Error('[IPC-CONTRACT] Malformed set-token outcome payload');
+      }
+      if (obj.connection !== null && obj.connection !== undefined) {
+        assertRaindropConnectionTestResult(obj.connection, 'set_raindrop_token.connection');
+      }
+      return res as SetRaindropTokenOutcome;
+    },
+    async clearRaindropToken() {
+      return assertRaindropSyncStatus(
+        await invoker<unknown>('clear_raindrop_token'),
+        'clear_raindrop_token',
+      );
+    },
+    async testRaindropConnection() {
+      return assertRaindropConnectionTestResult(
+        await invoker<unknown>('test_raindrop_connection'),
+        'test_raindrop_connection',
       );
     },
   };

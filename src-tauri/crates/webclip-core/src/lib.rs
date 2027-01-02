@@ -34,6 +34,8 @@ pub enum CoreError {
     NotFound(String),
     #[error("Invalid input: {0}")]
     InvalidInput(String),
+    #[error("secret store error: {message}")]
+    SecretStore { message: String },
 }
 
 pub type CoreResult<T> = Result<T, CoreError>;
