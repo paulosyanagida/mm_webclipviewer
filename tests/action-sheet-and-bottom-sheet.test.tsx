@@ -163,6 +163,23 @@ describe('ActionSheet keyboard contract (REQ-KBD-03)', () => {
   });
 });
 
+it('Escape inside the sheet never propagates to window keydown listeners (native isolation)', () => {
+  const onClose = vi.fn();
+  renderSheet({ onClose });
+  const windowSpy = vi.fn();
+  window.addEventListener('keydown', windowSpy);
+  try {
+    const firstRow = screen.getByRole('button', { name: '既読にする' });
+    fireEvent.keyDown(firstRow, { key: 'Escape', keyCode: 27 });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // App-level global shortcuts live on window — the sheet must own Escape
+    // structurally, not just inside React's synthetic dispatch.
+    expect(windowSpy).not.toHaveBeenCalled();
+  } finally {
+    window.removeEventListener('keydown', windowSpy);
+  }
+});
+
 describe('BottomSheet 2-stage contract (REQ-SHELL-05b)', () => {
   function renderBottomSheet(props: Partial<Parameters<typeof BottomSheet>[0]> = {}) {
     return render(
@@ -190,6 +207,73 @@ describe('BottomSheet 2-stage contract (REQ-SHELL-05b)', () => {
     expect(sheetFull?.getAttribute('role')).toBe('dialog');
     expect(sheetFull?.getAttribute('aria-modal')).toBe('true');
     expect(container.querySelector('.vw-sheet-scrim')).toBeTruthy();
+  });
+
+  it('drag promotion moves focus into the sheet; Tab cycles inside; Escape closes and restores the trigger', () => {
+    function Harness() {
+      const [size, setSize] = useState<'half' | 'full' | null>(null);
+      return (
+        <>
+          <button type="button" onClick={() => setSize('half')}>
+            インスペクターを開く
+          </button>
+          {size !== null && (
+            <BottomSheet size={size} onSizeChange={setSize} onClose={() => setSize(null)}>
+              <button type="button">内容ボタン</button>
+            </BottomSheet>
+          )}
+        </>
+      );
+    }
+    render(<Harness />);
+    const trigger = screen.getByRole('button', { name: 'インスペクターを開く' });
+    trigger.focus();
+    fireEvent.click(trigger);
+    // Focus stays on the trigger (outside the sheet) in Half — then drag-promote.
+    const grabber = document.querySelector('.vw-sheet-grabber') as Element;
+    fireEvent.pointerDown(grabber, { clientY: 300, pointerId: 1 });
+    fireEvent.pointerMove(grabber, { clientY: 240, pointerId: 1 });
+    fireEvent.pointerUp(grabber, { clientY: 240, pointerId: 1 });
+    // Promotion to Full must move focus INSIDE the sheet so the Tab trap and
+    // Escape listener (both keyed on the sheet element) actually engage.
+    const sheet = document.querySelector('.vw-bottom-sheet') as HTMLElement;
+    expect(sheet.contains(document.activeElement)).toBe(true);
+    // Escape closes and focus returns to the opening trigger.
+    fireEvent.keyDown(sheet.querySelector('button') as Element, { key: 'Escape', keyCode: 27 });
+    expect(document.querySelector('.vw-bottom-sheet')).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('pointerdown on the size toggle button never enters drag mode', () => {
+    const onSizeChange = vi.fn();
+    const onClose = vi.fn();
+    const { container } = renderBottomSheet({ onSizeChange, onClose });
+    const toggle = container.querySelector('.vw-sheet-size-toggle') as Element;
+    // A press on the chevron that slips vertically must not be read as a drag.
+    fireEvent.pointerDown(toggle, { clientY: 100, pointerId: 1 });
+    fireEvent.pointerMove(toggle, { clientY: 180, pointerId: 1 });
+    fireEvent.pointerUp(toggle, { clientY: 180, pointerId: 1 });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onSizeChange).not.toHaveBeenCalled();
+  });
+
+  it('grabber drag captures the pointer after the slop and ignores other pointer ids', () => {
+    const onSizeChange = vi.fn();
+    const { container } = renderBottomSheet({ onSizeChange });
+    const head = container.querySelector('.vw-sheet-head') as HTMLElement;
+    const captureSpy = vi.fn();
+    head.setPointerCapture = captureSpy;
+    const grabber = container.querySelector('.vw-sheet-grabber') as Element;
+    fireEvent.pointerDown(grabber, { clientY: 300, pointerId: 7 });
+    fireEvent.pointerMove(grabber, { clientY: 292, pointerId: 7 });
+    expect(captureSpy).toHaveBeenCalledWith(7);
+    // A second finger must not hijack or cancel the in-progress drag.
+    fireEvent.pointerDown(grabber, { clientY: 300, pointerId: 8 });
+    fireEvent.pointerMove(grabber, { clientY: 100, pointerId: 8 });
+    fireEvent.pointerUp(grabber, { clientY: 100, pointerId: 8 });
+    fireEvent.pointerMove(grabber, { clientY: 240, pointerId: 7 });
+    fireEvent.pointerUp(grabber, { clientY: 240, pointerId: 7 });
+    expect(onSizeChange).toHaveBeenCalledWith('full');
   });
 
   it('grabber drag: dy < -44 promotes to full', () => {

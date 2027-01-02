@@ -162,10 +162,18 @@ export function useDocStageInteractions({
     (open: boolean) => {
       hudOpenRef.current = open;
       setHudOpenState(open);
-      if (open) scheduleHudAutoHide();
-      else clearHudTimer();
+      if (open) {
+        // Re-baseline the scroll tracker on every open: article switches swap or
+        // reset the scroll element WITHOUT a scroll event, so a stale deep value
+        // (e.g. 500) would make every later downward delta negative and the
+        // > 24px auto-hide could never fire in the fresh article.
+        lastScrollTopRef.current = scrollRef.current?.scrollTop ?? 0;
+        scheduleHudAutoHide();
+      } else {
+        clearHudTimer();
+      }
     },
-    [clearHudTimer, scheduleHudAutoHide],
+    [clearHudTimer, scheduleHudAutoHide, scrollRef],
   );
 
   // A narrow sheet opening force-closes the HUD — the sheet always wins the bottom edge.

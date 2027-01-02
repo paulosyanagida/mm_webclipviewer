@@ -120,6 +120,24 @@ describe('tap HUD controller (REQ-DOC-05)', () => {
     expect(hudState(container)).toBe('closed');
   });
 
+  it('scroll residue from a previous article never blocks scroll-hide after re-opening', () => {
+    const { container, getByTestId } = render(<Harness />);
+    const scroller = getByTestId('scroller');
+    // Previous article scrolled deep — the tracker learns 500.
+    Object.defineProperty(scroller, 'scrollTop', { value: 500, configurable: true });
+    fireEvent.scroll(scroller);
+    // Article switch resets scrollTop to 0 WITHOUT a scroll event (element swap).
+    Object.defineProperty(scroller, 'scrollTop', { value: 0, configurable: true });
+    // Open the HUD at the fresh article top, then scroll down 60px.
+    fireEvent.pointerDown(getByTestId('plain-text'), { pointerType: 'touch' });
+    fireEvent.click(getByTestId('plain-text'));
+    expect(hudState(container)).toBe('open');
+    Object.defineProperty(scroller, 'scrollTop', { value: 60, configurable: true });
+    fireEvent.scroll(scroller);
+    // 60 - 500 is negative — without a reset on HUD open the hide never fires.
+    expect(hudState(container)).toBe('closed');
+  });
+
   it('small downward scrolls within 24px keep the HUD open', () => {
     const { container, getByTestId } = render(<Harness />);
     fireEvent.pointerDown(getByTestId('plain-text'), { pointerType: 'touch' });

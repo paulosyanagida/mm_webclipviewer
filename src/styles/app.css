@@ -1926,6 +1926,7 @@ button {
   flex: 1;
   min-height: 0;
   display: flex;
+  position: relative;
 }
 
 .vw-doc-split {
@@ -1939,6 +1940,7 @@ button {
   min-width: 0;
   min-height: 0;
   display: flex;
+  position: relative;
   border-right: 1px solid var(--border-subtle);
 }
 
@@ -4799,6 +4801,26 @@ dialog.vw-alert-dialog::backdrop {
 .vw-doc-stage-wrap.hud-open > .vw-edge-nav:not(:disabled) {
   opacity: 0.94;
   pointer-events: auto;
+}
+
+/* ── Iframe edge gutters (REQ-DOC-05) — narrow-only host touch strips over the
+   sandboxed iframe edges; center content scrolling/selection is unaffected ── */
+.vw-edge-gutter {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  z-index: var(--layer-raised, 10);
+  background: transparent;
+  touch-action: pan-y;
+}
+
+.vw-edge-gutter.is-left {
+  left: 0;
+}
+
+.vw-edge-gutter.is-right {
+  right: 0;
 }
 
 /* ── Cross-article boundary peek card (REQ-DOC-05) ────────────────────────── */

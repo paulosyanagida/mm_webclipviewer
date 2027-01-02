@@ -57,20 +57,35 @@ export interface FloatingPagePillProps {
    * completely unchanged when the flag is off.
    */
   readonly forceVisible?: boolean;
+  /**
+   * Initial mount visibility — wide mouse desktops keep the legacy `true` (the
+   * pill flashes on mount, then fades). Narrow/touch surfaces pass `false` so the
+   * pill is part of the tap-HUD contract instead (REQ-DOC-05): hidden until a tap
+   * reveals the HUD, then driven by `forceVisible`.
+   */
+  readonly defaultVisible?: boolean;
 }
 
 const FADE_IDLE_MS = 2500;
 
 export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPagePillProps>(
   function FloatingPagePill(
-    { currentPage, totalPages, onJump, scrollFocusRef, labels, forceVisible },
+    {
+      currentPage,
+      totalPages,
+      onJump,
+      scrollFocusRef,
+      labels,
+      forceVisible,
+      defaultVisible = true,
+    },
     ref,
   ) {
     const navLabel = labels?.nav ?? 'ページ送り';
     const prevLabel = labels?.prev ?? '前のページ';
     const nextLabel = labels?.next ?? '次のページ';
     const inputLabel = labels?.input ?? 'ページ番号';
-    const [visible, setVisible] = useState(true);
+    const [visible, setVisible] = useState(defaultVisible);
     const [pinned, setPinned] = useState(false);
     const [pageDraft, setPageDraft] = useState<string | null>(null);
     const timerRef = useRef<number | null>(null);

@@ -99,3 +99,13 @@
 - DS/A11y：生 HEX ゼロ・未定義トークンゼロ（tokens.css 全件定義確認）・coarse 44px・`prefers-reduced-motion` で全アニメ抑制・390/1024/1440×Dark/Light 横 overflow ≤0（実テーマボタン切替で 4c-4 内実証）
 - 最終ゲート実測（すべて終了コード 0）：`pnpm check:all` 相当（Vitest **522/522**・E2E **155/155+SLA 2/2**（EPUB 12/12・PDF・4c 8/8 両ランタイム含む））・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑。Single-HTML **3009.8 KiB**・外部資産 0（5 MiB 予算内、`verify-singlehtml.mjs` 無変更）
 - 未検収のまま維持：macOS 実機 `.app` での描画・スクリーンリーダー実機・狭幅実タッチ（Playwright CDP タッチエミュレーションでの代替検証）。グレードは **B+** 維持
+
+## 2026-01-02 Phase 4 Slice 4C 修正ラウンド（Codex Review 3 スレッド＋独立 5 件）
+
+- **BottomSheet Full 昇格フォーカス**（P2 5120956878）：ドラッグ/ボタンいずれの昇格経路でもフォーカス外なら `useLayoutEffect` でシート内へ同期移動（`tabIndex=-1` フォールバック）— Tab トラップ/Escape が必ず機能。グラバーはボタンガード＋スロップ超過時 `setPointerCapture`＋単一 pointerId 追跡で 28px ヘッド外への大きなドラッグも完走（単体 +3 件 Red→Green）
+- **sandbox iframe タッチ橋渡し**（P2 5120956884）：`sandbox=""` 厳守のまま狭幅 HTML モードに 18px 透明エッジガター配備 — iframe 中央のスクロール/選択を阻害せずタップ HUD トグルと端スワイプがホストへ届く。`.vw-doc-html-wrap` を scrollRef 接続しラバーバンド視覚も機能。E2E 4c-5 で sandbox 空表明＋非 force クリック到達性を両ランタイム実証
+- **ActionSheet ネイティブ keydown 遮断**（独立 #2）：シート要素へのネイティブリスナーで Escape/Tab/矢印を処理しネイティブ stopPropagation で構造的隔離。App 単キーショートカットに `[role="dialog"][aria-modal="true"]` モーダル抑止ガード追加 — モーダル展開中 j/k/? 等が背面へ貫通しないことを App レンダリング単体テストで Red→Green
+- **画像サーフェス scrollRef 接続＋スクロール残留バグ修正**（独立 #3）：`.vw-image-stage` に docScrollRef 接続。HUD 開放時 `lastScrollTopRef` を現 scrollTop へリベース — 前記事の深い scrollTop 残留で新記事の >24px 自動非表示が永久不発するバグを解消（単体 Red→Green）
+- **ListPane 行ジェスチャー堅牢化**（独立 #4＋P2 5120985970）：行内サブコントロール（チェックボックス/バンドル展開/並べ替えボタン）をジェスチャー開始から除外しスワイプ trailing click による誤チェックを構造解消。単一 pointerId 追跡＋2 本目タッチでキャンセル＋window レベル pointerup/cancel で画面外リリース残留なし。E2E 4c-6 両ランタイム
+- **ピル狭幅既定非表示**（独立 #5）：`defaultVisible`（既定 true・広幅不変）追加し狭幅は `{!isNarrow}` — 初期非表示→タップで HUD 連動表示→スクロール/4 秒で消去を 4c-3 で表明
+- 最終ゲート実測（すべて終了コード 0）：Vitest **528/528**・E2E **159/159+SLA 2/2**（4c 12/12 両ランタイム=4c-1..4c-6）・ui **16/16**・editor-end **20/20**・Rust 両マニフェスト fmt/clippy/test 全緑。Single-HTML **3011.4 KiB**・外部資産 0（5 MiB 予算内）

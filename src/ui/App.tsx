@@ -310,12 +310,21 @@ export function App({ backend }: AppProps) {
         }
       }
 
+      // Modal sheets (ActionSheet / Full BottomSheet) are not part of the ctx flags
+      // above — while any aria-modal dialog is open, single-key shortcuts must never
+      // punch through to the background article/list (Escape/Tab/arrows are already
+      // isolated natively inside the sheets; this guard covers every other key).
+      const modalSheetOpen =
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        (e.target instanceof Element && e.target.closest('[aria-modal="true"]') !== null);
+
       if (
         ctx.paletteOpen ||
         ctx.settingsOpen ||
         ctx.importDialogOpen ||
         ctx.patchDialogOpen ||
         ctx.purgeDialogItems !== null ||
+        modalSheetOpen ||
         isEditableElement(e.target) ||
         e.metaKey ||
         e.ctrlKey ||

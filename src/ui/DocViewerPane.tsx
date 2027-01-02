@@ -610,25 +610,43 @@ function DocViewerPaneImpl({
 
   const renderIsolatedHtmlFrame = () => {
     if (!item) return null;
+    // REQ-DOC-05 narrow touch bridging: taps inside the `sandbox=""` iframe never
+    // bubble to the host stage, so the HUD toggle and edge swipes would be
+    // unreachable. Transparent 18px edge gutters overlay ONLY the outermost strips
+    // (center scrolling/selection stay inside the iframe) and forward touch to the
+    // stage listeners as ordinary host-dom events. The sandbox attribute itself is
+    // never weakened (REQ-INGEST-03).
+    const gutters = isNarrow ? (
+      <>
+        <div className="vw-edge-gutter is-left" aria-hidden="true" />
+        <div className="vw-edge-gutter is-right" aria-hidden="true" />
+      </>
+    ) : null;
     if (useDesktopProtocol) {
       return (
+        <>
+          <iframe
+            className="vw-html-frame"
+            title="元 HTML（隔離表示）"
+            sandbox=""
+            referrerPolicy="no-referrer"
+            src={buildDesktopClipProtocolUrl(item.id, 'original.html')}
+          />
+          {gutters}
+        </>
+      );
+    }
+    return (
+      <>
         <iframe
           className="vw-html-frame"
           title="元 HTML（隔離表示）"
           sandbox=""
           referrerPolicy="no-referrer"
-          src={buildDesktopClipProtocolUrl(item.id, 'original.html')}
+          srcDoc={srcdoc}
         />
-      );
-    }
-    return (
-      <iframe
-        className="vw-html-frame"
-        title="元 HTML（隔離表示）"
-        sandbox=""
-        referrerPolicy="no-referrer"
-        srcDoc={srcdoc}
-      />
+        {gutters}
+      </>
     );
   };
 
@@ -639,7 +657,7 @@ function DocViewerPaneImpl({
     // and the placeholder fallback are unchanged.
     const imageSrc = resolveImageDisplaySrc(item, capabilities?.runtime);
     return (
-      <div className="vw-scroll vw-image-stage">
+      <div className="vw-scroll vw-image-stage" ref={docScrollRef}>
         <div className="vw-image-canvas" style={{ width: `${imageZoom}%` }} data-zoom={imageZoom}>
           {imageSrc ? (
             <img src={imageSrc} alt={item.title} className="vw-image-media" />
@@ -736,7 +754,16 @@ function DocViewerPaneImpl({
       );
     }
     if (isHtmlCapable && effectiveDocViewMode === 'html') {
-      return <div className="vw-doc-html-wrap">{renderIsolatedHtmlFrame()}</div>;
+      // The wrap doubles as the stage scroller reference: it never scrolls itself
+      // (the iframe document scrolls internally, invisible to the host), but the
+      // swipe layer needs a translation target for rubber-band/intra-slide frames
+      // and a stable element for measurements. Split mode keeps the ref on the
+      // markdown `.vw-scroll` — only one surface may own it at a time.
+      return (
+        <div className="vw-doc-html-wrap" ref={docScrollRef}>
+          {renderIsolatedHtmlFrame()}
+        </div>
+      );
     }
     if (isHtmlCapable && effectiveDocViewMode === 'split') {
       return (
@@ -1263,6 +1290,7 @@ function DocViewerPaneImpl({
               totalPages={bundleChildren.length}
               scrollFocusRef={docScrollRef}
               forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(page, restoreFocus) => jumpToBundlePage(page, restoreFocus)}
             />
           )}
@@ -1274,6 +1302,7 @@ function DocViewerPaneImpl({
               totalPages={pdfNumPages}
               scrollFocusRef={docScrollRef}
               forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(page) => onJumpToPdfPage(page)}
             />
           )}
@@ -1291,6 +1320,7 @@ function DocViewerPaneImpl({
                 input: '章番号',
               }}
               forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(chapter) => onJumpToEpubChapter(chapter)}
             />
           )}

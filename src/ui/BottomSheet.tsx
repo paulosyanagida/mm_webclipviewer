@@ -9,8 +9,14 @@
  *   Full→Half or closes from Half. A click/keyboard toggle mirrors the same
  *   transition for non-drag users (aria-label + title, coarse ≥ 44px in CSS).
  */
-import { type ReactNode, type PointerEvent as ReactPointerEvent, useEffect, useRef } from 'react';
-import { handleFocusTrapKey, isComposingEscape } from './focusTrap';
+import {
+  type ReactNode,
+  type PointerEvent as ReactPointerEvent,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+} from 'react';
+import { handleFocusTrapKey, isComposingEscape, listFocusable } from './focusTrap';
 import { MaximizeIcon, MinimizeIcon } from './icons';
 
 export type BottomSheetSize = 'half' | 'full';
@@ -35,13 +41,32 @@ export function BottomSheet({
   ariaLabel = 'インスペクター',
 }: BottomSheetProps) {
   const sheetRef = useRef<HTMLDivElement>(null);
-  const dragRef = useRef<{ startY: number; active: boolean; dragged: boolean }>({
+  const dragRef = useRef<{
+    startY: number;
+    pointerId: number | null;
+    active: boolean;
+    dragged: boolean;
+  }>({
     startY: 0,
+    pointerId: null,
     active: false,
     dragged: false,
   });
 
   const isFull = size === 'full';
+
+  // Full-mode engagement requires focus INSIDE the sheet: the Tab trap and
+  // Escape listener are keyed on the sheet element, so focus stranded outside
+  // (e.g. on the inspector trigger after a drag promotion) would let Tab escape
+  // behind the scrim. Move focus synchronously on every promotion path — drag,
+  // chevron or keyboard — but only when it is not already inside.
+  useLayoutEffect(() => {
+    if (!isFull) return;
+    const sheet = sheetRef.current;
+    if (!sheet || sheet.contains(document.activeElement)) return;
+    const target = listFocusable(sheet)[0] ?? sheet;
+    target.focus();
+  }, [isFull]);
 
   // REQ-KBD-03 trigger restoration: the sheet mounts when the inspector opens —
   // capture the invoking element once and hand focus back when the sheet unmounts
@@ -53,23 +78,40 @@ export function BottomSheet({
     };
   }, []);
 
+  const resetDrag = () => {
+    dragRef.current = { startY: 0, pointerId: null, active: false, dragged: false };
+  };
+
   const onGrabberPointerDown = (e: ReactPointerEvent<HTMLElement>) => {
     if (e.button !== 0) return;
-    dragRef.current = { startY: e.clientY, active: true, dragged: false };
+    // The chevron toggle is a click/keyboard control — a press on it must never
+    // be interpreted as the start of a drag.
+    if ((e.target as HTMLElement | null)?.closest('button')) return;
+    // A second finger must not hijack an in-progress drag.
+    if (dragRef.current.active) return;
+    dragRef.current = { startY: e.clientY, pointerId: e.pointerId, active: true, dragged: false };
   };
 
   const onGrabberPointerMove = (e: ReactPointerEvent<HTMLElement>) => {
     const drag = dragRef.current;
-    if (!drag.active || drag.dragged) return;
+    if (!drag.active || drag.dragged || e.pointerId !== drag.pointerId) return;
     if (Math.abs(e.clientY - drag.startY) > DRAG_START_SLOP_PX) {
       drag.dragged = true;
+      // The head strip is only 28px tall — without capture the gesture dies the
+      // moment the finger leaves it, long before the -44/56px thresholds.
+      try {
+        e.currentTarget.setPointerCapture?.(e.pointerId);
+      } catch {
+        // jsdom and legacy engines may throw for untracked pointers — capture is best-effort.
+      }
     }
   };
 
-  const finishGrabberDrag = (clientY: number) => {
+  const finishGrabberDrag = (clientY: number, pointerId: number) => {
     const drag = dragRef.current;
-    dragRef.current = { startY: 0, active: false, dragged: false };
-    if (!drag.active || !drag.dragged) return;
+    if (!drag.active || pointerId !== drag.pointerId) return;
+    resetDrag();
+    if (!drag.dragged) return;
     const dy = clientY - drag.startY;
     if (dy < DRAG_PROMOTE_PX) {
       if (!isFull) onSizeChange('full');
@@ -123,6 +165,7 @@ export function BottomSheet({
       <div
         ref={sheetRef}
         className={`vw-bottom-sheet${isFull ? ' is-full' : ' is-half'}`}
+        tabIndex={-1}
         {...(isFull
           ? { role: 'dialog', 'aria-modal': 'true' as const, 'aria-label': ariaLabel }
           : {})}
@@ -131,10 +174,8 @@ export function BottomSheet({
           className="vw-sheet-head"
           onPointerDown={onGrabberPointerDown}
           onPointerMove={onGrabberPointerMove}
-          onPointerUp={(e) => finishGrabberDrag(e.clientY)}
-          onPointerCancel={() => {
-            dragRef.current = { startY: 0, active: false, dragged: false };
-          }}
+          onPointerUp={(e) => finishGrabberDrag(e.clientY, e.pointerId)}
+          onPointerCancel={resetDrag}
         >
           {/* Drag-handle visuals are presentational — the pointer gesture is handled
               on the head strip; keyboard/click users get the chevron toggle instead. */}

@@ -365,6 +365,44 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     expect(screen.queryByRole('dialog', { name: 'コマンドパレット' })).not.toBeInTheDocument();
   });
 
+  it('modal sheets (ActionSheet / Full BottomSheet) suppress background single-key shortcuts', async () => {
+    const backend = new MemoryBackend();
+    render(<App backend={backend} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+    });
+
+    // A modal sheet in the DOM (role=dialog aria-modal=true — the shared
+    // ActionSheet/Full BottomSheet structure) must freeze background shortcuts.
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+    try {
+      fireEvent.keyDown(window, { key: 'j' });
+      // Give any async selection a chance to land — the heading must NOT advance.
+      await new Promise((r) => setTimeout(r, 50));
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'SQLite FTS5 trigram で日本語全文検索を組む',
+      );
+      fireEvent.keyDown(window, { key: '?' });
+      expect(screen.queryByRole('dialog', { name: 'コマンドパレット' })).not.toBeInTheDocument();
+    } finally {
+      modal.remove();
+    }
+
+    // Sanity: once the modal is gone the same keys work again.
+    fireEvent.keyDown(window, { key: 'j' });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent(
+        'Tauri 2 のIPCを薄く保つ設計メモ',
+      );
+    });
+  });
+
   it('supports global j/k navigation, e/f toggles, / search focus, and PaneResizer persistence (REQ-KBD-01, REQ-SHELL-04)', async () => {
     const backend = new MemoryBackend();
     render(<App backend={backend} />);

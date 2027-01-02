@@ -268,24 +268,28 @@ for (const target of TARGETS) {
       const stage = page.locator('.vw-doc-stage-wrap');
       await expect(stage).toBeVisible();
 
-      // Default: HUD closed — edge arrows at opacity 0, stage without hud-open.
+      // Default: HUD closed — edge arrows at opacity 0, stage without hud-open,
+      // and the page pill carries no .is-visible in narrow initial state.
       await expect(stage).not.toHaveClass(/hud-open/);
       expect(await computedOpacity(page, '.vw-edge-nav.is-next')).toBeLessThan(0.1);
+      await expect(page.locator('.vw-page-pill')).not.toHaveClass(/is-visible/);
 
       // Tap non-interactive body text — HUD appears (pill + edge arrows visible).
       const bodyText = page.locator('.vw-doc-md-pane .vw-md-body, .vw-doc-md-pane').first();
       const bc = await centerOf(bodyText);
       await page.touchscreen.tap(bc.x, bc.y);
       await expect(stage).toHaveClass(/hud-open/);
+      await expect(page.locator('.vw-page-pill')).toHaveClass(/is-visible/);
       await expect
         .poll(() => computedOpacity(page, '.vw-edge-nav.is-next'), {
           message: 'edge arrow opacity settles visible under hud-open',
         })
         .toBeGreaterThan(0.5);
 
-      // Downward scroll > 24px hides the HUD immediately.
+      // Downward scroll > 24px hides the HUD immediately — pill visibility follows.
       await page.mouse.wheel(0, 120);
       await expect(stage).not.toHaveClass(/hud-open/);
+      await expect(page.locator('.vw-page-pill')).not.toHaveClass(/is-visible/);
 
       // Tap again — HUD reappears, then auto-hides after 4 seconds of inactivity.
       await page.touchscreen.tap(bc.x, bc.y);
@@ -294,6 +298,75 @@ for (const target of TARGETS) {
       await expect(stage, 'HUD still visible before 4s elapsed').toHaveClass(/hud-open/);
       await page.waitForTimeout(2200);
       await expect(stage, 'HUD auto-hidden after 4s inactivity').not.toHaveClass(/hud-open/);
+      await close();
+    });
+
+    test('4c-6: row sub-controls never start gestures; swipe trailing click never flips the checkbox', async ({
+      browser,
+    }) => {
+      const { page, close } = await bootNarrowTouch(browser);
+      await expect(page.getByRole('listbox', { name: 'アイテム一覧' })).toBeVisible();
+
+      const sqliteRow = page.locator('.vw-row[data-item-id]', { hasText: 'SQLite FTS5' }).first();
+      const checkbox = sqliteRow.locator('.vw-row-check');
+      const cc = await centerOf(checkbox);
+
+      // Long-press ON the checkbox owns its own gesture — the row ActionSheet
+      // must not open from it.
+      await touchHold(page, cc.x, cc.y, 650);
+      await expect(page.getByRole('dialog', { name: /SQLite FTS5/ })).toHaveCount(0);
+
+      // A horizontal drag starting on the checkbox is not a row swipe.
+      const beforeRead = await sqliteRow.evaluate((el) => el.classList.contains('is-read'));
+      await touchDrag(page, cc.x, cc.y, 120, 0);
+      expect(await sqliteRow.evaluate((el) => el.classList.contains('is-read'))).toBe(beforeRead);
+
+      // A swipe on the row body toggles read but must never flip the checkbox
+      // through the trailing click of the gesture.
+      const beforeChecked = await checkbox.isChecked();
+      const mc = await centerOf(sqliteRow.locator('.vw-row-main'));
+      await touchDrag(page, mc.x, mc.y, 120, 0);
+      expect(await checkbox.isChecked()).toBe(beforeChecked);
+      await close();
+    });
+
+    test('4c-5: narrow sandboxed-iframe surface — edge gutters bridge HUD toggle + navigation, sandbox stays empty', async ({
+      browser,
+    }) => {
+      const { page, close } = await bootNarrowTouch(browser);
+      await openRowByTitle(page, '和文組版');
+      await page.getByRole('button', { name: '元 HTML 表示' }).click();
+      const frame = page.locator('iframe.vw-html-frame');
+      await expect(frame).toBeVisible();
+      // Security invariant (REQ-INGEST-03): the sandbox attribute stays EMPTY —
+      // no allow-scripts / allow-same-origin ever.
+      expect(await frame.getAttribute('sandbox')).toBe('');
+
+      const stage = page.locator('.vw-doc-stage-wrap');
+      await expect(stage).not.toHaveClass(/hud-open/);
+
+      // Taps inside the sandboxed iframe never bubble to the stage — the
+      // transparent edge gutter is the host-side touch surface that must still
+      // reach the HUD toggle.
+      const box = await frame.boundingBox();
+      if (!box) throw new Error('iframe box missing');
+      await page.touchscreen.tap(box.x + box.width - 9, box.y + box.height / 2);
+      await expect(stage, 'gutter tap toggles the HUD open').toHaveClass(/hud-open/);
+
+      // Edge arrows become touch-reachable and navigate to the next article.
+      const nextArrow = page.locator('.vw-edge-nav.is-next');
+      await expect.poll(() => computedOpacity(page, '.vw-edge-nav.is-next')).toBeGreaterThan(0.5);
+      // In HTML mode the article body lives inside the opaque sandboxed iframe —
+      // navigation is observable through the host edge-arrow labels instead.
+      const beforeLabel = await nextArrow.getAttribute('aria-label');
+      // No force — a plain click must pass actionability, proving the arrow is
+      // genuinely touch-reachable (visible + pointer-events) once the HUD is open.
+      await nextArrow.click();
+      await expect
+        .poll(async () => page.locator('.vw-edge-nav.is-next').getAttribute('aria-label'), {
+          message: 'next-article edge label changes after navigation',
+        })
+        .not.toBe(beforeLabel);
       await close();
     });
 

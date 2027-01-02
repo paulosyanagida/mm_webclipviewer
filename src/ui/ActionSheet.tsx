@@ -8,7 +8,7 @@
  * - focus trap with wrap-around Tab, Escape close that respects IME composition
  *   and propagation isolation, and focus restoration to the trigger element.
  */
-import { type KeyboardEvent, type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react';
+import { type ReactNode, type RefObject, useEffect, useLayoutEffect, useRef } from 'react';
 import { handleFocusTrapKey, isComposingEscape } from './focusTrap';
 
 export interface ActionSheetItem {
@@ -61,45 +61,50 @@ export function ActionSheet({
     };
   }, [open, triggerRef]);
 
+  // Native keydown isolation (BottomSheet parity): React's synthetic stopPropagation
+  // cannot be trusted to shield window-level listeners in every embedding (portals,
+  // capture-phase handlers), so Escape/Tab/arrow keys are handled by a NATIVE listener
+  // on the sheet element itself with native stopPropagation — structural isolation
+  // from the App-level global shortcut handler regardless of dispatch order.
+  useEffect(() => {
+    if (!open) return undefined;
+    const sheet = sheetRef.current;
+    if (!sheet) return undefined;
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isComposingEscape(e.keyCode, e.isComposing)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
+        if (handleFocusTrapKey(sheet, e.key, e.shiftKey)) e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+        // Arrow-key row navigation matching the mm_2.0_ui reference contract.
+        const rows = [...sheet.querySelectorAll<HTMLElement>('.vw-action-item, .vw-action-cancel')];
+        if (rows.length > 0) {
+          e.preventDefault();
+          const idx = rows.indexOf(document.activeElement as HTMLElement);
+          if (e.key === 'ArrowDown') rows[(idx + 1) % rows.length]?.focus();
+          else if (e.key === 'ArrowUp') rows[(idx - 1 + rows.length) % rows.length]?.focus();
+          else if (e.key === 'Home') rows[0]?.focus();
+          else rows[rows.length - 1]?.focus();
+        }
+        e.stopPropagation();
+      }
+    };
+    sheet.addEventListener('keydown', onKeyDown);
+    return () => sheet.removeEventListener('keydown', onKeyDown);
+  }, [open, onClose]);
+
   if (!open) return null;
 
   // Danger rows always render last, separated from normal actions.
   const ordered = [...items.filter((i) => !i.danger), ...items.filter((i) => i.danger)];
-
-  const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.key === 'Escape') {
-      if (isComposingEscape(e.nativeEvent.keyCode, e.nativeEvent.isComposing)) return;
-      e.preventDefault();
-      // The sheet owns this Escape — the App-level global handler must not race it.
-      e.stopPropagation();
-      onClose();
-      return;
-    }
-    if (e.key === 'Tab' && sheetRef.current) {
-      if (handleFocusTrapKey(sheetRef.current, e.key, e.shiftKey)) e.preventDefault();
-      return;
-    }
-    // Arrow-key row navigation matching the mm_2.0_ui reference contract.
-    const rows = [
-      ...(sheetRef.current?.querySelectorAll<HTMLElement>('.vw-action-item, .vw-action-cancel') ??
-        []),
-    ];
-    if (rows.length === 0) return;
-    const idx = rows.indexOf(document.activeElement as HTMLElement);
-    if (e.key === 'ArrowDown') {
-      e.preventDefault();
-      rows[(idx + 1) % rows.length]?.focus();
-    } else if (e.key === 'ArrowUp') {
-      e.preventDefault();
-      rows[(idx - 1 + rows.length) % rows.length]?.focus();
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      rows[0]?.focus();
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      rows[rows.length - 1]?.focus();
-    }
-  };
 
   return (
     // Backdrop is a plain div — taps on the backdrop itself (not the card) close.
@@ -123,7 +128,6 @@ export function ActionSheet({
         role="dialog"
         aria-modal="true"
         aria-label={ariaLabel ?? title ?? '操作メニュー'}
-        onKeyDown={onKeyDown}
       >
         <div className="vw-action-group">
           {title && <div className="vw-action-title">{title}</div>}

@@ -557,7 +557,12 @@ export function ListPane({
   // mm_2.0_ui reference. Abolished Later/Archive actions are intentionally absent.
   const [rowActionItem, setRowActionItem] = useState<ClipItem | null>(null);
   const lpTimerRef = useRef<number | null>(null);
-  const gestureRowRef = useRef<{ id: string; startX: number; startY: number } | null>(null);
+  const gestureRowRef = useRef<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
   const suppressRowClickUntilRef = useRef(0);
 
   useEffect(() => {
@@ -575,15 +580,37 @@ export function ListPane({
       if (!(target instanceof HTMLElement)) return null;
       const row = target.closest<HTMLElement>('.vw-row[data-item-id]');
       if (!row || !viewport.contains(row)) return null;
+      // In-row interactive children (checkbox, bundle expand, child reorder buttons)
+      // own their gestures — a row swipe or long-press must never start on them,
+      // or the trailing click of the gesture would also flip the control
+      // (Codex 5120985970). `.vw-row-main` is the row body itself and stays eligible.
+      const control = target.closest('input, button');
+      if (control && !control.classList.contains('vw-row-main')) return null;
       const id = row.dataset.itemId;
       return id ? { id } : null;
     };
 
+    const cancelGesture = () => {
+      cancelLongPressTimer();
+      gestureRowRef.current = null;
+    };
+
     const onPointerDown = (e: PointerEvent) => {
       if (e.pointerType !== 'touch') return;
+      // A second finger cancels the in-progress gesture outright — multi-touch
+      // row gestures are never meaningful.
+      if (gestureRowRef.current) {
+        cancelGesture();
+        return;
+      }
       const row = resolveRow(e.target);
       if (!row) return;
-      gestureRowRef.current = { id: row.id, startX: e.clientX, startY: e.clientY };
+      gestureRowRef.current = {
+        id: row.id,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+      };
       cancelLongPressTimer();
       lpTimerRef.current = window.setTimeout(() => {
         lpTimerRef.current = null;
@@ -600,17 +627,19 @@ export function ListPane({
 
     const onPointerMove = (e: PointerEvent) => {
       const gesture = gestureRowRef.current;
-      if (!gesture) return;
+      if (!gesture || e.pointerId !== gesture.pointerId) return;
       if (Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) > 10) {
         cancelLongPressTimer();
       }
     };
 
+    // pointerup/cancel are captured on WINDOW: a finger released beyond the screen
+    // edge (or outside the list viewport) never leaves a half-armed gesture behind.
     const onPointerUp = (e: PointerEvent) => {
       cancelLongPressTimer();
       const gesture = gestureRowRef.current;
       gestureRowRef.current = null;
-      if (!gesture || e.pointerType !== 'touch') return;
+      if (!gesture || e.pointerType !== 'touch' || e.pointerId !== gesture.pointerId) return;
       const dx = e.clientX - gesture.startX;
       const dy = e.clientY - gesture.startY;
       // Vertical-dominant motion is list scrolling — never a swipe action.
@@ -630,13 +659,13 @@ export function ListPane({
 
     viewport.addEventListener('pointerdown', onPointerDown);
     viewport.addEventListener('pointermove', onPointerMove);
-    viewport.addEventListener('pointerup', onPointerUp);
-    viewport.addEventListener('pointercancel', onPointerCancel);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     return () => {
       viewport.removeEventListener('pointerdown', onPointerDown);
       viewport.removeEventListener('pointermove', onPointerMove);
-      viewport.removeEventListener('pointerup', onPointerUp);
-      viewport.removeEventListener('pointercancel', onPointerCancel);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       cancelLongPressTimer();
     };
   }, [onToggleReadItem, onToggleFavItem]);
