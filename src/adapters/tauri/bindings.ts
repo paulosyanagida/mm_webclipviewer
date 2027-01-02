@@ -1,4 +1,5 @@
 import { Channel, type InvokeArgs, type InvokeOptions, invoke } from '@tauri-apps/api/core';
+import { normalizeAutoReadSettings } from '../../core/reading/autoRead';
 import {
   type AppSettings,
   type BackupResult,
@@ -308,7 +309,10 @@ function assertAppSettings(val: unknown): AppSettings {
   if (typeof obj.theme !== 'string' || typeof obj.readingFontSize !== 'number') {
     throw new Error('[IPC-CONTRACT] Malformed AppSettings payload');
   }
-  return val as AppSettings;
+  // ADR-06 boundary normalization: a pre-4D desktop shell (or a hand-edited
+  // state.db) may answer with the three auto-read keys missing entirely — the
+  // normalizer restores safe defaults instead of leaking undefined downstream.
+  return { ...(val as AppSettings), ...normalizeAutoReadSettings(obj) };
 }
 
 function assertIngestResult(val: unknown): IngestClipResult {

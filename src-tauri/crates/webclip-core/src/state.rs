@@ -2989,6 +2989,11 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             external_editor_command: settings.external_editor_command.trim().to_string(),
             watch_debounce_ms: settings.watch_debounce_ms.clamp(100, 5000),
             max_import_size_mb: settings.max_import_size_mb.clamp(1, 2048),
+            // ADR-06: booleans need no clamping; the delay is clamped to the same
+            // `1..=60` contract the TypeScript boundary enforces.
+            auto_mark_read: settings.auto_mark_read,
+            auto_mark_read_delay_sec: settings.auto_mark_read_delay_sec.clamp(1, 60),
+            auto_mark_read_on_scroll_end: settings.auto_mark_read_on_scroll_end,
         };
         let json = serde_json::to_string(&normalized)?;
         self.conn.execute(
@@ -3850,6 +3855,76 @@ mod tests {
         let loaded = reopened.get_app_settings().expect("load settings");
         assert_eq!(loaded.reading_font_family, "custom");
         assert_eq!(loaded.reading_font_custom, "Hiragino Mincho ProN");
+    }
+
+    #[test]
+    fn adr06_pre4d_settings_json_deserializes_with_safe_auto_read_defaults() {
+        // Pre-4D state.db JSON lacks all three auto-read keys — every pre-existing
+        // field must survive while the new fields take their safe defaults:
+        // master OFF, delay 3s, scroll-end ON (inert while the master is off).
+        let legacy = r#"{
+            "theme": "Light",
+            "readingFontSize": 18,
+            "readingFontFamily": "custom",
+            "readingFontCustom": "Hiragino Mincho ProN",
+            "externalEditorCommand": "mm_editor",
+            "watchDebounceMs": 450,
+            "maxImportSizeMb": 42
+        }"#;
+        let parsed: AppSettings =
+            serde_json::from_str(legacy).expect("pre-4D JSON must still deserialize");
+        assert_eq!(parsed.theme, "Light");
+        assert_eq!(parsed.reading_font_size, 18);
+        assert_eq!(parsed.reading_font_family, "custom");
+        assert_eq!(parsed.reading_font_custom, "Hiragino Mincho ProN");
+        assert_eq!(parsed.external_editor_command, "mm_editor");
+        assert_eq!(parsed.watch_debounce_ms, 450);
+        assert_eq!(parsed.max_import_size_mb, 42);
+        assert!(!parsed.auto_mark_read, "master switch must default OFF");
+        assert_eq!(parsed.auto_mark_read_delay_sec, 3);
+        assert!(
+            parsed.auto_mark_read_on_scroll_end,
+            "scroll-end defaults ON"
+        );
+    }
+
+    #[test]
+    fn adr06_save_app_settings_clamps_delay_and_roundtrips() {
+        let dir = tempdir().expect("tempdir");
+        let mut store = StateStore::open_file(&dir.path().join("state.db")).expect("open");
+
+        let mut settings = AppSettings {
+            auto_mark_read: true,
+            auto_mark_read_delay_sec: 999,
+            auto_mark_read_on_scroll_end: false,
+            ..AppSettings::default()
+        };
+        let saved = store.save_app_settings(&settings).expect("save clamped");
+        assert!(saved.auto_mark_read);
+        assert_eq!(
+            saved.auto_mark_read_delay_sec, 60,
+            "999 clamps to the 60s ceiling"
+        );
+        assert!(!saved.auto_mark_read_on_scroll_end);
+
+        settings.auto_mark_read_delay_sec = 0;
+        let saved = store.save_app_settings(&settings).expect("save floor");
+        assert_eq!(
+            saved.auto_mark_read_delay_sec, 1,
+            "0 clamps to the 1s floor"
+        );
+
+        settings.auto_mark_read_delay_sec = 12;
+        let saved = store.save_app_settings(&settings).expect("save exact");
+        assert_eq!(saved.auto_mark_read_delay_sec, 12);
+
+        // Roundtrip through the database proves persistence across restarts.
+        drop(store);
+        let reopened = StateStore::open_file(&dir.path().join("state.db")).expect("reopen");
+        let loaded = reopened.get_app_settings().expect("load");
+        assert!(loaded.auto_mark_read);
+        assert_eq!(loaded.auto_mark_read_delay_sec, 12);
+        assert!(!loaded.auto_mark_read_on_scroll_end);
     }
 
     #[test]

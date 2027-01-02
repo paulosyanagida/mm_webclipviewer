@@ -6481,6 +6481,7 @@ mod tests {
                 external_editor_command: "mm_editor".into(),
                 watch_debounce_ms: 300,
                 max_import_size_mb: 100,
+                ..AppSettings::default()
             })
             .expect("save settings");
         assert_eq!(ws.get_app_settings().expect("get settings"), saved_settings);

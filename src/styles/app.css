@@ -4085,6 +4085,48 @@ dialog.vw-alert-dialog::backdrop {
   flex-wrap: wrap;
 }
 
+/* ADR-06 auto-read settings — checkbox rows whose entire label is the hit target.
+   Coarse-pointer media lifts the row to the 44px DS contract. */
+.vw-settings-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  cursor: pointer;
+  color: var(--text-primary);
+  font-size: var(--typescale-ui-body-size, 13px);
+}
+
+.vw-settings-check input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.vw-settings-check input[type="checkbox"]:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (pointer: coarse) {
+  .vw-settings-check {
+    min-height: 44px;
+  }
+
+  .vw-settings-check input[type="checkbox"] {
+    width: 22px;
+    height: 22px;
+  }
+
+  .vw-settings-inline > .vw-input-num,
+  .vw-settings-inline > .vw-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
+}
+
 .vw-settings-row {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;

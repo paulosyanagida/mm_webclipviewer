@@ -283,8 +283,8 @@ describe('Slice 3.2C cross-runtime real-file round-trip', () => {
     expect(html?.linksOut).toContain(pdfId);
 
     // FTS: Workspace-mode-written body hits Desktop search immediately.
-    expect(dump1.searchHits['往復カナリア']).toContain(htmlId);
-    expect(dump1.searchHits['クロスランタイム']).toContain(htmlId);
+    expect(dump1.searchHits.往復カナリア).toContain(htmlId);
+    expect(dump1.searchHits.クロスランタイム).toContain(htmlId);
 
     // ------------------------------------------------------------------
     // 復路 Phase 1: Rust mutates the same folder.

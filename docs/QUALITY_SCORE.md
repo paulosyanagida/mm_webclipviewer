@@ -109,3 +109,25 @@
 - **ListPane 行ジェスチャー堅牢化**（独立 #4＋P2 5120985970）：行内サブコントロール（チェックボックス/バンドル展開/並べ替えボタン）をジェスチャー開始から除外しスワイプ trailing click による誤チェックを構造解消。単一 pointerId 追跡＋2 本目タッチでキャンセル＋window レベル pointerup/cancel で画面外リリース残留なし。E2E 4c-6 両ランタイム
 - **ピル狭幅既定非表示**（独立 #5）：`defaultVisible`（既定 true・広幅不変）追加し狭幅は `{!isNarrow}` — 初期非表示→タップで HUD 連動表示→スクロール/4 秒で消去を 4c-3 で表明
 - 最終ゲート実測（すべて終了コード 0）：Vitest **528/528**・E2E **159/159+SLA 2/2**（4c 12/12 両ランタイム=4c-1..4c-6）・ui **16/16**・editor-end **20/20**・Rust 両マニフェスト fmt/clippy/test 全緑。Single-HTML **3011.4 KiB**・外部資産 0（5 MiB 予算内）
+
+## 2026-01-02 Phase 4 Slice 4D（ADR-06 自動既読オプション）検証エビデンス＋Phase 4 完了サマリー
+
+- **AppSettings 拡張・完全後方互換**（TS+Rust 双方・スキーマバージョン不変）：`autoMarkRead`（既定 **false** — 自動既読は常にオプトイン）/ `autoMarkReadDelaySec`（既定 3・`1..=60` 整数クランプ）/ `autoMarkReadOnScrollEnd`（既定 true・マスター OFF では不活性）。Rust `#[serde(default)]` で pre-4D `state.db` JSON が 3 キー欠落のまま `theme`/`reading_font_family`/`reading_font_custom`/`external_editor_command` 等を保持してデシリアライズされることを単体テストで実証（`adr06_pre4d_settings_json_deserializes_with_safe_auto_read_defaults`）＋`save_app_settings` クランプ（999→60・0→1・12→12）＆ DB 往復テスト。TS 側は memory/fs/tauri 全アダプタで境界正規化を統一
+- **純粋判定ロジック**（`src/core/reading/autoRead.ts`・DOM グローバルゼロ・純粋性スキャン強制）：`clampAutoMarkReadDelaySec`（NaN/非有限→3）・`isEligibleForAutoRead`（7 条件ゲート）・`isScrolledToEnd`（`scrollHeight > clientHeight + 8` の真のスクロール可能性を要求 — 短文非スクロール文書の誤発火を構造的に防止）— 単体 11/11
+- **冪等一方通行アクション**（`useViewerController`）：`markReadAuto` は発火時にバックエンドへ再照合し `unread === true && !trashedAt` のときのみ遷移 — タイマー/スクロール競合でも未読へ反転しない（手動既読切替との undo スタック汚染分離）。**手動未読尊重**：手動で未読に戻したアイテムは同一表示セッション内で自動再既読化せず、別記事経由の再訪問で再武装 — コントローラー統合テストで直接実証。**未読ナビ安全性**：`nav === 'unread'` での自動既読化は手動既読化と完全同一の選択保持パスを辿り閲覧面が白紙化しないことを両パス直接比較テストで実証（統合 10/10）
+- **2 トリガー配線**：滞在タイマー（選択から `delaySec*1000`ms・記事切替/アンマウント/設定 OFF で必ずキャンセル — 旧記事への遅延発火なし）＋末尾スクロール（安定ステージラッパーの capture フェーズリスナー — サーフェス交換で孤児化しない設計・バンドル最終子ページ/PDF 最終ページ/EPUB 最終章ゲートつき・`{total:0}` 未報告は final 扱いしない早発防止）。抑止条件は発火時再評価：モーダル（`[role="dialog"][aria-modal="true"]`）・`visibilityState === 'hidden'`・狭幅リスト専用表示・ゴミ箱
+- **設定ダイアログ**（コンテンツタブ）：マスタートグル＋IME 合成尊重の滞在秒入力（blur/Enter コミット・クランプ・制御入力フラッシュ競合を同期 ref ミラーで構造排除）＋末尾スクロールトグル。coarse 44px ヒットターゲット・意味トークンのみ。E2E で実証した実バグ修正：設定ダイアログの下書き state は初回マウント（バックエンド非同期ロード前の既定値）で凍結されるため、`settings` 変化時の再同期が必要（既存フィールドと同じパターンへ追従）
+- **E2E（`phase4-4d-auto-read.spec.ts`・Vite＋Single-HTML `file://` 両ランタイム 6/6）**：4d-1 既定 OFF 不発→設定 ON・1 秒保存→リロード永続→滞在既読化（`.is-read`＋未読件数 -1）→手動未読は同セッション再既読化なし。4d-2 滞在 30 秒＋末尾スクロール ON で長文末尾到達時に dwell より遥か前方（≤5s）で既読化（長文フィクスチャの真の overflow>200px を表明して空虚 pass を防止）。4d-3 狭幅 390px coarse ヒットターゲット ≥44px・390/1024/1440×Dark/Light 実テーマ切替 overflow ≤0・狭幅リストのまま記事未開放では不発
+- **セキュリティ設計境界（REQ-INGEST-03）**：元 HTML 表示は `sandbox=""` 隔離 iframe 内のスクロールへ意図的にセンサーを取り付けない（`allow-scripts`/`allow-same-origin` は永久に禁止）— 同サーフェスでは滞在時間トリガー（`autoMarkReadDelaySec`）が自動既読を担い、Split / Markdown / PDF / EPUB では末尾スクロールと滞在時間の双方が動作する
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **549/549**・E2E **165/165**・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑。Single-HTML **3033.3 KiB**・外部資産 0（5 MiB 予算内）
+
+### Phase 4 完了サマリー
+
+| Slice | スコープ                                                                         | 検証                                                     |
+| ----- | -------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| 4A    | PDF ページビューア（ズーム・ピル・狭幅統合）                                     | 両ランタイム E2E＋単体・PR #22 マージ済み                |
+| 4B    | EPUB ビューア（章送り・CFI 引用アンカー・ハイライト）                            | E2E 12/12 両ランタイム・PR #23/#24 マージ済み            |
+| 4C    | 狭幅操作系（2 段 BottomSheet・共通 ActionSheet・タップ HUD・水平スワイプ差別化） | E2E 12/12 両ランタイム・PR #25 マージ済み（`424c445`）   |
+| 4D    | ADR-06 自動既読オプション（既定 OFF・2 トリガー・冪等一方通行）                  | E2E 6/6 両ランタイム＋統合 10/10＋純粋 11/11・本スライス |
+
+Phase 4 の自動検証可能スコープはすべて完了。**残る未検収は実機項目のみ**（macOS 実機 `.app` 描画・スクリーンリーダー実機・狭幅実タッチデバイス・30k 実機プロファイル — `docs/v1.0-acceptance-checklist.md` の手動 `[ ]` 項目に委譲・変更なし）。Phase 5 の Raindrop 本番スモーク／`inbox/` 連携は別スコープ。グレードは **B+** 維持。

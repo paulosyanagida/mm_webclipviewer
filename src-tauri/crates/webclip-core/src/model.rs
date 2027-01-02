@@ -486,6 +486,24 @@ pub struct AppSettings {
     pub external_editor_command: String,
     pub watch_debounce_ms: u32,
     pub max_import_size_mb: u32,
+    /// ADR-06 automatic read marking master switch — the product default is
+    /// manual-only, so pre-4D payloads (missing key) MUST deserialize to `false`.
+    #[serde(default)]
+    pub auto_mark_read: bool,
+    /// Dwell seconds before automatic marking fires — clamped to `1..=60` at save.
+    #[serde(default = "default_auto_mark_read_delay_sec")]
+    pub auto_mark_read_delay_sec: u32,
+    /// Scroll-to-end trigger — default ON but inert while the master switch is off.
+    #[serde(default = "default_auto_mark_read_on_scroll_end")]
+    pub auto_mark_read_on_scroll_end: bool,
+}
+
+fn default_auto_mark_read_delay_sec() -> u32 {
+    3
+}
+
+fn default_auto_mark_read_on_scroll_end() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -498,6 +516,9 @@ impl Default for AppSettings {
             external_editor_command: String::new(),
             watch_debounce_ms: 300,
             max_import_size_mb: 100,
+            auto_mark_read: false,
+            auto_mark_read_delay_sec: 3,
+            auto_mark_read_on_scroll_end: true,
         }
     }
 }
