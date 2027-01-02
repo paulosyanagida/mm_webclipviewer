@@ -150,6 +150,9 @@ pub struct SyncConflictRow {
     pub created_at: String,
 }
 
+/// `(id, parent_id, raindrop_id, name)` collection linkage row.
+pub type CollectionLinkageRow = (String, Option<String>, Option<i64>, String);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SyncHistoryRow {
     pub id: i64,
@@ -583,6 +586,99 @@ pub fn iso8601_add_secs(iso: &str, secs: u64) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
+// engine-internal conn-level writers (Slice 5B) — echo-free by construction:
+// none of these touch sync_outbox; only user-mutation wiring does.
+// ---------------------------------------------------------------------------
+
+pub fn set_item_raindrop_linkage_conn(
+    conn: &Connection,
+    item_id: &str,
+    raindrop_id: Option<i64>,
+    sync_base_json: Option<&str>,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET raindrop_id = ?2, sync_base_json = ?3 WHERE id = ?1",
+        params![item_id, raindrop_id, sync_base_json],
+    )?;
+    Ok(())
+}
+
+/// Writes the upstream highlight identity onto a local marker row — echo-free: never
+/// enqueues anything. Matching is the caller's concern (content-key pairing after a
+/// successful push response).
+pub fn set_marker_raindrop_highlight_id_conn(
+    conn: &Connection,
+    marker_id: &str,
+    raindrop_highlight_id: Option<&str>,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE markers SET raindrop_highlight_id = ?2 WHERE id = ?1",
+        params![marker_id, raindrop_highlight_id],
+    )?;
+    Ok(())
+}
+
+/// Detaches an item from its upstream identity WITHOUT touching the outbox — the
+/// `remote_deleted` resolution primitive. The local entity (files, companions, rows)
+/// is never modified here.
+pub fn unlink_item_remote_conn(conn: &Connection, item_id: &str) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET raindrop_id = NULL, sync_base_json = NULL WHERE id = ?1",
+        params![item_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_item_sync_base_conn(
+    conn: &Connection,
+    item_id: &str,
+    sync_base_json: &str,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE items SET sync_base_json = ?2 WHERE id = ?1",
+        params![item_id, sync_base_json],
+    )?;
+    Ok(())
+}
+
+pub fn set_collection_raindrop_id_conn(
+    conn: &Connection,
+    collection_id: &str,
+    raindrop_id: Option<i64>,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE collections SET raindrop_id = ?2 WHERE id = ?1",
+        params![collection_id, raindrop_id],
+    )?;
+    Ok(())
+}
+
+pub fn set_marker_remote_id_conn(
+    conn: &Connection,
+    marker_id: &str,
+    raindrop_highlight_id: Option<&str>,
+) -> CoreResult<()> {
+    conn.execute(
+        "UPDATE markers SET raindrop_highlight_id = ?2 WHERE id = ?1",
+        params![marker_id, raindrop_highlight_id],
+    )?;
+    Ok(())
+}
+
+pub fn read_item_sync_base_conn(conn: &Connection, item_id: &str) -> CoreResult<Option<String>> {
+    // outer Option = item existence, inner = the nullable column — flattened because the
+    // engine only cares about the snapshot value itself.
+    let row: Option<Option<String>> = conn
+        .query_row(
+            "SELECT sync_base_json FROM items WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(row.flatten())
+}
+
+// ---------------------------------------------------------------------------
 // StateStore API surface
 // ---------------------------------------------------------------------------
 
@@ -848,6 +944,113 @@ impl StateStore {
 
     pub fn set_last_reconcile_at(&mut self, at: &str) -> CoreResult<()> {
         self.set_setting_text("raindrop_last_reconcile_at", at)
+    }
+
+    // ——— sync engine support accessors (Slice 5B) ———
+
+    /// Reverse lookup: local item id carrying this upstream identity, if any.
+    pub fn get_item_id_by_raindrop_id(&self, raindrop_id: i64) -> CoreResult<Option<String>> {
+        self.connection()
+            .query_row(
+                "SELECT id FROM items WHERE raindrop_id = ?1",
+                params![raindrop_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Reads `(raindrop_id, sync_base_json)` for one item.
+    pub fn get_item_sync_linkage(
+        &self,
+        item_id: &str,
+    ) -> CoreResult<Option<(Option<i64>, Option<String>)>> {
+        self.connection()
+            .query_row(
+                "SELECT raindrop_id, sync_base_json FROM items WHERE id = ?1",
+                params![item_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Every item carrying an upstream identity — the reconcile universe.
+    pub fn list_items_with_raindrop_id(&self) -> CoreResult<Vec<(String, i64)>> {
+        let conn = self.connection();
+        let mut stmt =
+            conn.prepare_cached("SELECT id, raindrop_id FROM items WHERE raindrop_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Upstream identity of a collection, if it has ever been pushed/pulled.
+    pub fn get_collection_raindrop_id(&self, collection_id: &str) -> CoreResult<Option<i64>> {
+        self.connection()
+            .query_row(
+                "SELECT raindrop_id FROM collections WHERE id = ?1",
+                params![collection_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Reverse lookup: local collection id mapped to this upstream collection.
+    pub fn get_collection_id_by_raindrop_id(&self, raindrop_id: i64) -> CoreResult<Option<String>> {
+        self.connection()
+            .query_row(
+                "SELECT id FROM collections WHERE raindrop_id = ?1",
+                params![raindrop_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// `(id, parent_id, raindrop_id, name)` for every non-system collection plus unsorted.
+    pub fn list_collection_linkage(&self) -> CoreResult<Vec<CollectionLinkageRow>> {
+        let conn = self.connection();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, parent_id, raindrop_id, name FROM collections ORDER BY sort_order, id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Marker remote identities for one item: `(marker_id, raindrop_highlight_id)`.
+    pub fn list_marker_remote_ids(
+        &self,
+        item_id: &str,
+    ) -> CoreResult<Vec<(String, Option<String>)>> {
+        let conn = self.connection();
+        let mut stmt = conn
+            .prepare_cached("SELECT id, raindrop_highlight_id FROM markers WHERE item_id = ?1")?;
+        let rows = stmt.query_map(params![item_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
     }
 }
 

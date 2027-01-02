@@ -505,9 +505,17 @@ test.describe('Slice 2E 30k SLA', () => {
         // the p95 assertion uses the SLA value plus one quantization step
         // (16.7 + 0.1ms): it still catches any real regression toward 30fps cadence
         // (p95 ~ 33ms) yet never false-fails on quantization noise of a perfect run.
+        // Floating-point subtraction noise treatment (measured 2026-01-02): frame
+        // deltas are differences of two independently quantized millisecond-range
+        // timestamps (~5000ms magnitude, ulp ~9e-13), so a perfect quantized 16.8ms
+        // frame can materialize as 16.800000000000068 — above the 16.8 literal by
+        // pure float error. The epsilon below is ~1000x above that noise yet
+        // ~100000x below one quantization step (0.1ms), so the assertion still
+        // rejects any genuinely quantized-slower frame (16.9ms+) while never
+        // false-failing a perfect vsync-locked run, as specified above.
         expect(scrollMetrics.scrollElapsedMs).toBeGreaterThanOrEqual(5_000);
         expect(scrollMetrics.frames).toBeGreaterThanOrEqual(250);
-        expect(scrollMetrics.p95).toBeLessThanOrEqual(16.8);
+        expect(scrollMetrics.p95).toBeLessThanOrEqual(16.8 + 1e-9);
         expect(scrollMetrics.dropRatePct).toBeLessThan(1);
         expect(warmSearchP95).toBeLessThan(80);
       });

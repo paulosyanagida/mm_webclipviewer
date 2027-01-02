@@ -1013,45 +1013,7 @@ ALTER TABLE items ADD COLUMN note_file_mtime_ns INTEGER;",
             )?;
 
             for rec in records {
-                let canonical_url = normalize_canonical_url(&rec.url);
-                item_stmt.execute(params![
-                    rec.id,
-                    rec.title,
-                    rec.url,
-                    canonical_url,
-                    rec.host,
-                    rec.format.as_str(),
-                    rec.path,
-                    rec.file_stem,
-                    rec.excerpt,
-                    rec.cover_url,
-                    rec.cover_path,
-                    rec.saved_at,
-                    rec.updated_at,
-                    i64::try_from(rec.size_bytes).unwrap_or(0),
-                    rec.pages.map(i64::from),
-                    rec.duration_sec.map(i64::from),
-                    rec.dimensions,
-                    i32::from(rec.link_only),
-                ])?;
-
-                for (idx, child) in rec.children.iter().enumerate() {
-                    let headings_json = serde_json::to_string(&child.headings)?;
-                    child_stmt.execute(params![
-                        child.id,
-                        rec.id,
-                        i64::try_from((idx + 1) * 10).unwrap_or(10),
-                        child.title,
-                        child.url,
-                        child.host,
-                        child.file_rel_path,
-                        child.excerpt,
-                        headings_json,
-                        child.saved_at,
-                        child.updated_at,
-                        i64::try_from(child.size_bytes).unwrap_or(0),
-                    ])?;
-                }
+                project_catalog_record_stmts(rec, &mut item_stmt, &mut child_stmt)?;
                 projected += 1;
             }
         }
@@ -3167,6 +3129,105 @@ pub(crate) fn purge_item_tx(conn: &Connection, item_id: &str) -> CoreResult<()> 
     conn.execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
     Ok(())
 }
+
+/// Per-record projection write shared by the batch projection path and the sync
+/// engine's remote-create transaction (Slice 5B): exactly one implementation of the
+/// items/bundle_children upsert shape so the two paths can never diverge.
+pub(crate) fn project_catalog_record_stmts(
+    rec: &CatalogRecord,
+    item_stmt: &mut rusqlite::Statement<'_>,
+    child_stmt: &mut rusqlite::Statement<'_>,
+) -> CoreResult<()> {
+    let canonical_url = normalize_canonical_url(&rec.url);
+    item_stmt.execute(params![
+        rec.id,
+        rec.title,
+        rec.url,
+        canonical_url,
+        rec.host,
+        rec.format.as_str(),
+        rec.path,
+        rec.file_stem,
+        rec.excerpt,
+        rec.cover_url,
+        rec.cover_path,
+        rec.saved_at,
+        rec.updated_at,
+        i64::try_from(rec.size_bytes).unwrap_or(0),
+        rec.pages.map(i64::from),
+        rec.duration_sec.map(i64::from),
+        rec.dimensions,
+        i32::from(rec.link_only),
+    ])?;
+
+    for (idx, child) in rec.children.iter().enumerate() {
+        let headings_json = serde_json::to_string(&child.headings)?;
+        child_stmt.execute(params![
+            child.id,
+            rec.id,
+            i64::try_from((idx + 1) * 10).unwrap_or(10),
+            child.title,
+            child.url,
+            child.host,
+            child.file_rel_path,
+            child.excerpt,
+            headings_json,
+            child.saved_at,
+            child.updated_at,
+            i64::try_from(child.size_bytes).unwrap_or(0),
+        ])?;
+    }
+    Ok(())
+}
+
+/// SQL text of the items upsert — exposed so the sync engine can prepare the identical
+/// statement inside its own transaction.
+pub(crate) const PROJECT_ITEM_UPSERT_SQL: &str = "
+    INSERT INTO items (
+        id, title, url, canonical_url, host, format, path, file_stem, excerpt,
+        cover_url, cover_path, saved_at, updated_at, size_bytes,
+        pages, duration_sec, dimensions, link_only
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+    ON CONFLICT(id) DO UPDATE SET
+        title = excluded.title,
+        url = excluded.url,
+        canonical_url = excluded.canonical_url,
+        host = excluded.host,
+        format = excluded.format,
+        path = excluded.path,
+        file_stem = excluded.file_stem,
+        excerpt = excluded.excerpt,
+        cover_url = excluded.cover_url,
+        cover_path = excluded.cover_path,
+        saved_at = excluded.saved_at,
+        updated_at = excluded.updated_at,
+        size_bytes = excluded.size_bytes,
+        pages = excluded.pages,
+        duration_sec = excluded.duration_sec,
+        dimensions = excluded.dimensions,
+        link_only = excluded.link_only
+    ";
+
+pub(crate) const PROJECT_CHILD_UPSERT_SQL: &str = "
+    INSERT INTO bundle_children (
+        id, bundle_id, sort_order, title, url, host, file_rel_path,
+        excerpt, headings_json, saved_at, updated_at, size_bytes
+    )
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+    ON CONFLICT(id) DO UPDATE SET
+        bundle_id = excluded.bundle_id,
+        sort_order = excluded.sort_order,
+        title = excluded.title,
+        url = excluded.url,
+        host = excluded.host,
+        file_rel_path = excluded.file_rel_path,
+        excerpt = excluded.excerpt,
+        headings_json = excluded.headings_json,
+        saved_at = excluded.saved_at,
+        updated_at = excluded.updated_at,
+        size_bytes = excluded.size_bytes
+    ";
 
 pub(crate) fn bulk_add_tag_tx(
     conn: &Connection,

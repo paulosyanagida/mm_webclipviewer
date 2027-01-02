@@ -25,6 +25,8 @@ import {
   type PatchApplyReport,
   type RaindropConnectionErrorKind,
   type RaindropConnectionTestResult,
+  type RaindropSyncConflict,
+  type RaindropSyncRunResult,
   type RaindropSyncStatus,
   type SetRaindropTokenOutcome,
   type WebclipPatch,
@@ -149,6 +151,9 @@ export interface TauriIpcBindings {
   setRaindropToken(token: string, verify?: boolean): Promise<SetRaindropTokenOutcome>;
   clearRaindropToken(): Promise<RaindropSyncStatus>;
   testRaindropConnection(): Promise<RaindropConnectionTestResult>;
+  runRaindropSync(fullReconcile?: boolean): Promise<RaindropSyncRunResult>;
+  listSyncConflicts(): Promise<readonly RaindropSyncConflict[]>;
+  resolveSyncConflict(conflictId: string, resolution: string): Promise<RaindropSyncStatus>;
 }
 
 /** @deprecated Alias kept for backward compatibility with Phase 1A imports. */
@@ -390,9 +395,24 @@ const RAINDROP_ERROR_KINDS: ReadonlySet<RaindropConnectionErrorKind> = new Set([
 const CREDENTIAL_FIELD_NAMES: readonly string[] = ['token', 'secret', 'password', 'authorization'];
 
 function assertNoCredentialFields(obj: Record<string, unknown>, label: string): void {
+  // recursive — credential-shaped keys are forbidden at ANY depth (Slice 5B contract
+  // hardening): a nested echo inside `statusSnapshot` or a conflict row must trip the
+  // boundary exactly like a top-level one would.
   for (const key of Object.keys(obj)) {
     if (CREDENTIAL_FIELD_NAMES.includes(key.toLowerCase())) {
       throw new Error(`[IPC-CONTRACT] Credential-shaped field '${key}' forbidden in ${label}`);
+    }
+    const value = obj[key];
+    if (value && typeof value === 'object') {
+      if (Array.isArray(value)) {
+        for (const entry of value) {
+          if (entry && typeof entry === 'object') {
+            assertNoCredentialFields(entry as Record<string, unknown>, label);
+          }
+        }
+      } else {
+        assertNoCredentialFields(value as Record<string, unknown>, label);
+      }
     }
   }
 }
@@ -450,6 +470,59 @@ function assertRaindropSyncStatus(val: unknown, label: string): RaindropSyncStat
     throw new Error(`[IPC-CONTRACT] Malformed sync status payload for ${label}`);
   }
   return val as RaindropSyncStatus;
+}
+
+const RAINDROP_RUN_STATUSES: ReadonlySet<string> = new Set(['ok', 'partial', 'error']);
+
+function assertRaindropSyncRunResult(val: unknown, label: string): RaindropSyncRunResult {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected sync run result object for ${label}`);
+  }
+  const obj = val as Record<string, unknown>;
+  assertNoCredentialFields(obj, label);
+  const counters = ['pulledCollections', 'pulledItems', 'pushedEntries', 'newConflicts'] as const;
+  if (
+    typeof obj.status !== 'string' ||
+    !RAINDROP_RUN_STATUSES.has(obj.status) ||
+    typeof obj.reconciled !== 'boolean' ||
+    typeof obj.summary !== 'string' ||
+    !counters.every(
+      (key) =>
+        typeof obj[key] === 'number' && Number.isSafeInteger(obj[key]) && (obj[key] as number) >= 0,
+    )
+  ) {
+    throw new Error(`[IPC-CONTRACT] Malformed sync run result payload for ${label}`);
+  }
+  if (!obj.statusSnapshot || typeof obj.statusSnapshot !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Missing status snapshot in ${label}`);
+  }
+  assertRaindropSyncStatus(obj.statusSnapshot, `${label}.statusSnapshot`);
+  return val as RaindropSyncRunResult;
+}
+
+function assertRaindropSyncConflict(val: unknown, label: string): RaindropSyncConflict {
+  if (!val || typeof val !== 'object') {
+    throw new Error(`[IPC-CONTRACT] Expected conflict object for ${label}`);
+  }
+  const obj = val as Record<string, unknown>;
+  assertNoCredentialFields(obj, label);
+  if (
+    typeof obj.id !== 'string' ||
+    obj.id.length === 0 ||
+    typeof obj.kind !== 'string' ||
+    obj.kind.length === 0 ||
+    typeof obj.createdAt !== 'string' ||
+    !(obj.itemId === null || typeof obj.itemId === 'string') ||
+    !(obj.raindropId === null || typeof obj.raindropId === 'number') ||
+    !(obj.fieldName === null || typeof obj.fieldName === 'string') ||
+    !(obj.localValue === null || typeof obj.localValue === 'string') ||
+    !(obj.remoteValue === null || typeof obj.remoteValue === 'string') ||
+    !(obj.localUpdatedAt === null || typeof obj.localUpdatedAt === 'string') ||
+    !(obj.remoteUpdatedAt === null || typeof obj.remoteUpdatedAt === 'string')
+  ) {
+    throw new Error(`[IPC-CONTRACT] Malformed conflict payload for ${label}`);
+  }
+  return val as RaindropSyncConflict;
 }
 
 export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcBindings {
@@ -804,6 +877,25 @@ export function createTauriIpcBindings(invoker: IpcInvokeFn = invoke): TauriIpcB
       return assertRaindropConnectionTestResult(
         await invoker<unknown>('test_raindrop_connection'),
         'test_raindrop_connection',
+      );
+    },
+    async runRaindropSync(fullReconcile?: boolean) {
+      return assertRaindropSyncRunResult(
+        await invoker<unknown>('run_raindrop_sync', { fullReconcile: fullReconcile ?? false }),
+        'run_raindrop_sync',
+      );
+    },
+    async listSyncConflicts() {
+      const res = assertArray<unknown>(
+        await invoker<unknown>('list_sync_conflicts'),
+        'list_sync_conflicts',
+      );
+      return res.map((row) => assertRaindropSyncConflict(row, 'list_sync_conflicts'));
+    },
+    async resolveSyncConflict(conflictId: string, resolution: string) {
+      return assertRaindropSyncStatus(
+        await invoker<unknown>('resolve_sync_conflict', { conflictId, resolution }),
+        'resolve_sync_conflict',
       );
     },
   };

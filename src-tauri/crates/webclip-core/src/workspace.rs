@@ -651,7 +651,7 @@ impl LibraryWorkspace {
     /// making concurrent Workspace mode writes fail-closed instead of clobbering.
     /// Failure surfaces as an error even though the originating mutation already committed:
     /// the mirror is a derivative and re-converges on the next successful mutation.
-    fn persist_workspace_state_mirror(&mut self) -> CoreResult<()> {
+    pub(crate) fn persist_workspace_state_mirror(&mut self) -> CoreResult<()> {
         // Bulk-ingest protection (30k, REQ-NFR-01): a full mirror rewrite is O(library size),
         // so mutation bursts within the throttle window coalesce into one write — the final
         // state is always flushed on Drop, keeping cross-runtime alternation exact while
@@ -4993,7 +4993,7 @@ impl LibraryWorkspace {
         Ok(Some((bytes, mime_type_for_path(&canon_file))))
     }
 
-    fn read_catalog_records(&self) -> CoreResult<Vec<CatalogRecord>> {
+    pub(crate) fn read_catalog_records(&self) -> CoreResult<Vec<CatalogRecord>> {
         read_catalog_jsonl(&self.root.join("catalog.jsonl"))
     }
 
@@ -5002,7 +5002,7 @@ impl LibraryWorkspace {
     }
 
     /// Writes the content authority (`catalog.jsonl`) without projecting (REQ-DATA-01/03).
-    fn write_catalog_upsert(&self, rec: &CatalogRecord) -> CoreResult<()> {
+    pub(crate) fn write_catalog_upsert(&self, rec: &CatalogRecord) -> CoreResult<()> {
         let mut records = self.read_catalog_records()?;
         if let Some(pos) = records.iter().position(|r| r.id == rec.id) {
             records[pos] = rec.clone();
@@ -5435,7 +5435,7 @@ impl LibraryWorkspace {
         })
     }
 
-    fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
+    pub(crate) fn sync_item_index(&mut self, item_id: &str) -> CoreResult<()> {
         let Some(doc) = self.build_index_document(item_id)? else {
             return Ok(());
         };
@@ -5495,7 +5495,7 @@ impl LibraryWorkspace {
     }
 
     /// Rejects any `..` or absolute path escape outside the workspace root (REQ-INGEST-04).
-    fn safe_join(&self, rel: &str) -> CoreResult<PathBuf> {
+    pub(crate) fn safe_join(&self, rel: &str) -> CoreResult<PathBuf> {
         let rel_path = Path::new(rel);
         if rel_path.is_absolute()
             || rel_path
