@@ -176,11 +176,19 @@ export function EpubViewerSurface({
       liveObjectUrlsRef.current = prepared.objectUrls;
       setChapterHtml(prepared.html);
     })();
+    return () => {
+      // Invalidate in-flight preparation: a completion arriving after this cleanup
+      // (or after unmount) must observe a stale generation and revoke its own URLs.
+      generationRef.current += 1;
+    };
   }, [loadState, chapters, currentChapter]);
 
   // Unmount revoke — the last generation standing must never outlive the surface.
   useEffect(() => {
     return () => {
+      // Bump first: a prepareChapterHtml resolving after unmount mints URLs under a
+      // stale generation and revokes them itself — nothing can leak past unmount.
+      generationRef.current += 1;
       for (const url of liveObjectUrlsRef.current) URL.revokeObjectURL(url);
       liveObjectUrlsRef.current = [];
     };

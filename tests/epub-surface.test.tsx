@@ -140,3 +140,54 @@ describe('EpubViewerSurface — fallback and lifecycle', () => {
     expect(revokedUrls).toEqual(createdUrls);
   });
 });
+
+describe('unmount generation invalidation (P2 5117659039)', () => {
+  it('late-resolving chapter preparation revokes every object URL it mints', async () => {
+    clearEpubDocumentCacheForTests();
+    const createdUrls: string[] = [];
+    const revokedUrls: string[] = [];
+    let seq = 0;
+    URL.createObjectURL = vi.fn(() => {
+      seq += 1;
+      const url = `blob:unmount-${seq}`;
+      createdUrls.push(url);
+      return url;
+    });
+    URL.revokeObjectURL = vi.fn((url: string) => {
+      revokedUrls.push(url);
+    });
+
+    const bytes = await generateEpubFixture();
+    const item = makeItem();
+    const scrollRef = createRef<HTMLDivElement>();
+    const props = {
+      item,
+      markers: [] as never[],
+      scrollRef,
+      getOriginalBinary: async () => bytes,
+      onChapterInfoChange: () => {},
+      onCreateCfiMarker: () => {},
+      onFocusMarker: () => {},
+      onReassignAnchor: () => {},
+      onJumpToChapter: () => {},
+    };
+    const view = render(<EpubViewerSurface {...props} jumpTarget={null} />);
+    await waitFor(() => {
+      expect(document.querySelector('.vw-epub-page')).toBeTruthy();
+    });
+
+    // Dispatch a jump to the image-bearing chapter 4, then unmount synchronously
+    // — the async preparation is now in flight and cannot complete before unmount.
+    view.rerender(<EpubViewerSurface {...props} jumpTarget={{ chapter: 4, seq: 1 }} />);
+    view.unmount();
+
+    // The in-flight preparation now resolves — minting object URLs for the chapter's
+    // in-archive image. Every minted URL must be revoked despite the unmount.
+    await new Promise((r) => setTimeout(r, 100));
+    expect(createdUrls.length).toBeGreaterThan(0);
+    for (const url of createdUrls) {
+      expect(revokedUrls).toContain(url);
+    }
+    vi.restoreAllMocks();
+  });
+});
