@@ -1,8 +1,9 @@
-import { type CSSProperties, useCallback, useEffect, useRef, useState } from 'react';
+import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parseEpubCfi } from '../core/epub/epubCfi';
 import type { BackendPort } from '../core/ports/backend';
 import type { BundleChild, MarkerColor } from '../core/types/clip';
 import { PANE_BOUNDS, useViewerController } from '../state/useViewerController';
+import { BottomSheet, type BottomSheetSize } from './BottomSheet';
 import { CommandPalette } from './CommandPalette';
 import { DocViewerPane } from './DocViewerPane';
 import { ImportDialog } from './ImportDialog';
@@ -43,6 +44,9 @@ export interface AppProps {
 export function App({ backend }: AppProps) {
   const { state, actions } = useViewerController(backend);
   const [viewport, setViewport] = useState<ViewportTier>(() => getViewportTier());
+  // REQ-SHELL-05b: 2-stage narrow inspector BottomSheet — every (re)open starts at
+  // Half so the article behind stays visible, matching the mm_2.0_ui contract.
+  const [sheetSize, setSheetSize] = useState<BottomSheetSize>('half');
   const [droppedFile, setDroppedFile] = useState<File | null>(null);
   const [fileDragOverlay, setFileDragOverlay] = useState(false);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -122,6 +126,35 @@ export function App({ backend }: AppProps) {
       ? (state.bundleChildrenById[activeItem.id] ?? EMPTY_BUNDLE_CHILDREN)
       : EMPTY_BUNDLE_CHILDREN;
 
+  // REQ-DOC-05: adjacent articles in the list ordering — edge-arrow tooltips and
+  // swipe boundary-peek titles. Index math mirrors the controller's selectRelative:
+  // targets in range but not yet loaded still count as existing (commit path loads
+  // them); only their title is unavailable until the window loads.
+  const articleNav = useMemo(() => {
+    const none = { hasPrev: false, hasNext: false, prevTitle: null, nextTitle: null };
+    if (!activeItem) return none;
+    let currentIndex = -1;
+    for (const [idx, entry] of state.entriesByIndex) {
+      if (entry.item.id === activeItem.id) {
+        currentIndex = idx;
+        break;
+      }
+    }
+    if (currentIndex < 0) return none;
+    const lookup = (i: number) => ({
+      exists: i >= 0 && i < state.totalCount,
+      title: state.entriesByIndex.get(i)?.item.title ?? null,
+    });
+    const prev = lookup(currentIndex - 1);
+    const next = lookup(currentIndex + 1);
+    return {
+      hasPrev: prev.exists,
+      hasNext: next.exists,
+      prevTitle: prev.title,
+      nextTitle: next.title,
+    };
+  }, [state.entriesByIndex, state.totalCount, activeItem]);
+
   // REQ-SHELL-05b: narrow viewports never present Split — resizing into narrow while
   // in Split auto-restores the single-column Markdown surface.
   useEffect(() => {
@@ -129,6 +162,16 @@ export function App({ backend }: AppProps) {
       actions.setDocViewMode('md');
     }
   }, [actions, state.docViewMode, viewport]);
+
+  // Closing the inspector re-arms Half for the next open (REQ-SHELL-05b — never
+  // resurrect a stale Full session). Tab switches inside the open sheet keep the size.
+  const prevInspectorTabRef = useRef(state.inspectorTab);
+  useEffect(() => {
+    if (prevInspectorTabRef.current !== null && state.inspectorTab === null) {
+      setSheetSize('half');
+    }
+    prevInspectorTabRef.current = state.inspectorTab;
+  }, [state.inspectorTab]);
 
   const focusSearch = useCallback(() => {
     if (viewport === 'wide' && state.leftStage === 0) {
@@ -267,12 +310,21 @@ export function App({ backend }: AppProps) {
         }
       }
 
+      // Modal sheets (ActionSheet / Full BottomSheet) are not part of the ctx flags
+      // above — while any aria-modal dialog is open, single-key shortcuts must never
+      // punch through to the background article/list (Escape/Tab/arrows are already
+      // isolated natively inside the sheets; this guard covers every other key).
+      const modalSheetOpen =
+        document.querySelector('[role="dialog"][aria-modal="true"]') !== null ||
+        (e.target instanceof Element && e.target.closest('[aria-modal="true"]') !== null);
+
       if (
         ctx.paletteOpen ||
         ctx.settingsOpen ||
         ctx.importDialogOpen ||
         ctx.patchDialogOpen ||
         ctx.purgeDialogItems !== null ||
+        modalSheetOpen ||
         isEditableElement(e.target) ||
         e.metaKey ||
         e.ctrlKey ||
@@ -537,7 +589,7 @@ export function App({ backend }: AppProps) {
 
   return (
     <div
-      className="vw-app"
+      className={`vw-app${isNarrow && showInspector ? ' has-narrow-sheet' : ''}${isNarrow && showInspector && sheetSize === 'half' ? ' has-sheet-half' : ''}`}
       style={gridStyle}
       data-runtime={state.capabilities?.runtime ?? 'booting'}
       data-viewport={viewport}
@@ -628,6 +680,9 @@ export function App({ backend }: AppProps) {
               onClearTags={actions.clearTagFilters}
               onToggleColor={actions.toggleColorFilter}
               onClearColors={actions.clearColorFilters}
+              onToggleReadItem={(id) => void actions.toggleRead(id)}
+              onToggleFavItem={(id) => void actions.toggleFav(id)}
+              onCopyItemUrl={(url) => copyText(url, 'URL')}
               onSelectItem={(id) => actions.selectItem(id, isNarrow)}
               onSelectRelative={actions.selectRelative}
               onEnsureRange={actions.ensureRangeLoaded}
@@ -722,6 +777,9 @@ export function App({ backend }: AppProps) {
               onUndo={handleUndo}
               onCopyUrl={handleCopyUrl}
               onRevealInFinder={handleRevealInFinder}
+              articleNav={articleNav}
+              onNavigateArticle={(dir) => actions.selectRelative(dir === 'next' ? 1 : -1)}
+              narrowSheetOpen={isNarrow && state.inspectorTab !== null}
               inspectorSlot={
                 showInspector && inspectorProps && !isNarrow ? (
                   <InspectorPane {...inspectorProps} />
@@ -732,20 +790,17 @@ export function App({ backend }: AppProps) {
         )}
       </main>
 
-      {/* Narrow viewport nested Inspector sheet */}
+      {/* Narrow viewport nested Inspector — 2-stage BottomSheet (REQ-SHELL-05b):
+          Half 52dvh keeps the article interactive behind; Full 88dvh adds the scrim,
+          modal focus trap and grabber-drag staging. */}
       {showInspector && inspectorProps && isNarrow && (
-        <div className="vw-scrim is-sheet-scrim">
-          <button
-            type="button"
-            className="vw-scrim-backdrop"
-            aria-label="インスペクターを閉じる"
-            tabIndex={-1}
-            onClick={() => actions.setInspectorTab(null)}
-          />
-          <div className="vw-narrow-sheet">
-            <InspectorPane {...inspectorProps} />
-          </div>
-        </div>
+        <BottomSheet
+          size={sheetSize}
+          onSizeChange={setSheetSize}
+          onClose={() => actions.setInspectorTab(null)}
+        >
+          <InspectorPane {...inspectorProps} />
+        </BottomSheet>
       )}
 
       {/* Medium / Narrow overlay LeftNav drawer with scrim (REQ-SHELL-05a/05b) */}

@@ -85,3 +85,27 @@
 - **章内リンクルーティング**（P2）：`preventDefault` 徹底＋相対解決でビューアー内遷移 — ホスト URL byte-identical を E2E 4b-6 で実証
 - **アンマウント世代無効化**（P2）・**コンテンツ指紋キャッシュ**（P2・FNV-1a）・**Light モード非空虚化**（独立 #2・実テーマトグル＋dataset.theme 表明）・**未定義トークン修正＋chevron title**（独立 #3）
 - 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **471/471**・E2E **147/147**・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy/test 全緑。Single-HTML **2983.7 KiB**・外部資産 0（5 MiB 予算内）
+
+## 2026-01-02 Phase 4 Slice 4C（狭幅 BottomSheet/ActionSheet・タップ HUD・水平スワイプ差別化）検証エビデンス
+
+- **純粋スワイプ状態機械**（`src/core/gesture/swipeGesture.ts`・DOM グローバルゼロ）：軸ロック（10px 未満未決定・`|dy| >= |dx|*0.85` 縦優先）・記事内 1:1 追従（最大幅 45%・閾値 `max(56px, 幅*0.2)` または速度 0.45+28px）・境界ラバーバンド（`absDx^0.72` 減衰・遷移先あり 68px/リスト端 30px キャップ）・Armed 閾値 `max(96px, 幅*0.32)` — 単体 24/24＋core 純粋性スキャン緑
+- **共通 ActionSheet**（`REQ-SHELL-05b`）：`role="dialog" aria-modal`・行高/キャンセルカード ≥44px・`.is-danger` 分離・フォーカストラップ・Escape 閉鎖（IME 尊重）＋トリガー復帰。**バックドロップ軍備化**：シートを開いた長押しの trailing click がバックドロップに落ちて即閉じる実機バグを CDP イベントトレースで実証し、「バックドロップ上で pointerdown したジェスチャーのみ閉鎖可」へ修正（回帰単体テストつき 17/17）
+- **2 段 BottomSheet**（狭幅インスペクター）：Half 52dvh 非モーダル背面操作可 ↔ Full 88dvh スクリム＋フォーカストラップ。グラバー縦ドラッグ（<-44px 昇格・>56px 降格/閉鎖）＋シェブロントグル単一化（二重命名解消）＋Escape 閉鎖＋トリガー復帰を両ランタイム E2E 4c-1 で実証
+- **タップ HUD**（`REQ-DOC-05`）：既定非表示→非インタラクティブ領域タップでトグル→下スクロール >24px 即時非表示→4 秒無操作自動非表示（ピル操作で延長）。単体 10/10＋E2E 4c-3 両ランタイム
+- **横スクロール保護の端到達移行**：スクロール可能な `<pre>` 内でドラッグ方向にまだスクロール余地がある間はネイティブ横パンが完全優先（preventDefault なし）し、端到達時にセッション開始座標をリベースしてスワイプ機械へ移行（視覚ジャンプなし・REQ-DOC-05）。ズーム中 PDF のメインスクローラーは `innerCanScroll` ctx で機械レベル保護
+- **水平スワイプ差別化**：記事内（バンドル 1:1 → 次ページ・peek 非表示）vs 境界（ラバーバンド＋peek 表示→Armed→リリースで前後記事）vs リスト端（`.is-edge-end`＋遷移なし）を E2E 4c-4 で実証。**実機相当バグ 2 件を CDP 実計測で捕捉修正**：(1) Chromium が水平ドラッグを ~2 move で pointercancel 奪取 → 行に `touch-action: pan-y`、(2) マーカーボタン上でスワイプ開始抑止 → コンテンツボタン透過化＋捕捉フェーズでスワイプ後クリック嚥下（誤発火防止）
+- **フォーカス決定性**：rAF 依存の初期フォーカスは並列/バックグラウンドページでスロットルされ Escape が届かない flake を引き起こすことを特定 — `useLayoutEffect` 同期フォーカス＋クリーンアップベース復元（アンマウント経路でも確実）へ変更し、7 ワーカー並列フルスイートで再現解消を実証
+- 狭幅 `⋯` は ActionSheet・広幅は従来 `.vw-menu` 維持（ui-2b テストを REQ-SHELL-05b 契約へ追随）。一覧行長押し 500ms で行 ActionSheet・水平行スワイプ右>64px 既読/左<-64px お気に入り（廃止済み Later/Archive なし）
+- DS/A11y：生 HEX ゼロ・未定義トークンゼロ（tokens.css 全件定義確認）・coarse 44px・`prefers-reduced-motion` で全アニメ抑制・390/1024/1440×Dark/Light 横 overflow ≤0（実テーマボタン切替で 4c-4 内実証）
+- 最終ゲート実測（すべて終了コード 0）：`pnpm check:all` 相当（Vitest **522/522**・E2E **155/155+SLA 2/2**（EPUB 12/12・PDF・4c 8/8 両ランタイム含む））・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑。Single-HTML **3009.8 KiB**・外部資産 0（5 MiB 予算内、`verify-singlehtml.mjs` 無変更）
+- 未検収のまま維持：macOS 実機 `.app` での描画・スクリーンリーダー実機・狭幅実タッチ（Playwright CDP タッチエミュレーションでの代替検証）。グレードは **B+** 維持
+
+## 2026-01-02 Phase 4 Slice 4C 修正ラウンド（Codex Review 3 スレッド＋独立 5 件）
+
+- **BottomSheet Full 昇格フォーカス**（P2 5120956878）：ドラッグ/ボタンいずれの昇格経路でもフォーカス外なら `useLayoutEffect` でシート内へ同期移動（`tabIndex=-1` フォールバック）— Tab トラップ/Escape が必ず機能。グラバーはボタンガード＋スロップ超過時 `setPointerCapture`＋単一 pointerId 追跡で 28px ヘッド外への大きなドラッグも完走（単体 +3 件 Red→Green）
+- **sandbox iframe タッチ橋渡し**（P2 5120956884）：`sandbox=""` 厳守のまま狭幅 HTML モードに 18px 透明エッジガター配備 — iframe 中央のスクロール/選択を阻害せずタップ HUD トグルと端スワイプがホストへ届く。`.vw-doc-html-wrap` を scrollRef 接続しラバーバンド視覚も機能。E2E 4c-5 で sandbox 空表明＋非 force クリック到達性を両ランタイム実証
+- **ActionSheet ネイティブ keydown 遮断**（独立 #2）：シート要素へのネイティブリスナーで Escape/Tab/矢印を処理しネイティブ stopPropagation で構造的隔離。App 単キーショートカットに `[role="dialog"][aria-modal="true"]` モーダル抑止ガード追加 — モーダル展開中 j/k/? 等が背面へ貫通しないことを App レンダリング単体テストで Red→Green
+- **画像サーフェス scrollRef 接続＋スクロール残留バグ修正**（独立 #3）：`.vw-image-stage` に docScrollRef 接続。HUD 開放時 `lastScrollTopRef` を現 scrollTop へリベース — 前記事の深い scrollTop 残留で新記事の >24px 自動非表示が永久不発するバグを解消（単体 Red→Green）
+- **ListPane 行ジェスチャー堅牢化**（独立 #4＋P2 5120985970）：行内サブコントロール（チェックボックス/バンドル展開/並べ替えボタン）をジェスチャー開始から除外しスワイプ trailing click による誤チェックを構造解消。単一 pointerId 追跡＋2 本目タッチでキャンセル＋window レベル pointerup/cancel で画面外リリース残留なし。E2E 4c-6 両ランタイム
+- **ピル狭幅既定非表示**（独立 #5）：`defaultVisible`（既定 true・広幅不変）追加し狭幅は `{!isNarrow}` — 初期非表示→タップで HUD 連動表示→スクロール/4 秒で消去を 4c-3 で表明
+- 最終ゲート実測（すべて終了コード 0）：Vitest **528/528**・E2E **159/159+SLA 2/2**（4c 12/12 両ランタイム=4c-1..4c-6）・ui **16/16**・editor-end **20/20**・Rust 両マニフェスト fmt/clippy/test 全緑。Single-HTML **3011.4 KiB**・外部資産 0（5 MiB 予算内）

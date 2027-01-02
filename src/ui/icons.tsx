@@ -241,6 +241,14 @@ export function ArrowLeftIcon(props: IconProps) {
   );
 }
 
+export function ArrowRightIcon(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M3.5 8h9M9 4.5 12.5 8 9 11.5" />
+    </Svg>
+  );
+}
+
 export function MaximizeIcon(props: IconProps) {
   return (
     <Svg {...props}>

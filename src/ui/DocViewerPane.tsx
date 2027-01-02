@@ -30,12 +30,15 @@ import {
   type RuntimeCapabilities,
   type ThemeMode,
 } from '../core/types/clip';
+import { ActionSheet, type ActionSheetItem } from './ActionSheet';
 import { EpubViewerSurface } from './EpubViewerSurface';
 import { FloatingPagePill, type FloatingPagePillHandle } from './FloatingPagePill';
 import {
   ArrowLeftIcon,
+  ArrowRightIcon,
   CheckIcon,
   ExternalLinkIcon,
+  FolderIcon,
   InfoIcon,
   LinkIcon,
   MaximizeIcon,
@@ -55,6 +58,7 @@ import {
 } from './icons';
 import { COLOR_LABELS } from './LeftNav';
 import { PdfViewerSurface } from './PdfViewerSurface';
+import { useDocStageInteractions } from './useDocStageInteractions';
 
 const PRIMARY_PICKER_COLORS: readonly MarkerColor[] = ['yellow', 'teal', 'purple', 'blue'];
 
@@ -115,6 +119,20 @@ export interface DocViewerPaneProps {
   readonly onRevealInFinder?: (itemId: string) => void;
   // Nested right inspector rendered below the full-width top bar (mm_2.0_ui `.doc-workspace`).
   readonly inspectorSlot?: ReactNode;
+  /**
+   * Cross-article navigation context (REQ-DOC-05): adjacent items in the list
+   * ordering feed the edge-arrow tooltips and the swipe boundary-peek titles.
+   */
+  readonly articleNav: {
+    readonly hasPrev: boolean;
+    readonly hasNext: boolean;
+    readonly prevTitle: string | null;
+    readonly nextTitle: string | null;
+  };
+  /** Moves the selection to the previous/next article in the list ordering. */
+  readonly onNavigateArticle: (dir: 'prev' | 'next') => void;
+  /** Narrow inspector BottomSheet open — suppresses HUD and horizontal swipe. */
+  readonly narrowSheetOpen: boolean;
 }
 
 interface SelectionPopover {
@@ -302,8 +320,12 @@ function DocViewerPaneImpl({
   onCopyUrl,
   onRevealInFinder,
   inspectorSlot,
+  articleNav,
+  onNavigateArticle,
+  narrowSheetOpen,
 }: DocViewerPaneProps) {
   const [moreOpen, setMoreOpen] = useState(false);
+  const [docActionSheetOpen, setDocActionSheetOpen] = useState(false);
   const [selectionPopover, setSelectionPopover] = useState<SelectionPopover | null>(null);
   const [pdfZoom, setPdfZoom] = useState(100);
   const [pdfNumPages, setPdfNumPages] = useState(1);
@@ -319,6 +341,7 @@ function DocViewerPaneImpl({
   if (prevContextKeyRef.current !== contextKey) {
     prevContextKeyRef.current = contextKey;
     if (moreOpen) setMoreOpen(false);
+    if (docActionSheetOpen) setDocActionSheetOpen(false);
     if (selectionPopover) setSelectionPopover(null);
     if (pdfZoom !== 100) setPdfZoom(100);
     if (pdfNumPages !== 1) setPdfNumPages(1);
@@ -587,25 +610,43 @@ function DocViewerPaneImpl({
 
   const renderIsolatedHtmlFrame = () => {
     if (!item) return null;
+    // REQ-DOC-05 narrow touch bridging: taps inside the `sandbox=""` iframe never
+    // bubble to the host stage, so the HUD toggle and edge swipes would be
+    // unreachable. Transparent 18px edge gutters overlay ONLY the outermost strips
+    // (center scrolling/selection stay inside the iframe) and forward touch to the
+    // stage listeners as ordinary host-dom events. The sandbox attribute itself is
+    // never weakened (REQ-INGEST-03).
+    const gutters = isNarrow ? (
+      <>
+        <div className="vw-edge-gutter is-left" aria-hidden="true" />
+        <div className="vw-edge-gutter is-right" aria-hidden="true" />
+      </>
+    ) : null;
     if (useDesktopProtocol) {
       return (
+        <>
+          <iframe
+            className="vw-html-frame"
+            title="元 HTML（隔離表示）"
+            sandbox=""
+            referrerPolicy="no-referrer"
+            src={buildDesktopClipProtocolUrl(item.id, 'original.html')}
+          />
+          {gutters}
+        </>
+      );
+    }
+    return (
+      <>
         <iframe
           className="vw-html-frame"
           title="元 HTML（隔離表示）"
           sandbox=""
           referrerPolicy="no-referrer"
-          src={buildDesktopClipProtocolUrl(item.id, 'original.html')}
+          srcDoc={srcdoc}
         />
-      );
-    }
-    return (
-      <iframe
-        className="vw-html-frame"
-        title="元 HTML（隔離表示）"
-        sandbox=""
-        referrerPolicy="no-referrer"
-        srcDoc={srcdoc}
-      />
+        {gutters}
+      </>
     );
   };
 
@@ -616,7 +657,7 @@ function DocViewerPaneImpl({
     // and the placeholder fallback are unchanged.
     const imageSrc = resolveImageDisplaySrc(item, capabilities?.runtime);
     return (
-      <div className="vw-scroll vw-image-stage">
+      <div className="vw-scroll vw-image-stage" ref={docScrollRef}>
         <div className="vw-image-canvas" style={{ width: `${imageZoom}%` }} data-zoom={imageZoom}>
           {imageSrc ? (
             <img src={imageSrc} alt={item.title} className="vw-image-media" />
@@ -713,7 +754,16 @@ function DocViewerPaneImpl({
       );
     }
     if (isHtmlCapable && effectiveDocViewMode === 'html') {
-      return <div className="vw-doc-html-wrap">{renderIsolatedHtmlFrame()}</div>;
+      // The wrap doubles as the stage scroller reference: it never scrolls itself
+      // (the iframe document scrolls internally, invisible to the host), but the
+      // swipe layer needs a translation target for rubber-band/intra-slide frames
+      // and a stable element for measurements. Split mode keeps the ref on the
+      // markdown `.vw-scroll` — only one surface may own it at a time.
+      return (
+        <div className="vw-doc-html-wrap" ref={docScrollRef}>
+          {renderIsolatedHtmlFrame()}
+        </div>
+      );
     }
     if (isHtmlCapable && effectiveDocViewMode === 'split') {
       return (
@@ -725,6 +775,109 @@ function DocViewerPaneImpl({
     }
     return renderMarkdownSurface();
   };
+
+  // Narrow ActionSheet rows mirror the wide `.vw-menu` popover exactly (REQ-SHELL-05b).
+  const buildDocActionItems = (): ActionSheetItem[] => {
+    if (!item) return [];
+    const rows: ActionSheetItem[] = [
+      {
+        id: 'copy-url',
+        label: 'URL をコピー',
+        icon: <LinkIcon size={15} />,
+        onSelect: () => onCopyUrl(item.url),
+      },
+    ];
+    if (capabilities?.canRevealInFileManager && item.path && onRevealInFinder) {
+      rows.push({
+        id: 'reveal',
+        label: 'Finder で表示',
+        icon: <FolderIcon size={15} />,
+        onSelect: () => onRevealInFinder(item.id),
+      });
+    }
+    if (item.trashedAt) {
+      rows.push({
+        id: 'restore',
+        label: 'ゴミ箱から復元',
+        icon: <RestoreIcon size={15} />,
+        onSelect: () => onRestoreItem(item.id),
+      });
+      rows.push({
+        id: 'purge',
+        label: '完全削除',
+        icon: <TrashIcon size={15} />,
+        danger: true,
+        onSelect: () => onRequestPurgeItem(item.id),
+      });
+    } else {
+      rows.push({
+        id: 'trash',
+        label: '削除（ゴミ箱へ移動）',
+        icon: <TrashIcon size={15} />,
+        danger: true,
+        onSelect: () => onTrashItem(item.id),
+      });
+    }
+    return rows;
+  };
+
+  // ── REQ-DOC-05: swipe paging context per format ─────────────────────────
+  const turnPage = (dir: 'prev' | 'next') => {
+    const delta = dir === 'next' ? 1 : -1;
+    if (isBundle) {
+      jumpToBundlePage(activeBundleIdx + 1 + delta);
+    } else if (isPdf) {
+      const next = pdfCurrentPage + delta;
+      if (next >= 1 && next <= pdfNumPages) onJumpToPdfPage(next);
+    } else if (isEpub) {
+      const next = epubCurrentChapter + delta;
+      if (next >= 1 && next <= epubNumChapters) onJumpToEpubChapter(next);
+    }
+  };
+
+  const multiPage =
+    (isBundle && bundleChildren.length > 1) ||
+    (isPdf === true && pdfNumPages > 1) ||
+    (isEpub === true && epubNumChapters > 1);
+  const hasPrevPage = isBundle
+    ? activeBundleIdx > 0
+    : isPdf
+      ? pdfCurrentPage > 1
+      : isEpub
+        ? epubCurrentChapter > 1
+        : false;
+  const hasNextPage = isBundle
+    ? activeBundleIdx < bundleChildren.length - 1
+    : isPdf
+      ? pdfCurrentPage < pdfNumPages
+      : isEpub
+        ? epubCurrentChapter < epubNumChapters
+        : false;
+
+  const { stageRef, hudOpen, swipeAnimClass } = useDocStageInteractions({
+    isNarrow,
+    narrowSheetOpen,
+    paging: { multiPage, hasPrevPage, hasNextPage, turnPage },
+    articles: {
+      hasPrev: articleNav.hasPrev,
+      hasNext: articleNav.hasNext,
+      prevTitle: articleNav.prevTitle,
+      nextTitle: articleNav.nextTitle,
+      navigate: onNavigateArticle,
+    },
+    scrollRef: docScrollRef,
+    enabled: Boolean(item),
+  });
+
+  // Edge arrows render in single-document contexts only (REQ-DOC-05):
+  // wide fullscreen reader or narrow single-column detail.
+  const showEdgeNav = Boolean(item) && (isFullscreenDoc || isNarrow);
+  const prevTip = articleNav.hasPrev
+    ? `前の記事：${articleNav.prevTitle ?? ''}（k / Alt+←）`
+    : '前の記事なし';
+  const nextTip = articleNav.hasNext
+    ? `次の記事：${articleNav.nextTitle ?? ''}（j / Alt+→）`
+    : '次の記事なし';
 
   return (
     <section
@@ -956,15 +1109,20 @@ function DocViewerPaneImpl({
               <button
                 type="button"
                 className="vw-ib"
-                aria-haspopup="menu"
-                aria-expanded={moreOpen}
+                aria-haspopup={isNarrow ? 'dialog' : 'menu'}
+                aria-expanded={isNarrow ? docActionSheetOpen : moreOpen}
                 aria-label="その他の文書操作"
                 title="その他の文書操作"
-                onClick={() => setMoreOpen((v) => !v)}
+                onClick={() => {
+                  // REQ-SHELL-05b: narrow viewports present document operations as
+                  // an ActionSheet; wide/medium keep the anchored popover menu.
+                  if (isNarrow) setDocActionSheetOpen(true);
+                  else setMoreOpen((v) => !v);
+                }}
               >
                 <MoreHorizontalIcon size={13} />
               </button>
-              {moreOpen && (
+              {moreOpen && !isNarrow && (
                 <div
                   className={`vw-menu${menuAlignStart ? ' is-align-start' : ''}`}
                   role="menu"
@@ -1077,8 +1235,51 @@ function DocViewerPaneImpl({
       )}
 
       <div className="vw-doc-workspace">
-        <div className="vw-doc-stage-wrap">
+        <div
+          ref={stageRef}
+          className={`vw-doc-stage-wrap${hudOpen ? ' hud-open' : ''}${swipeAnimClass ? ` ${swipeAnimClass}` : ''}`}
+        >
           {renderBody()}
+
+          {showEdgeNav && (
+            <>
+              <button
+                type="button"
+                className="vw-edge-nav is-prev"
+                aria-label={prevTip}
+                title={prevTip}
+                disabled={!articleNav.hasPrev}
+                onClick={() => onNavigateArticle('prev')}
+              >
+                <ArrowLeftIcon size={15} />
+              </button>
+              <button
+                type="button"
+                className="vw-edge-nav is-next"
+                aria-label={nextTip}
+                title={nextTip}
+                disabled={!articleNav.hasNext}
+                onClick={() => onNavigateArticle('next')}
+              >
+                <ArrowRightIcon size={15} />
+              </button>
+            </>
+          )}
+
+          {/* Cross-article rubber-band boundary peek card — position/state/text are
+              mutated imperatively during the gesture to avoid per-frame re-renders. */}
+          <div className="vw-swipe-boundary-peek" aria-hidden="true">
+            <span className="vw-sbp-icon vw-sbp-icon-prev">
+              <ArrowLeftIcon size={13} />
+            </span>
+            <span className="vw-sbp-icon vw-sbp-icon-next">
+              <ArrowRightIcon size={13} />
+            </span>
+            <span className="vw-sbp-text">
+              <span className="vw-sbp-label" />
+              <span className="vw-sbp-title" />
+            </span>
+          </div>
 
           {/* Bottom-Center Floating Page Pill (REQ-DOC-04: multi-page formats) */}
           {isBundle && (
@@ -1088,6 +1289,8 @@ function DocViewerPaneImpl({
               currentPage={activeBundleIdx + 1}
               totalPages={bundleChildren.length}
               scrollFocusRef={docScrollRef}
+              forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(page, restoreFocus) => jumpToBundlePage(page, restoreFocus)}
             />
           )}
@@ -1098,6 +1301,8 @@ function DocViewerPaneImpl({
               currentPage={pdfCurrentPage}
               totalPages={pdfNumPages}
               scrollFocusRef={docScrollRef}
+              forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(page) => onJumpToPdfPage(page)}
             />
           )}
@@ -1114,12 +1319,26 @@ function DocViewerPaneImpl({
                 next: '次の章',
                 input: '章番号',
               }}
+              forceVisible={hudOpen}
+              defaultVisible={!isNarrow}
               onJump={(chapter) => onJumpToEpubChapter(chapter)}
             />
           )}
         </div>
         {inspectorSlot}
       </div>
+
+      {/* REQ-SHELL-05b: narrow ⋯ operations as a bottom ActionSheet. The item set
+          mirrors the wide popover menu byte-for-byte — same operations, touch rows. */}
+      {isNarrow && item && (
+        <ActionSheet
+          open={docActionSheetOpen}
+          title={item.title}
+          ariaLabel="文書メニュー"
+          items={buildDocActionItems()}
+          onClose={() => setDocActionSheetOpen(false)}
+        />
+      )}
     </section>
   );
 }

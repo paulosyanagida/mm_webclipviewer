@@ -51,17 +51,41 @@ export interface FloatingPagePillProps {
    * bundles and PDF pages keep the default page wording byte-identically.
    */
   readonly labels?: FloatingPagePillLabels;
+  /**
+   * Narrow/touch tap-HUD override (REQ-DOC-05): while true the pill stays visible
+   * regardless of the idle-fade timer. Mouse-driven 2.5 s fade behavior is
+   * completely unchanged when the flag is off.
+   */
+  readonly forceVisible?: boolean;
+  /**
+   * Initial mount visibility — wide mouse desktops keep the legacy `true` (the
+   * pill flashes on mount, then fades). Narrow/touch surfaces pass `false` so the
+   * pill is part of the tap-HUD contract instead (REQ-DOC-05): hidden until a tap
+   * reveals the HUD, then driven by `forceVisible`.
+   */
+  readonly defaultVisible?: boolean;
 }
 
 const FADE_IDLE_MS = 2500;
 
 export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPagePillProps>(
-  function FloatingPagePill({ currentPage, totalPages, onJump, scrollFocusRef, labels }, ref) {
+  function FloatingPagePill(
+    {
+      currentPage,
+      totalPages,
+      onJump,
+      scrollFocusRef,
+      labels,
+      forceVisible,
+      defaultVisible = true,
+    },
+    ref,
+  ) {
     const navLabel = labels?.nav ?? 'ページ送り';
     const prevLabel = labels?.prev ?? '前のページ';
     const nextLabel = labels?.next ?? '次のページ';
     const inputLabel = labels?.input ?? 'ページ番号';
-    const [visible, setVisible] = useState(true);
+    const [visible, setVisible] = useState(defaultVisible);
     const [pinned, setPinned] = useState(false);
     const [pageDraft, setPageDraft] = useState<string | null>(null);
     const timerRef = useRef<number | null>(null);
@@ -125,7 +149,7 @@ export const FloatingPagePill = forwardRef<FloatingPagePillHandle, FloatingPageP
 
     return (
       <nav
-        className={`vw-page-pill${visible || pinned ? ' is-visible' : ''}`}
+        className={`vw-page-pill${visible || pinned || forceVisible ? ' is-visible' : ''}`}
         aria-label={navLabel}
         onMouseEnter={() => {
           setPinned(true);

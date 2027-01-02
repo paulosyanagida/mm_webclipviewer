@@ -29,6 +29,7 @@ import {
   type RuntimeCapabilities,
   type SortOption,
 } from '../core/types/clip';
+import { ActionSheet, type ActionSheetItem } from './ActionSheet';
 import {
   ArrowDownIcon,
   ArrowUpIcon,
@@ -41,6 +42,7 @@ import {
   GridIcon,
   ImageFormatIcon,
   LayersIcon,
+  LinkIcon,
   ListIcon,
   NoteIcon,
   PaletteIcon,
@@ -175,6 +177,10 @@ export interface ListPaneProps {
   readonly onClearTags: () => void;
   readonly onToggleColor: (color: MarkerColor) => void;
   readonly onClearColors: () => void;
+  /** Single-item quick actions for the touch long-press ActionSheet (REQ-LIST-06). */
+  readonly onToggleReadItem: (id: string) => void;
+  readonly onToggleFavItem: (id: string) => void;
+  readonly onCopyItemUrl: (url: string) => void;
   readonly onSelectItem: (id: string) => void;
   readonly onSelectRelative: (delta: -1 | 1) => void;
   readonly onEnsureRange: (startIndex: number, endIndex: number) => void;
@@ -247,6 +253,9 @@ export function ListPane({
   onClearTags,
   onToggleColor,
   onClearColors,
+  onToggleReadItem,
+  onToggleFavItem,
+  onCopyItemUrl,
   onSelectItem,
   onSelectRelative,
   onEnsureRange,
@@ -538,7 +547,136 @@ export function ListPane({
     }
   };
 
+  // Latest-entries ref: gesture listeners bind once and must never read stale rows.
+  const entriesRef = useRef(entries);
+  entriesRef.current = entries;
+
+  // ── REQ-LIST-06: touch row gestures — long-press 500ms ActionSheet, horizontal
+  // swipe right > 64px toggles read state, left < -64px toggles favorite. Vertical-
+  // dominant motion is scroll and never fires (|dy| >= 36 cancels), matching the
+  // mm_2.0_ui reference. Abolished Later/Archive actions are intentionally absent.
+  const [rowActionItem, setRowActionItem] = useState<ClipItem | null>(null);
+  const lpTimerRef = useRef<number | null>(null);
+  const gestureRowRef = useRef<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+  } | null>(null);
+  const suppressRowClickUntilRef = useRef(0);
+
+  useEffect(() => {
+    const viewport = scrollParentRef.current;
+    if (!viewport) return;
+
+    const cancelLongPressTimer = () => {
+      if (lpTimerRef.current !== null) {
+        window.clearTimeout(lpTimerRef.current);
+        lpTimerRef.current = null;
+      }
+    };
+
+    const resolveRow = (target: EventTarget | null): { id: string } | null => {
+      if (!(target instanceof HTMLElement)) return null;
+      const row = target.closest<HTMLElement>('.vw-row[data-item-id]');
+      if (!row || !viewport.contains(row)) return null;
+      // In-row interactive children (checkbox, bundle expand, child reorder buttons)
+      // own their gestures — a row swipe or long-press must never start on them,
+      // or the trailing click of the gesture would also flip the control
+      // (Codex 5120985970). `.vw-row-main` is the row body itself and stays eligible.
+      const control = target.closest('input, button');
+      if (control && !control.classList.contains('vw-row-main')) return null;
+      const id = row.dataset.itemId;
+      return id ? { id } : null;
+    };
+
+    const cancelGesture = () => {
+      cancelLongPressTimer();
+      gestureRowRef.current = null;
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch') return;
+      // A second finger cancels the in-progress gesture outright — multi-touch
+      // row gestures are never meaningful.
+      if (gestureRowRef.current) {
+        cancelGesture();
+        return;
+      }
+      const row = resolveRow(e.target);
+      if (!row) return;
+      gestureRowRef.current = {
+        id: row.id,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+      };
+      cancelLongPressTimer();
+      lpTimerRef.current = window.setTimeout(() => {
+        lpTimerRef.current = null;
+        const itemId = gestureRowRef.current?.id;
+        gestureRowRef.current = null;
+        if (!itemId) return;
+        const entry = entriesRef.current.find((en) => en.item.id === itemId);
+        if (!entry) return;
+        // The long-press consumed this touch — the trailing click must not select.
+        suppressRowClickUntilRef.current = Date.now() + 500;
+        setRowActionItem(entry.item);
+      }, 500);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      const gesture = gestureRowRef.current;
+      if (!gesture || e.pointerId !== gesture.pointerId) return;
+      if (Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) > 10) {
+        cancelLongPressTimer();
+      }
+    };
+
+    // pointerup/cancel are captured on WINDOW: a finger released beyond the screen
+    // edge (or outside the list viewport) never leaves a half-armed gesture behind.
+    const onPointerUp = (e: PointerEvent) => {
+      cancelLongPressTimer();
+      const gesture = gestureRowRef.current;
+      gestureRowRef.current = null;
+      if (!gesture || e.pointerType !== 'touch' || e.pointerId !== gesture.pointerId) return;
+      const dx = e.clientX - gesture.startX;
+      const dy = e.clientY - gesture.startY;
+      // Vertical-dominant motion is list scrolling — never a swipe action.
+      if (Math.abs(dx) > 64 && Math.abs(dy) < 36) {
+        const entry = entriesRef.current.find((en) => en.item.id === gesture.id);
+        if (!entry) return;
+        suppressRowClickUntilRef.current = Date.now() + 500;
+        if (dx > 0) onToggleReadItem(gesture.id);
+        else onToggleFavItem(gesture.id);
+      }
+    };
+
+    const onPointerCancel = () => {
+      cancelLongPressTimer();
+      gestureRowRef.current = null;
+    };
+
+    viewport.addEventListener('pointerdown', onPointerDown);
+    viewport.addEventListener('pointermove', onPointerMove);
+    window.addEventListener('pointerup', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
+    return () => {
+      viewport.removeEventListener('pointerdown', onPointerDown);
+      viewport.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+      cancelLongPressTimer();
+    };
+  }, [onToggleReadItem, onToggleFavItem]);
+
   const handleRowPrimaryClick = (e: ReactMouseEvent<HTMLButtonElement>, itemId: string) => {
+    // A long-press or completed swipe consumed this touch sequence — the trailing
+    // click must not also open the article.
+    if (Date.now() < suppressRowClickUntilRef.current) {
+      e.preventDefault();
+      return;
+    }
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
       onToggleCheckItem(itemId);
@@ -550,6 +688,46 @@ export function ListPane({
       return;
     }
     onSelectItem(itemId);
+  };
+
+  const buildRowActionItems = (item: ClipItem): ActionSheetItem[] => {
+    const rows: ActionSheetItem[] = [
+      {
+        id: 'read',
+        label: item.unread ? '既読にする' : '未読に戻す',
+        icon: <CheckIcon size={15} />,
+        onSelect: () => onToggleReadItem(item.id),
+      },
+      {
+        id: 'fav',
+        label: item.fav ? 'お気に入りを解除' : 'お気に入りに追加',
+        icon: <StarIcon size={15} filled={item.fav} />,
+        onSelect: () => onToggleFavItem(item.id),
+      },
+      {
+        id: 'copy-url',
+        label: 'URL をコピー',
+        icon: <LinkIcon size={15} />,
+        onSelect: () => onCopyItemUrl(item.url),
+      },
+    ];
+    if (item.trashedAt) {
+      rows.push({
+        id: 'restore',
+        label: 'ゴミ箱から復元',
+        icon: <RestoreIcon size={15} />,
+        onSelect: () => onRestoreItems([item.id]),
+      });
+    } else {
+      rows.push({
+        id: 'trash',
+        label: 'ゴミ箱へ移動',
+        icon: <TrashIcon size={15} />,
+        danger: true,
+        onSelect: () => onTrashItems([item.id]),
+      });
+    }
+    return rows;
   };
 
   const moveChildByDelta = (bundleId: string, childId: string, delta: -1 | 1) => {
@@ -735,6 +913,7 @@ export function ListPane({
       return (
         <div
           key={it.id}
+          data-item-id={it.id}
           className={`vw-row is-card${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
         >
           <button
@@ -774,6 +953,7 @@ export function ListPane({
     return (
       <div
         key={it.id}
+        data-item-id={it.id}
         className={`vw-row${selected ? ' is-selected' : ''}${it.unread ? '' : ' is-read'}${isChecked ? ' is-checked' : ''}`}
       >
         <div className="vw-row-tile">
@@ -1600,6 +1780,16 @@ export function ListPane({
           </div>
         )}
       </div>
+
+      {/* REQ-LIST-06: touch long-press row actions — shared ActionSheet contract. */}
+      {rowActionItem && (
+        <ActionSheet
+          open
+          title={rowActionItem.title}
+          items={buildRowActionItems(rowActionItem)}
+          onClose={() => setRowActionItem(null)}
+        />
+      )}
     </section>
   );
 }
