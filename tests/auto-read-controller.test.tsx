@@ -182,6 +182,10 @@ describe('ADR-06 automatic read marking — controller integration', () => {
     await act(async () => {
       await result.current.actions.updateSettings({ autoMarkRead: true, autoMarkReadDelaySec: 1 });
     });
+    // Select the target first so the selection guard passes — the TRASH state alone
+    // must be what stops the automatic transition.
+    act(() => result.current.actions.selectItem(UNREAD_B));
+    await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_B));
     await act(async () => {
       await backend.trashItems([UNREAD_B]);
     });
@@ -189,6 +193,106 @@ describe('ADR-06 automatic read marking — controller integration', () => {
     await new Promise((r) => setTimeout(r, 200));
     expect(await unreadOf(backend, UNREAD_B)).toBe(true);
   }, 8000);
+
+  it('settings dialog open blocks the dwell; closing re-arms a fresh timer', async () => {
+    const { result, backend } = boot();
+    await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_A));
+    await act(async () => {
+      await result.current.actions.updateSettings({ autoMarkRead: true, autoMarkReadDelaySec: 1 });
+    });
+    // Controller-state modal — the SettingsDialog is a NATIVE <dialog> element with
+    // no role/aria-modal attributes, so DOM-only detection can never see it.
+    act(() => result.current.actions.setSettingsOpen(true));
+    const dlg = document.createElement('dialog');
+    dlg.setAttribute('open', '');
+    document.body.appendChild(dlg);
+    try {
+      await new Promise((r) => setTimeout(r, 1400));
+      expect(await unreadOf(backend, UNREAD_A)).toBe(true);
+    } finally {
+      dlg.remove();
+    }
+    // Closing the dialog re-arms the dwell — the article is marked after a fresh delay.
+    act(() => result.current.actions.setSettingsOpen(false));
+    await waitFor(() => expect(unreadOf(backend, UNREAD_A)).resolves.toBe(false), {
+      timeout: 3000,
+    });
+  }, 10000);
+
+  it('narrow list-only blocks; the list→doc transition re-arms the dwell', async () => {
+    const { result, backend } = boot();
+    await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_A));
+    await act(async () => {
+      await result.current.actions.updateSettings({ autoMarkRead: true, autoMarkReadDelaySec: 1 });
+    });
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+    try {
+      act(() => {
+        result.current.actions.setMobilePane('list');
+        window.dispatchEvent(new Event('resize'));
+      });
+      await new Promise((r) => setTimeout(r, 1400));
+      expect(await unreadOf(backend, UNREAD_A)).toBe(true);
+      // Opening the article — same selection — must arm a fresh dwell timer.
+      act(() => result.current.actions.setMobilePane('doc'));
+      await waitFor(() => expect(unreadOf(backend, UNREAD_A)).resolves.toBe(false), {
+        timeout: 3000,
+      });
+    } finally {
+      Object.defineProperty(window, 'innerWidth', { value: originalWidth, configurable: true });
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+    }
+  }, 10000);
+
+  it('hidden tab blocks; visible + visibilitychange re-arms the dwell', async () => {
+    const { result, backend } = boot();
+    await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_A));
+    await act(async () => {
+      await result.current.actions.updateSettings({ autoMarkRead: true, autoMarkReadDelaySec: 1 });
+    });
+    const spy = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    try {
+      act(() => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      await new Promise((r) => setTimeout(r, 1400));
+      expect(await unreadOf(backend, UNREAD_A)).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    await waitFor(() => expect(unreadOf(backend, UNREAD_A)).resolves.toBe(false), {
+      timeout: 3000,
+    });
+  }, 10000);
+
+  it('a DOM-only modal blocking the fire re-checks and fires after it closes', async () => {
+    const { result, backend } = boot();
+    await waitFor(() => expect(result.current.state.selectedId).toBe(UNREAD_A));
+    await act(async () => {
+      await result.current.actions.updateSettings({ autoMarkRead: true, autoMarkReadDelaySec: 1 });
+    });
+    // ActionSheet / full-mode BottomSheet carry role+aria-modal but are invisible to
+    // controller state — open one just before the 1s dwell elapses.
+    await new Promise((r) => setTimeout(r, 800));
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    document.body.appendChild(modal);
+    // The dwell fire time passes while the modal is open — nothing may happen.
+    await new Promise((r) => setTimeout(r, 800));
+    expect(await unreadOf(backend, UNREAD_A)).toBe(true);
+    // After the modal closes the blocked fire must still land — without any new trigger.
+    modal.remove();
+    await waitFor(() => expect(unreadOf(backend, UNREAD_A)).resolves.toBe(false), {
+      timeout: 3000,
+    });
+  }, 10000);
 
   it('never fires while a modal dialog layer is open', async () => {
     const { result, backend } = boot();

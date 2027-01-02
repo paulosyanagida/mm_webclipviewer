@@ -118,6 +118,7 @@
 - **2 トリガー配線**：滞在タイマー（選択から `delaySec*1000`ms・記事切替/アンマウント/設定 OFF で必ずキャンセル — 旧記事への遅延発火なし）＋末尾スクロール（安定ステージラッパーの capture フェーズリスナー — サーフェス交換で孤児化しない設計・バンドル最終子ページ/PDF 最終ページ/EPUB 最終章ゲートつき・`{total:0}` 未報告は final 扱いしない早発防止）。抑止条件は発火時再評価：モーダル（`[role="dialog"][aria-modal="true"]`）・`visibilityState === 'hidden'`・狭幅リスト専用表示・ゴミ箱
 - **設定ダイアログ**（コンテンツタブ）：マスタートグル＋IME 合成尊重の滞在秒入力（blur/Enter コミット・クランプ・制御入力フラッシュ競合を同期 ref ミラーで構造排除）＋末尾スクロールトグル。coarse 44px ヒットターゲット・意味トークンのみ。E2E で実証した実バグ修正：設定ダイアログの下書き state は初回マウント（バックエンド非同期ロード前の既定値）で凍結されるため、`settings` 変化時の再同期が必要（既存フィールドと同じパターンへ追従）
 - **E2E（`phase4-4d-auto-read.spec.ts`・Vite＋Single-HTML `file://` 両ランタイム 6/6）**：4d-1 既定 OFF 不発→設定 ON・1 秒保存→リロード永続→滞在既読化（`.is-read`＋未読件数 -1）→手動未読は同セッション再既読化なし。4d-2 滞在 30 秒＋末尾スクロール ON で長文末尾到達時に dwell より遥か前方（≤5s）で既読化（長文フィクスチャの真の overflow>200px を表明して空虚 pass を防止）。4d-3 狭幅 390px coarse ヒットターゲット ≥44px・390/1024/1440×Dark/Light 実テーマ切替 overflow ≤0・狭幅リストのまま記事未開放では不発
+- **セキュリティ設計境界（REQ-INGEST-03）**：元 HTML 表示は `sandbox=""` 隔離 iframe 内のスクロールへ意図的にセンサーを取り付けない（`allow-scripts`/`allow-same-origin` は永久に禁止）— 同サーフェスでは滞在時間トリガー（`autoMarkReadDelaySec`）が自動既読を担い、Split / Markdown / PDF / EPUB では末尾スクロールと滞在時間の双方が動作する
 - 最終ゲート実測（すべて終了コード 0）：`pnpm check:all`（Vitest **549/549**・E2E **165/165**・30k SLA **2/2**）・`pnpm test:e2e:ui` **16/16**・`pnpm test:e2e:editor-end` **20/20**・Rust 両マニフェスト fmt/clippy(`-D warnings`)/test 全緑。Single-HTML **3033.3 KiB**・外部資産 0（5 MiB 予算内）
 
 ### Phase 4 完了サマリー

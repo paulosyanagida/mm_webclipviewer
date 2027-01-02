@@ -417,7 +417,12 @@ export function SettingsDialog({
         e.preventDefault();
         // An Escape that merely cancels an in-progress IME conversion must not close
         // the dialog (Devin 5100493623).
-        if (customFontCompositionRef.current || editorCompositionRef.current) return;
+        if (
+          customFontCompositionRef.current ||
+          editorCompositionRef.current ||
+          autoReadDelayCompositionRef.current
+        )
+          return;
         onClose();
       }}
     >
@@ -545,7 +550,11 @@ export function SettingsDialog({
                         setAutoReadDelayDraft(e.target.value);
                       }}
                       onKeyDown={(e) => {
-                        if (e.nativeEvent.isComposing || autoReadDelayCompositionRef.current)
+                        if (
+                          e.nativeEvent.isComposing ||
+                          e.nativeEvent.keyCode === 229 ||
+                          autoReadDelayCompositionRef.current
+                        )
                           return;
                         if (e.key === 'Enter') {
                           e.preventDefault();

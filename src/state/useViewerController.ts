@@ -615,6 +615,14 @@ export function useViewerController(injectedBackend?: BackendPort): {
   // selection change (navigating away through another article re-arms it).
   const autoReadSuppressedIdRef = useRef<string | null>(null);
   const mobilePaneRef = useRef<'list' | 'doc'>(mobilePane);
+  // ADR-06: controller-owned modal layers (settings / import / patch / palette /
+  // purge) live in React state, but `requestAutoMarkRead` is a stable callback —
+  // mirror the aggregate into a ref so fire-time gating always sees the present.
+  const controllerModalOpenRef = useRef(false);
+  // ADR-06: a single retry chain for fires blocked by DOM-only modal layers
+  // (ActionSheet / full-mode BottomSheet) which React state cannot observe.
+  const autoReadRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scheduleAutoReadRetryRef = useRef<((itemId: string) => void) | null>(null);
 
   const entries = useMemo<readonly ListEntry[]>(() => {
     if (entriesByIndex.size === 0) return [];
@@ -635,6 +643,44 @@ export function useViewerController(injectedBackend?: BackendPort): {
   useEffect(() => {
     mobilePaneRef.current = mobilePane;
   }, [mobilePane]);
+
+  // ADR-06 — live gate tracking for the dwell trigger. These are React state (not
+  // fire-time reads) so the dwell effect RE-ARMS a fresh timer the moment every
+  // gate clears: tab visibility, narrow list↔doc transitions, viewport resizes
+  // across the 900px breakpoint, and controller-owned modal layers.
+  const [documentHidden, setDocumentHidden] = useState<boolean>(
+    () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+  );
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      setDocumentHidden(document.visibilityState === 'hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1024,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const controllerModalOpen =
+    settingsOpen || importDialogOpen || patchDialogOpen || paletteOpen || purgeDialogItems !== null;
+  useEffect(() => {
+    controllerModalOpenRef.current = controllerModalOpen;
+  }, [controllerModalOpen]);
+
+  // ADR-06 — every gate the dwell SCHEDULER can observe as React state. While any
+  // of these holds the timer is never armed; the moment the aggregate flips back
+  // to false (modal closed, list→doc, tab visible again) the effect re-arms.
+  const dwellBlocked =
+    documentHidden || (viewportWidth < 900 && mobilePane === 'list') || controllerModalOpen;
 
   useEffect(() => {
     backendRef.current = backend;
@@ -854,6 +900,13 @@ export function useViewerController(injectedBackend?: BackendPort): {
     setPdfJumpTarget(null);
     setEpubCurrentChapterState(1);
     setEpubJumpTarget(null);
+    // ADR-06 — manual-unread suppression and any pending modal-blocked retry chain
+    // belong to the previous backend session too.
+    autoReadSuppressedIdRef.current = null;
+    if (autoReadRetryTimerRef.current !== null) {
+      clearTimeout(autoReadRetryTimerRef.current);
+      autoReadRetryTimerRef.current = null;
+    }
     hasLoadedMetaRef.current = false;
   }, []);
 
@@ -1864,6 +1917,10 @@ export function useViewerController(injectedBackend?: BackendPort): {
     async (itemId: string) => {
       if (!backend) return;
       const item = await backend.getItem(itemId);
+      // Async-race guard: the getItem await above yields — selection or even the
+      // backend itself may have moved on meanwhile. Automatic marking is scoped
+      // to the actively viewed item, so a stale completion must die quietly.
+      if (selectedIdRef.current !== itemId || backendRef.current !== backend) return;
       if (!item?.unread || item.trashedAt) return;
       await backend.setItemsRead([itemId], false);
       await refreshList();
@@ -1882,10 +1939,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
       const s = settingsRef.current;
       if (!s.autoMarkRead) return;
       if (autoReadSuppressedIdRef.current === itemId) return;
-      if (typeof document !== 'undefined') {
-        if (document.visibilityState === 'hidden') return;
-        if (document.querySelector('[role="dialog"][aria-modal="true"]') !== null) return;
-      }
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       // The narrow tier is `window.innerWidth < 900` (App.tsx getViewportTier) — the
       // controller has no viewport prop, so measure at fire time instead of trusting
       // a potentially stale closure. List-only view means the article is not open.
@@ -1895,17 +1949,56 @@ export function useViewerController(injectedBackend?: BackendPort): {
         mobilePaneRef.current === 'list'
       )
         return;
+      // Modal detection covers BOTH controller-owned layers (settings / palette /
+      // import / patch / purge — the SettingsDialog is a NATIVE <dialog> carrying
+      // neither role nor aria-modal, so DOM queries alone can never see it) and
+      // DOM-only layers (ActionSheet / full-mode BottomSheet). Native open dialogs
+      // surface as `dialog[open]`; React-managed sheets as aria-modal true.
+      const domModalOpen =
+        typeof document !== 'undefined' &&
+        document.querySelector('dialog[open], [role="dialog"][aria-modal="true"]') !== null;
+      if (controllerModalOpenRef.current || domModalOpen) {
+        // A fire blocked by a modal must not be lost: controller-owned modals re-arm
+        // the dwell through `dwellBlocked`, but DOM-only layers are invisible to
+        // React state — schedule one re-check chain so the fire lands after close.
+        scheduleAutoReadRetryRef.current?.(itemId);
+        return;
+      }
       void markReadAuto(itemId);
     },
     [markReadAuto],
   );
+
+  // ADR-06 — the retry chain for modal-blocked fires. Exactly one chain exists at
+  // a time; every iteration re-enters the full fire-time gate, so the chain dies
+  // by itself when the master switch flips off, suppression engages, the article
+  // is abandoned, or the backend switches. Re-arming never happens in those cases
+  // because the re-entered gate simply returns without scheduling anything.
+  useEffect(() => {
+    scheduleAutoReadRetryRef.current = (itemId: string) => {
+      if (autoReadRetryTimerRef.current !== null) return;
+      autoReadRetryTimerRef.current = setTimeout(() => {
+        autoReadRetryTimerRef.current = null;
+        if (selectedIdRef.current !== itemId) return;
+        if (backendRef.current !== backend) return;
+        requestAutoMarkRead(itemId);
+      }, 500);
+    };
+    return () => {
+      scheduleAutoReadRetryRef.current = null;
+      if (autoReadRetryTimerRef.current !== null) {
+        clearTimeout(autoReadRetryTimerRef.current);
+        autoReadRetryTimerRef.current = null;
+      }
+    };
+  }, [backend, requestAutoMarkRead]);
 
   // ADR-06 dwell trigger — selecting an item arms the timer; switching articles,
   // unmounting, or flipping the master switch off cancels it through the effect
   // cleanup, so a pending timer can never land on a previously closed article.
   // Fire-time gating inside `requestAutoMarkRead` re-validates every抑止条件.
   useEffect(() => {
-    if (!backend || !selectedId || !settings.autoMarkRead) return;
+    if (!backend || !selectedId || !settings.autoMarkRead || dwellBlocked) return;
     const delayMs = clampAutoMarkReadDelaySec(settings.autoMarkReadDelaySec) * 1000;
     const targetId = selectedId;
     const timer = setTimeout(() => {
@@ -1918,6 +2011,7 @@ export function useViewerController(injectedBackend?: BackendPort): {
     settings.autoMarkRead,
     settings.autoMarkReadDelaySec,
     requestAutoMarkRead,
+    dwellBlocked,
   ]);
 
   const createMarker = useCallback(

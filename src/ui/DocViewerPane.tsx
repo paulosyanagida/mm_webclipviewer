@@ -892,6 +892,11 @@ function DocViewerPaneImpl({
   // orphan the listener. The final-page gate confines multi-page formats to their
   // last page/chapter; short non-scrollable documents can never misfire because
   // `isScrolledToEnd` demands genuine scroll slack.
+  // Security boundary (REQ-INGEST-03): original-HTML view renders inside a
+  // sandbox="" isolated iframe whose internal scrolling is unreachable from this
+  // document by design — no sensor may ever be attached inside it. For that surface
+  // the dwell-time trigger (autoMarkReadDelaySec) carries automatic read marking;
+  // Split / Markdown / PDF / EPUB surfaces run both triggers.
   useEffect(() => {
     if (!onAutoReadScrollEnd || !item) return;
     const stage = stageRef.current;

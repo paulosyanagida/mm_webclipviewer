@@ -196,6 +196,17 @@ for (const target of TARGETS) {
         );
         expect(box?.width ?? 0, `${id} coarse hit target width ≥ 44px`).toBeGreaterThanOrEqual(44);
       }
+      // The dwell-delay number input and its adjacent save button are direct touch
+      // targets too — both must meet the same 44px coarse contract.
+      for (const [selector, labelText] of [
+        ['#vw-set-autoread-delay', 'dwell-delay input'],
+        ['.vw-settings-inline:has(#vw-set-autoread-delay) > .vw-btn', 'dwell-delay save button'],
+      ] as const) {
+        const box = await page.locator(selector).first().boundingBox();
+        expect(box, `${labelText} has a bounding box`).not.toBeNull();
+        expect(box?.height ?? 0, `${labelText} coarse height ≥ 44px`).toBeGreaterThanOrEqual(44);
+        expect(box?.width ?? 0, `${labelText} coarse width ≥ 44px`).toBeGreaterThanOrEqual(44);
+      }
 
       // Overflow matrix — real theme switching through the persisted settings.
       for (const theme of ['Dark', 'Light'] as const) {

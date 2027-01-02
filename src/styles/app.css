@@ -4119,6 +4119,12 @@ dialog.vw-alert-dialog::backdrop {
     width: 22px;
     height: 22px;
   }
+
+  .vw-settings-inline > .vw-input-num,
+  .vw-settings-inline > .vw-btn {
+    min-block-size: 44px;
+    min-inline-size: 44px;
+  }
 }
 
 .vw-settings-row {
