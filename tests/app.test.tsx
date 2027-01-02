@@ -749,7 +749,9 @@ describe('Phase 1B: Unified Workspace Shell, LeftNav, Virtual ListPane, 3MEMO, C
     expect(within(noteAside).getByTestId('note-editor-cm6')).toBeInTheDocument();
     const cmContent = noteAside.querySelector('.cm-content');
     expect(cmContent).not.toBeNull();
-    expect(cmContent?.textContent).toContain('実装メモ');
+    await waitFor(() => {
+      expect(noteAside.querySelector('.cm-content')?.textContent).toContain('実装メモ');
+    });
   });
 
   it('renders Image zoom (50-200%) and Video link stage while hiding Outline tab (REQ-DOC-03c, REQ-INSP-02)', async () => {
